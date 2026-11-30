@@ -3,6 +3,7 @@ All	BuildSystem/Spec2DefCppExports/Spec2DefCppExports.patch
 All	BuildSystem/FreeLdrTargetFile/FreeLdrTargetFile.patch
 All	BuildSystem/GeneratedHeaderDeps/GeneratedHeaderDeps.patch
 All	BuildSystem/VSMediaDeps/VSMediaDeps.patch
+All	BuildSystem/OEMMedia/OEMMedia.patch
 All	Kernel/IoSyncStatus/IoSyncStatus.patch
 All	Kernel/KdAutoProbe/KdAutoProbe.patch
 All	Kernel/RtcPeriodic/RtcPeriodic.patch

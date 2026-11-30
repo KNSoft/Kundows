@@ -2,7 +2,7 @@
 
 ## Requirements
 
-Install Git, [RosBE for Windows](https://reactos.org/wiki/Build_Environment)
+Install Git, Python 3.9+ (`python` on PATH), [RosBE for Windows](https://reactos.org/wiki/Build_Environment)
 and Visual Studio 2026 with the C++ desktop workload, **C++ CMake tools for
 Windows**, and a Windows SDK. Use a checkout path without spaces on x64 Windows.
 
@@ -19,6 +19,10 @@ MakeISO.cmd
 All three commands default to **x64 Debug**. After `Configure.cmd`, open
 `OutDir\amd64\Debug\REACTOS.slnx` and choose **Build Solution**, or run
 `Build.cmd`. `MakeISO.cmd` publishes `OutDir\bootcd-x64-Debug.iso`.
+
+For a branded build use `Build.cmd -OEM=Kundows`, followed by the same
+`MakeISO.cmd`. [OEM packs](OEM.md) explains the per-configuration source copy,
+the exact solution location for legacy build trees, and how to add a brand.
 
 Each `Configure.cmd <platform> <configuration>` generates **one independent
 solution for that pair**, on demand. For example, `Configure.cmd Win32 Release`

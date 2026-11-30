@@ -5,7 +5,43 @@ set "kw_stage=%~1"
 shift /1
 if /i "%~1"=="/?" goto help
 if /i "%~1"=="--help" goto help
-set "kw_platform=%~1"
+set "kw_platform="
+set "kw_config="
+set "kw_oem="
+set "kw_extra="
+:options
+if "%~1"=="" goto optionsDone
+if /i "%~1"=="--image-fixes" (
+    if not "%kw_stage%"=="Configure" goto badargs
+    if defined kw_extra goto badargs
+    set "kw_extra=--image-fixes"
+    shift /1
+    goto options
+)
+rem cmd.exe splits an unquoted -OEM=Pack at the equals sign.
+if /i "%~1"=="-OEM" (
+    if not "%kw_stage%"=="Build" goto badargs
+    if defined kw_oem goto badargs
+    if "%~2"=="" goto badargs
+    set "kw_oem=%~2"
+    shift /1
+    shift /1
+    goto options
+)
+set "kw_arg=%~1"
+if /i "%kw_arg:~0,5%"=="-OEM=" (
+    if not "%kw_stage%"=="Build" goto badargs
+    if defined kw_oem goto badargs
+    if "%kw_arg:~5%"=="" goto badargs
+    set "kw_oem=%kw_arg:~5%"
+) else if not defined kw_platform (
+    set "kw_platform=%~1"
+) else if not defined kw_config (
+    set "kw_config=%~1"
+) else goto badargs
+shift /1
+goto options
+:optionsDone
 if not defined kw_platform set "kw_platform=x64"
 if /i "%kw_platform%"=="x64" (
     set "kw_platform=x64"
@@ -20,15 +56,15 @@ if /i "%kw_platform%"=="x64" (
     set "kw_arch=arm64"
     set "kw_vcarch=x64_arm64"
 ) else goto badargs
-set "kw_config=%~2"
 if not defined kw_config set "kw_config=Debug"
 if /i "%kw_config%"=="Release" (set "kw_config=Release") else if /i "%kw_config%"=="Debug" (set "kw_config=Debug") else goto badargs
-if not "%~3"=="" if not "%kw_stage%"=="Configure" goto badargs
-if not "%~3"=="" if /i not "%~3"=="--image-fixes" goto badargs
-if not "%~4"=="" goto badargs
-
-set "kw_src=%kw_root%Upstream\ReactOS\Source"
+set "kw_up=%kw_root%Upstream\ReactOS\Source"
+set "kw_src=%kw_root%OutDir\S\%kw_arch%-%kw_config%"
 set "kw_out=%kw_root%OutDir\%kw_arch%\%kw_config%"
+rem Keep an older in-place solution and its cache intact during migration.
+if exist "%kw_out%\CMakeCache.txt" (
+    findstr /i /l /x /c:"CMAKE_HOME_DIRECTORY:INTERNAL=%kw_up:\=/%" "%kw_out%\CMakeCache.txt" >nul && set "kw_out=%kw_out%\VS"
+)
 set "kw_iso=%kw_root%OutDir\bootcd-%kw_platform%-%kw_config%.iso"
 set "kw_solution=%kw_out%\REACTOS.slnx"
 set "kw_generator=Visual Studio 18 2026"
@@ -81,26 +117,27 @@ for %%R in ("%kw_be%") do (
 set "kw_bison=%kw_be_bin:\=/%/bison.exe"
 set "kw_flex=%kw_be_bin:\=/%/flex.exe"
 
-if not exist "%kw_src%\.git" git -C "%kw_root%." submodule update --init -- Upstream/ReactOS/Source || exit /b 1
+if not exist "%kw_up%\.git" git -C "%kw_root%." submodule update --init -- Upstream/ReactOS/Source || exit /b 1
 set "kw_pin="
 set "kw_head="
 for /f %%R in ('git -C "%kw_root%." rev-parse :Upstream/ReactOS/Source') do set "kw_pin=%%R"
-for /f %%R in ('git -C "%kw_src%" rev-parse HEAD') do set "kw_head=%%R"
+for /f %%R in ('git -C "%kw_up%" rev-parse HEAD') do set "kw_head=%%R"
 if not defined kw_pin exit /b 1
 if /i not "%kw_pin%"=="%kw_head%" (
     echo ReactOS is at %kw_head%; expected %kw_pin%. Check local edits before updating the submodule. 1>&2
     exit /b 1
 )
 
-call "%~dp0ReactOSSeries.cmd" Apply %kw_arch% %~3 || exit /b 1
+call "%~dp0ReactOSSeries.cmd" Apply %kw_arch% %kw_extra% || exit /b 1
 
 echo ReactOS %kw_head%   %kw_generator%   %kw_platform% %kw_config%
 echo RosBE: "%kw_be%"   CMake: "%kw_cmake%"
 rem The host-tools ExternalProject is first configured by the IDE, in a fresh environment.
-"%kw_cmake%" -S "%kw_src%" -B "%kw_out%" -G "%kw_generator%" -A "%kw_platform%" ^
+python "%~dp0OEM\stage.py" configure "%kw_cmake%" -S "%kw_src%" -B "%kw_out%" -G "%kw_generator%" -A "%kw_platform%" ^
     "-DCMAKE_GENERATOR_INSTANCE:STRING=%kw_vs:\=/%" "-DCMAKE_TOOLCHAIN_FILE:FILEPATH=%kw_src%\toolchain-msvc.cmake" ^
     "-DARCH:STRING=%kw_arch%" "-DCMAKE_CONFIGURATION_TYPES:STRING=%kw_config%" "-DCMAKE_BUILD_TYPE:STRING=%kw_config%" ^
     "-DDLL_EXPORT_VERSION:STRING=%kw_export_version%" ^
+    "-DKUNDOWS_UPSTREAM_DIR:PATH=%kw_up%" "-DKUNDOWS_OEM_MEDIA:FILEPATH=%~dp0OEM\media.py" ^
     "-DBISON_EXECUTABLE:FILEPATH=%kw_bison%" "-DFLEX_EXECUTABLE:FILEPATH=%kw_flex%" ^
     "-DCMAKE_HOST_TOOLS_EXTRA_ARGS:STRING=-DBISON_EXECUTABLE:FILEPATH=%kw_bison%;-DFLEX_EXECUTABLE:FILEPATH=%kw_flex%" || exit /b 1
 if not exist "%kw_solution%" (
@@ -111,18 +148,12 @@ echo Solution: "%kw_solution%"
 exit /b 0
 
 :buildSolution
-"%kw_vs%\Common7\IDE\devenv.com" "%kw_solution%" /Build "%kw_config%|%kw_platform%"
+python "%~dp0OEM\stage.py" build
 exit /b %errorlevel%
 
 :buildImage
-"%kw_cmake%" --build "%kw_out%" --config "%kw_config%" --target bootcd || exit /b 1
-if not exist "%kw_out%\bootcd.iso" (
-    echo Missing upstream image: "%kw_out%\bootcd.iso" 1>&2
-    exit /b 1
-)
-move /y "%kw_out%\bootcd.iso" "%kw_iso%" >nul || exit /b 1
-echo BootCD: "%kw_iso%"
-exit /b 0
+python "%~dp0OEM\stage.py" iso
+exit /b %errorlevel%
 
 :registeredRosBE
 set "kw_uninstall="
@@ -146,7 +177,7 @@ call :help
 exit /b 2
 :help
 echo Usage: Configure.cmd [x64^|Win32^|ARM64] [Debug^|Release] [--image-fixes]
-echo        Build.cmd     [x64^|Win32^|ARM64] [Debug^|Release]
+echo        Build.cmd     [x64^|Win32^|ARM64] [Debug^|Release] [-OEM=pack]
 echo        MakeISO.cmd   [x64^|Win32^|ARM64] [Debug^|Release]
 echo Defaults: x64 Debug. Build tree: OutDir\amd64\Debug. BootCD: OutDir\bootcd-x64-Debug.iso
 exit /b 0
