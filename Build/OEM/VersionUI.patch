@@ -1,0 +1,290 @@
+diff --git a/base/applications/winver/winver.c b/base/applications/winver/winver.c
+index 3eb2a9e..ce77e18 100644
+--- a/base/applications/winver/winver.c
++++ b/base/applications/winver/winver.c
+@@ -5,6 +5,7 @@
+  */
+ 
+ #include "winver_p.h"
++#include <reactos/oem-release.h>
+ 
+ HINSTANCE Winver_hInstance;
+ 
+@@ -12,6 +13,7 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE hPrevInstance, LPWSTR lpCmdLi
+ {
+     INITCOMMONCONTROLSEX iccx;
+     WINVER_OS_INFO OSInfo;
++    WCHAR about[] = KW_OEM_ABOUT_W;
+ 
+     UNREFERENCED_PARAMETER(hPrevInstance);
+     UNREFERENCED_PARAMETER(lpCmdLine);
+@@ -31,5 +33,5 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE hPrevInstance, LPWSTR lpCmdLi
+         OSInfo.szCompatInfo[0] = UNICODE_NULL;
+     }
+ 
+-    return ShellAboutW(NULL, OSInfo.szName, OSInfo.szCompatInfo, NULL);
++    return ShellAboutW(NULL, about, OSInfo.szCompatInfo, NULL);
+ }
+diff --git a/base/setup/usetup/mui.c b/base/setup/usetup/mui.c
+index afe99d9..ca679de 100644
+--- a/base/setup/usetup/mui.c
++++ b/base/setup/usetup/mui.c
+@@ -25,7 +25,14 @@
+  */
+ 
+ #include "usetup.h"
++#include <reactos/buildno.h>
++#include <reactos/oem-release.h>
++/* Scope the version used in translated page titles to the MUI tables. */
++#pragma push_macro("KERNEL_VERSION_STR")
++#undef KERNEL_VERSION_STR
++#define KERNEL_VERSION_STR KW_OEM_VERSION_A
+ #include "muilanguages.h"
++#pragma pop_macro("KERNEL_VERSION_STR")
+ 
+ #define NDEBUG
+ #include <debug.h>
+diff --git a/base/setup/welcome/welcome.c b/base/setup/welcome/welcome.c
+index 4e9661a..127742b 100644
+--- a/base/setup/welcome/welcome.c
++++ b/base/setup/welcome/welcome.c
+@@ -40,7 +40,7 @@
+ #include <shellapi.h>
+ #include <strsafe.h>
+ 
+-#include <reactos/buildno.h>
++#include <reactos/oem-release.h>
+ 
+ #include "resource.h"
+ 
+@@ -1269,7 +1269,7 @@ OnPaint(HWND hWnd, WPARAM wParam, LPARAM lParam)
+     HFONT hOldFont;
+     RECT rcTitle, rcDescription;
+     BITMAP bmpInfo;
+-    TCHAR szVersion[50];
++    const TCHAR szVersion[] = TEXT(KW_OEM_LABEL_A);
+     LPTSTR lpTitle = NULL, lpDesc = NULL;
+ 
+     UNREFERENCED_PARAMETER(wParam);
+@@ -1352,9 +1352,6 @@ OnPaint(HWND hWnd, WPARAM wParam, LPARAM lParam)
+     SetBkMode(hdc, TRANSPARENT);
+ 
+     /* Draw version information */
+-    StringCchCopy(szVersion, ARRAYSIZE(szVersion),
+-                  TEXT("ReactOS ") TEXT(KERNEL_VERSION_STR));
+-
+     /*
+      * Compute the original rect (position & size) of the version info,
+      * depending whether the checkbox is displayed (version info in the
+diff --git a/base/shell/cmd/cmd.c b/base/shell/cmd/cmd.c
+--- a/base/shell/cmd/cmd.c
++++ b/base/shell/cmd/cmd.c
+@@ -143,6 +143,7 @@
+ 
+ #include "precomp.h"
+ #include <reactos/buildno.h>
++#include <reactos/oem-release.h>
+ #include <reactos/version.h>
+ 
+ typedef NTSTATUS (WINAPI *NtQueryInformationProcessProc)(HANDLE, PROCESSINFOCLASS,
+@@ -2321,7 +2322,7 @@ Initialize(VOID)
+             ConOutChar('\n');
+ 
+         ConOutResPrintf(STRING_REACTOS_VERSION,
+-                        _T(KERNEL_VERSION_STR),
++                        _T(KW_OEM_TARGET_VERSION_A),
+                         _T(KERNEL_VERSION_BUILD_STR));
+         ConOutResPrintf(STRING_CMD_COPYRIGHT, _T(COPYRIGHT_YEAR));
+     }
+diff --git a/base/shell/cmd/ver.c b/base/shell/cmd/ver.c
+--- a/base/shell/cmd/ver.c
++++ b/base/shell/cmd/ver.c
+@@ -23,6 +23,7 @@
+ 
+ #include "precomp.h"
+ #include <reactos/buildno.h>
++#include <reactos/oem-release.h>
+ #include <reactos/version.h>
+ 
+ OSVERSIONINFO osvi;
+@@ -135,7 +136,7 @@ INT cmd_ver (LPTSTR param)
+         return 0;
+     }
+ 
+-    ConOutResPrintf(STRING_CMD_SHELLINFO, _T(KERNEL_VERSION_STR), _T(KERNEL_VERSION_BUILD_STR));
++    ConOutResPrintf(STRING_CMD_SHELLINFO, _T(KW_OEM_TARGET_VERSION_A), _T(KERNEL_VERSION_BUILD_STR));
+     ConOutChar(_T('\n'));
+     ConOutResPuts(STRING_VERSION_RUNNING_ON);
+     PrintOSVersion();
+diff --git a/dll/cpl/sysdm/general.c b/dll/cpl/sysdm/general.c
+index 1e65bc5..e47a0de 100644
+--- a/dll/cpl/sysdm/general.c
++++ b/dll/cpl/sysdm/general.c
+@@ -14,6 +14,7 @@
+ #include <winnls.h>
+ #include <powrprof.h>
+ #include <buildno.h>
++#include <reactos/oem-release.h>
+ 
+ #define ANIM_STEP 2
+ #define ANIM_TIME 50
+@@ -575,35 +576,23 @@ static VOID GetSystemInformation(HWND hwnd)
+ 
+ static VOID GetSystemVersion(HWND hwnd)
+ {
+-    HWND hRosVersion;
+-    SIZE_T lenStr, lenVersion;
+-    PCWSTR pwszVersion = L" " TEXT(KERNEL_VERSION_RC);
+-    PWSTR pwszStr;
+-
+-    lenVersion = wcslen(pwszVersion);
+-    if (lenVersion == 0)
+-    {
+-        return;
+-    }
+-
+-    hRosVersion = GetDlgItem(hwnd, IDC_ROSVERSION);
+-    if (!hRosVersion)
++    /* The product and revision are anonymous Static controls in each of the
++     * localized templates. Find those specific fields, not the first -1 ID.
++     * Use three short rows so the commit fits beside the Machine column. */
++    HWND product = FindWindowExW(hwnd, NULL, L"Static", KW_OEM_NAME_W L" Operating System");
++    HWND revision = FindWindowExW(hwnd, NULL, L"Static", TEXT(KERNEL_VERSION_REVISION_STR));
++    if (product && revision)
+     {
+-        return;
++        SetWindowTextW(product, KW_OEM_LABEL_W);
++        SetDlgItemTextW(hwnd, IDC_ROSVERSION, KW_OEM_BASE_VERSION_W);
++        SetWindowTextW(revision, L"Commit " KW_OEM_SHORT_COMMIT_W);
+     }
+-    lenStr = GetWindowTextLengthW(hRosVersion);
+-    lenStr += lenVersion + 1;
+-    pwszStr = HeapAlloc(GetProcessHeap(), 0, lenStr * sizeof(WCHAR));
+-    if (!pwszStr)
++    else
+     {
+-        return;
++        SetDlgItemTextW(hwnd, IDC_ROSVERSION, KW_OEM_LABEL_W);
++        if (revision)
++            SetWindowTextW(revision, KW_OEM_BASE_W);
+     }
+-    GetWindowText(hRosVersion, pwszStr, lenStr);
+-
+-    StringCchCatW(pwszStr, lenStr, pwszVersion);
+-    SetWindowText(hRosVersion, pwszStr);
+-
+-    HeapFree(GetProcessHeap(), 0, pwszStr);
+ }
+ 
+ /**
+diff --git a/dll/win32/browseui/shellbrowser.cpp b/dll/win32/browseui/shellbrowser.cpp
+index 65bdb13..b6ea633 100644
+--- a/dll/win32/browseui/shellbrowser.cpp
++++ b/dll/win32/browseui/shellbrowser.cpp
+@@ -19,6 +19,7 @@
+  */
+ 
+ #include "precomp.h"
++#include <reactos/oem-release.h>
+ 
+ #include <shellapi.h>
+ #include <htiframe.h>
+@@ -3948,7 +3949,8 @@ LRESULT CShellBrowser::OnDisconnectNetworkDrive(WORD wNotifyCode, WORD wID, HWND
+ 
+ LRESULT CShellBrowser::OnAboutReactOS(WORD wNotifyCode, WORD wID, HWND hWndCtl, BOOL &bHandled)
+ {
+-    ShellAbout(m_hWnd, _T("ReactOS"), NULL, NULL);
++    WCHAR about[] = KW_OEM_ABOUT_W;
++    ShellAboutW(m_hWnd, about, NULL, NULL);
+     return 0;
+ }
+ 
+diff --git a/dll/win32/shell32/wine/shell32_main.c b/dll/win32/shell32/wine/shell32_main.c
+index 29832a3..5cee3e4 100644
+--- a/dll/win32/shell32/wine/shell32_main.c
++++ b/dll/win32/shell32/wine/shell32_main.c
+@@ -44,6 +44,7 @@
+ 
+ #include <reactos/version.h>
+ #include <reactos/buildno.h>
++#include <reactos/oem-release.h>
+ #include <reactos/rosbrand.h>
+ 
+ WINE_DEFAULT_DEBUG_CHANNEL(shell);
+@@ -963,6 +964,7 @@ typedef struct
+     LPCWSTR  szApp;
+ #ifdef __REACTOS__
+     LPCWSTR  szOSVersion;
++    LPCWSTR  szDisplayName;
+ #endif
+     LPCWSTR  szOtherStuff;
+     HICON hIcon;
+@@ -1121,7 +1123,7 @@ static INT_PTR CALLBACK AboutDlgProc( HWND hWnd, UINT msg, WPARAM wParam, LPARAM
+                 _swprintf(szAppTitle, szAppTitleTemplate, info->szApp);
+                 SetWindowTextW(hWnd, szAppTitle);
+ 
+-                SetDlgItemTextW(hWnd, IDC_ABOUT_APPNAME, info->szApp);
++                SetDlgItemTextW(hWnd, IDC_ABOUT_APPNAME, info->szDisplayName);
+                 SetDlgItemTextW(hWnd, IDC_ABOUT_VERSION, info->szOSVersion);
+                 SetDlgItemTextW(hWnd, IDC_ABOUT_OTHERSTUFF, info->szOtherStuff);
+ 
+@@ -1351,7 +1353,19 @@ BOOL WINAPI ShellAboutW( HWND hWnd, LPCWSTR szApp, LPCWSTR szOtherStuff,
+ 
+     info.szApp        = szApp;
+ #ifdef __REACTOS__
+-    info.szOSVersion  = szVersionString;
++    /* The two OS About callers opt in with ShellAbout's "caption#display
++     * name" form. Preserve app-specific arguments for all other callers. */
++    if (szApp && !lstrcmpW(szApp, KW_OEM_ABOUT_W))
++    {
++        info.szApp = KW_OEM_NAME_W;
++        info.szDisplayName = KW_OEM_LABEL_W;
++        info.szOSVersion = KW_OEM_BASE_W;
++    }
++    else
++    {
++        info.szDisplayName = szApp;
++        info.szOSVersion = szVersionString;
++    }
+ #endif
+     info.szOtherStuff = szOtherStuff;
+     info.hIcon        = hIcon ? hIcon : LoadIconW( 0, (LPWSTR)IDI_WINLOGO );
+diff --git a/win32ss/user/ntuser/desktop.c b/win32ss/user/ntuser/desktop.c
+--- a/win32ss/user/ntuser/desktop.c
++++ b/win32ss/user/ntuser/desktop.c
+@@ -11,7 +11,7 @@
+ #include <win32k.h>
+ DBG_DEFAULT_CHANNEL(UserDesktop);
+ 
+-#include <reactos/buildno.h>
++#include <reactos/oem-release.h>
+ 
+ static NTSTATUS
+ UserInitializeDesktop(PDESKTOP pdesk, PUNICODE_STRING DesktopName, PWINSTATION_OBJECT pwinsta);
+@@ -404,7 +404,7 @@ GetSystemVersionString(OUT PWSTR pwszzVersion,
+         Status = RtlStringCchPrintfW(pwszzVersion,
+                                      cchDest,
+                                      L"ReactOS Version %S %wZ (NT %u.%u Build %u%s)\n",
+-                                     KERNEL_VERSION_STR,
++                                     KW_OEM_TARGET_VERSION_A,
+                                      &BuildLabString,
+                                      SharedUserData->NtMajorVersion,
+                                      SharedUserData->NtMinorVersion,
+@@ -446,7 +446,7 @@ GetSystemVersionString(OUT PWSTR pwszzVersion,
+                                      L"ReactOS Version %S\n"
+                                      L"Build %wZ\n"
+                                      L"Reporting NT %u.%u (Build %u%s)\n",
+-                                     KERNEL_VERSION_STR,
++                                     KW_OEM_TARGET_VERSION_A,
+                                      &BuildLabString,
+                                      SharedUserData->NtMajorVersion,
+                                      SharedUserData->NtMinorVersion,
+@@ -477,7 +477,7 @@ GetSystemVersionString(OUT PWSTR pwszzVersion,
+         Status = RtlStringCchPrintfW(pwszzVersion,
+                                      cchDest,
+                                      L"ReactOS Version %S %wZ\n",
+-                                     KERNEL_VERSION_STR,
++                                     KW_OEM_TARGET_VERSION_A,
+                                      &BuildLabString);
+         if (!NT_SUCCESS(Status))
+         {

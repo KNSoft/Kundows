@@ -1,7 +1,9 @@
 {
-  "schema": 1,
+  "schema": 2,
   "modified": "2026-11-30",
   "name": "Kundows",
+  "version": "0.1.0",
+  "installDirectory": "Kundows",
   "publisher": "KNSoft",
   "volume": "KUNDOWS",
   "customAssets": ["banner.bmp", "banner-line.bmp"],

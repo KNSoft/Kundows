@@ -17,6 +17,12 @@ NOTICE = re.compile(r"copyright|©|\(c\)|SPDX|trademark|appropriat[e]ly|199[0-9]
                     r"@reactos\.(?:org|com)|ReactOS™", re.I)
 ROOTS = ("base/", "dll/", "drivers/", "hal/", "ntoskrnl/", "boot/", "media/",
          "win32ss/", "subsystems/", "sdk/")
+# Match only the shipped hard-disk defaults. Leave other answer files, ARC
+# and media paths and explicitly customized destination values alone.
+INSTALL_DEFAULTS = {
+    "boot/bootdata/txtsetup.sif": ("[setupdata]", r"DefaultPath\s*=\s*\\"),
+    "boot/bootdata/bootcd/unattend.inf": ("[unattend]", r"InstallationDirectory\s*=\s*"),
+}
 # Manually reviewed C literals; arbitrary string constants may be internal contracts.
 CODE = {
     "base/applications/cmdutils/wscript/main.c": r"Script Host",
@@ -114,6 +120,9 @@ def replace_literals(path, text, pack):
                 return '"' + pack["issues"] + '."'
         if path=="ntoskrnl/ex/init.c" and value==r"REACTOS (R)\r\n":
             return '"' + pack["name"] + r'\r\n"'
+        if (path=="base/setup/usetup/usetup.c" and "installDirectory" in pack
+                and value==r"\\ReactOS" and "wcscpy(InstallDir," in line):
+            return '"\\\\' + pack["installDirectory"] + '"'  # no DefaultPath in txtsetup.sif
         if path=="dll/win32/syssetup/wizard.c" and value=="REACTOS-":
             return '"DESKTOP-"'  # seven characters and hyphen; fixed-size NetBIOS name
         if path=="sdk/include/reactos/version.rc" and "DEFAULT_STR_COMPANY_NAME" in line:
@@ -171,6 +180,7 @@ def data_lines(path,text,pack):
     section = ""
     in_message=False
     symbol=""
+    install = INSTALL_DEFAULTS.get(path) if "installDirectory" in pack else None
     for line in text.splitlines(keepends=True):
         s=line.strip()
         if path.endswith(".mc"):
@@ -189,6 +199,11 @@ def data_lines(path,text,pack):
             continue
         if s.startswith("["):
             section = s.lower()
+        if install and section==install[0] and HIT.search(s):
+            line = re.sub(rf"^(\s*{install[1]})ReactOS(?=\s*(?:;|$))",
+                          lambda m: m[1] + pack["installDirectory"], line, flags=re.I)
+            if path.endswith("unattend.inf") and s==r"; Install to \Device\Harddisk0\Partition1\ReactOS":
+                line=line.replace(r"\ReactOS", "\\" + pack["installDirectory"])
         if not s or s.startswith((";","#")) or not HIT.search(s):
             body.append(line)
             continue

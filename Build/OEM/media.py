@@ -26,6 +26,11 @@ def main(state, exe, args):
             grafts.append(f"licenses/{name}={(root / name).as_posix()}")
         grafts.append("licenses/UPSTREAM.txt=" + (Path(state).parent / "upstream.txt").as_posix())
         grafts.append("licenses/OEM-CHANGES.txt=" + (Path(state).parent / "changes.txt").as_posix())
+        # Derive the file from the selected build snapshot, never the pack on
+        # disk at MakeISO time. Each image target owns its own graft-list files.
+        version_file = original.with_suffix(".version.json")
+        version_file.write_bytes((json.dumps(pack["release"], indent=2) + "\n").encode("utf-8"))
+        grafts.append("version.json=" + version_file.as_posix())
         branded = original.with_suffix(".oem.lst")
         branded.write_bytes(("\n".join(grafts) + "\n").encode("utf-8"))
         args[i] = str(branded)

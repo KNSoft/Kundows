@@ -11,6 +11,7 @@ import re
 import subprocess
 import sys
 from pathlib import Path
+from release import HEADER, header, release_info, ui_overlay, upstream_info
 
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parent.parent
@@ -34,8 +35,21 @@ def read_pack(pack_id):
         raise ValueError("Invalid OEM package ID")
     base = ROOT / "OEM" / pack_id
     pack = json.loads((base / "oem.json").read_text(encoding="utf-8-sig"))
-    if pack.get("schema") != 1:
-        raise ValueError("Unsupported oem.json schema")
+    if pack.get("schema") != 2 or "version" not in pack:
+        raise ValueError(f"{pack_id}: oem.json requires schema 2 and a product version (e.g. 0.1.0)")
+    version = pack["version"]
+    if not isinstance(version, str) or len(version) > 24 or not re.fullmatch(
+            r"(?:0|[1-9][0-9]*)(?:\.(?:0|[1-9][0-9]*)){2}(?:-[A-Za-z0-9]+(?:[.-][A-Za-z0-9]+)*)?", version):
+        raise ValueError(f"{pack_id}: invalid OEM version")
+    if "upstream" in pack or "release" in pack:
+        raise ValueError(f"{pack_id}: upstream identity is resolved from the ReactOS checkout")
+    if "installDirectory" in pack:
+        # Setup validates each component as an 8.3 name; accept one plain
+        # directory name (no drive, paths, spaces, extensions or DOS devices).
+        folder = pack["installDirectory"]
+        if (not isinstance(folder, str) or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_-]{0,7}", folder)
+                or re.fullmatch(r"CON|PRN|AUX|NUL|(?:COM|LPT)[1-9]", folder, re.I)):
+            raise ValueError(f"{pack_id}: invalid default installDirectory")
     datetime.date.fromisoformat(pack["modified"])
     if "customAssets" in pack:
         from assets import mapping
@@ -92,10 +106,6 @@ def filenames(source):
     return files
 
 
-def revision(source):
-    return subprocess.check_output(["git","-C",str(source),"rev-parse","HEAD"],text=True).strip()
-
-
 def check_labels(iso, volume, publisher):
     # BootCD has an ISO-9660 primary volume descriptor at sector 16.
     # Reject a stale/stock ISO before publishing it under a branded filename.
@@ -107,25 +117,31 @@ def check_labels(iso, volume, publisher):
         raise ValueError(f"{iso}: ISO label/publisher does not match the selected build")
 
 
-def project(source, tree, state, pack_id=None):
+def project(source, tree, state, pack_id=None, *, arch=None):
     if source.resolve()==tree.resolve():
         raise ValueError("OEM staging requires a private source directory")
     meta = {}
     images = {}
+    overlay = {}
     if pack_id:
         from rules import transform
         from assets import mapping, layout
         base, meta = read_pack(pack_id)
+        meta["release"] = release_info(meta, source)
+        release_header = header(meta["release"], arch)
         for asset, targets in mapping().items():
             data = (base / "Assets" / asset).read_bytes()
             for target in targets:
                 if layout(asset, data) != layout(asset, (source / target).read_bytes()):
                     raise ValueError(f"{base.name}/{asset}: layout does not match {target}")
                 images[target] = data
+        overlay = ui_overlay(source)
     paths = filenames(source)
     missing = set(images) - paths
     if missing:
         raise ValueError("OEM targets missing from upstream: " + ", ".join(sorted(missing)))
+    if pack_id and HEADER in paths:
+        raise ValueError(f"Generated OEM header collides with source file: {HEADER}")
     manifest = state / "files.json"
     old = set(json.loads(manifest.read_text(encoding="utf-8")) if manifest.exists() else [])
     live = set()
@@ -138,14 +154,14 @@ def project(source, tree, state, pack_id=None):
             continue
         live.add(rel)
         raw = src.read_bytes()
-        data = images.get(rel, raw)
-        if pack_id and rel not in images and (b"reactos" in raw.lower() or b"\0" in raw[:128]):
-            text = decode(raw)
+        data = overlay.get(rel, images.get(rel, raw))
+        if pack_id and rel not in images and (rel in overlay or b"reactos" in data.lower() or b"\0" in data[:128]):
+            text = decode(data)
             if text:
                 bom, enc, before = text
                 after, hits = transform(rel, before, meta)
                 delta = 0
-                if after != before:
+                if after != before or rel in overlay:
                     mark = f'OEM presentation modified by {meta["publisher"]}, {meta["modified"]}.'
                     eol = "\r\n" if "\r\n" in before else "\n"
                     if rel.endswith((".rc", ".c", ".cpp", ".h", ".S")):
@@ -164,6 +180,11 @@ def project(source, tree, state, pack_id=None):
             count += 1
             changed.append(rel)
         put(dest, data)
+    if pack_id:
+        put(tree / HEADER, release_header)
+        live.add(HEADER)
+        changed.append(HEADER)
+        count += 1
     for rel in old - live:
         dest=tree/rel
         if not dest.resolve().is_relative_to(tree.resolve()):
@@ -174,9 +195,10 @@ def project(source, tree, state, pack_id=None):
         put(state / "remaining.tsv", ("file\tline\tkind\ttext\n" + "\n".join(rows) + "\n").encode("utf-8", "backslashreplace"))
         put(state / "upstream.txt", (source / "boot/bootdata/readme.txt").read_bytes())
         put(state / "changes.txt", ("\r\n".join((f'{meta["name"]}: OEM presentation changes by {meta["publisher"]}, {meta["modified"]}.',
-            "Upstream: ReactOS " + revision(source),
+            f'OEM release: {meta["version"]}. Upstream: ReactOS {meta["release"]["upstream"]["version"]} '
+            f'({meta["release"]["upstream"]["commit"]})',
             "Upstream copyright and component licenses remain in effect.", "", *changed, ""))).encode("utf-8"))
-        print(f"OEM {pack_id}: {count} changed inputs, {len(images)} image destinations. Audit: {state/'remaining.tsv'}", flush=True)
+        print(f"OEM {pack_id} {meta['version']}: {count} changed inputs, {len(images)} image destinations. Audit: {state/'remaining.tsv'}", flush=True)
     else:
         (state / "remaining.tsv").unlink(missing_ok=True)
     put_json(state / "media.json", dict(meta, source=str(tree)) if meta else {})
@@ -215,7 +237,7 @@ def main(mode):
             built.unlink(missing_ok=True)
             stock.unlink(missing_ok=True)
             pack_id = env.get("kw_oem")
-            project(source, tree, state, pack_id)
+            project(source, tree, state, pack_id, arch=env["kw_arch"])
             subprocess.run([str(Path(env["kw_vs"]) / "Common7/IDE/devenv.com"), env["kw_solution"],
                             "/Build", env["kw_config"] + "|" + env["kw_platform"]], check=True)
             put_json(built, {"pack": pack_id, "media": hashlib.sha256((state / "media.json").read_bytes()).hexdigest()})
@@ -231,10 +253,13 @@ def main(mode):
             record = {"pack": None}
         else:
             raise ValueError("Run Build.cmd successfully for this configuration before MakeISO.cmd")
+        if record["pack"]:
+            media=json.loads((state/"media.json").read_text(encoding="utf-8"))
+            if media.get("release", {}).get("upstream") != upstream_info(source):
+                raise ValueError("Upstream version or commit changed, or the build predates versioned packs; run Build.cmd again")
         subprocess.run([env["kw_cmake"], "--build", str(out), "--config", env["kw_config"], "--target", "bootcd"], check=True)
         dest = Path(env["kw_iso"])
         if record["pack"]:
-            media=json.loads((state/"media.json").read_text(encoding="utf-8"))
             check_labels(out/"bootcd.iso",media["volume"],media["publisher"])
             dest = dest.with_name(dest.stem + "-" + record["pack"] + ".iso")
         os.replace(out / "bootcd.iso", dest)
