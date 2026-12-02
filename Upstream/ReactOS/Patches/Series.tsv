@@ -20,6 +20,7 @@ All	Storage/FilterManager/005-InstallFltMgrDriver.patch
 All	Storage/FilterManager/045-FltLibManagementStatus.patch
 All	Storage/FilterManager/090-DefaultPortSecurity.patch
 All	Storage/FilterManager/090-PublicPushLocks.patch
+All	Storage/FilterManager/100-FltLibVolumeDosName.patch
 ARM64	ARM64/ARM64Ntdll/ARM64Ntdll.patch
 ARM64	ARM64/ARM64VSHostTools/ARM64VSHostTools.patch
 ImageFixes	Storage/MMFlushCollision/MmFlushCollision.patch
