@@ -17,6 +17,7 @@ All	Applications/SortEof/SortEof.patch
 All	Applications/WhereScopedSearch/WhereScoped.patch
 All	Applications/NotepadMixedLineEndings/NotepadMajorityEol.patch
 All	Storage/FilterManager/005-InstallFltMgrDriver.patch
+All	Storage/FilterManager/045-FltLibManagementStatus.patch
 ARM64	ARM64/ARM64Ntdll/ARM64Ntdll.patch
 ARM64	ARM64/ARM64VSHostTools/ARM64VSHostTools.patch
 ImageFixes	Storage/MMFlushCollision/MmFlushCollision.patch
