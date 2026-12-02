@@ -30,6 +30,8 @@ The [ReactOS patch directory](../Upstream/ReactOS/Patches/) is grouped by **Buil
 | [An in-flight page write collided with a second flush](../Upstream/ReactOS/Patches/Storage/MMFlushCollision/README.md) | Optional; verified by a controlled two-writer case. |
 | [First boot found a short HAL file chain](../Upstream/ReactOS/Patches/Storage/FAT32SetupHalChain/README.md) | Broken chain observed on an earlier install; first wrong write unknown. |
 
+Filter Manager: [implementation strategy](../Upstream/ReactOS/Patches/Storage/FilterManager/Analysis/ImplementationStrategy.md) · [standalone dispatcher, ownership contract and host tests](../Modules/FilterManager/Dispatcher/README.md).
+
 ### Display and startup
 
 - [EFI text Setup lost the boot framebuffer on VBoxVGA](../Upstream/ReactOS/Patches/Graphics/VBoxVGATextMode/README.md) — VirtualBox EFI and Hyper-V BIOS verified; Hyper-V UEFI stops before Setup
