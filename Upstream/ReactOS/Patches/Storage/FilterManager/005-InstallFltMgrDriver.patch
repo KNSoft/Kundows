@@ -1,0 +1,12 @@
+diff --git a/boot/bootdata/txtsetup.sif b/boot/bootdata/txtsetup.sif
+index 08b6b4df2bc399fdbc49d11a1f868cb1db349d33..0fba3abc45466351cfded3dfb2367852354622e6 100644
+--- a/boot/bootdata/txtsetup.sif
++++ b/boot/bootdata/txtsetup.sif
+@@ -127,6 +127,7 @@ storport.sys = 1,,,,,,,4,,,,1,4
+ fastfat.sys  = 1,,,,,,x,4,,,,1,4
+ btrfs.sys    = 1,,,,,,x,4,,,,1,4
+ ntfs.sys     = 1,,,,,,x,4,,,,1,4
++fltmgr.sys   = 1,,,,,,,4,,,,1,4
+ ramdisk.sys  = 1,,,,,,x,4,,,,1,4
+ pciide.sys   = 1,,,,,,x,4,,,,1,4
+ pciidex.sys  = 1,,,,,,,4,,,,1,4
