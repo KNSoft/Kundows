@@ -1,0 +1,54 @@
+diff --git a/drivers/filters/fltmgr/Object.c b/drivers/filters/fltmgr/Object.c
+--- a/drivers/filters/fltmgr/Object.c
++++ b/drivers/filters/fltmgr/Object.c
+@@ -134,6 +134,27 @@ FltReleasePushLock(_Inout_ _Requires_lock_held_(*_Curr_) _Releases_lock_(*_Curr_) PEX_PUSH_LOCK PushLock)
+     KeLeaveCriticalRegion();
+ }
+ 
++_IRQL_requires_max_(APC_LEVEL)
++VOID
++FLTAPI
++FltInitializePushLock(_Out_ PEX_PUSH_LOCK PushLock)
++{
++    PAGED_CODE();
++    PushLock->Value = 0;
++}
++
++_IRQL_requires_max_(APC_LEVEL)
++VOID
++FLTAPI
++FltDeletePushLock(_In_ PEX_PUSH_LOCK PushLock)
++{
++    PAGED_CODE();
++    /* The caller has stopped all users. The NT 5 lock lives entirely
++     * in their storage; there is no separate allocation or handle. */
++    FLT_ASSERT(PushLock->Value == 0);
++    UNREFERENCED_PARAMETER(PushLock);
++}
++
+ _IRQL_requires_max_(PASSIVE_LEVEL)
+ NTSTATUS
+ FLTAPI
+diff --git a/drivers/filters/fltmgr/fltmgr.spec b/drivers/filters/fltmgr/fltmgr.spec
+--- a/drivers/filters/fltmgr/fltmgr.spec
++++ b/drivers/filters/fltmgr/fltmgr.spec
+@@ -1,5 +1,6 @@
+ 
+- @ stdcall FltRegisterFilter(ptr ptr ptr)
++# Keep the original ordinal base even when this addition is built by itself.
++1 stdcall FltRegisterFilter(ptr ptr ptr)
+  @ stdcall FltUnregisterFilter(ptr)
+  @ stdcall FltStartFiltering(ptr)
+  @ stdcall FltBuildDefaultSecurityDescriptor(ptr long)
+@@ -7,6 +8,11 @@
+  @ stdcall FltGetDiskDeviceObject(ptr ptr)
+  @ stdcall FltGetVolumeProperties(ptr ptr long ptr)
+  @ stdcall FltObjectDereference(ptr)
++64 stdcall FltInitializePushLock(ptr)
++65 stdcall FltAcquirePushLockExclusive(ptr)
++66 stdcall FltAcquirePushLockShared(ptr)
++67 stdcall FltReleasePushLock(ptr)
++68 stdcall FltDeletePushLock(ptr)
+  @ stdcall FltSendMessage(ptr ptr ptr long ptr ptr ptr)
+  @ stdcall FltEnumerateVolumes(ptr ptr long ptr)
+  @ stdcall FltGetFileNameInformationUnsafe(ptr ptr long ptr)

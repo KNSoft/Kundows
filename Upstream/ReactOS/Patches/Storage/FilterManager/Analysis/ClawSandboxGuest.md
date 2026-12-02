@@ -1,6 +1,6 @@
-# ClawSandbox：ReactOS RC1 的首次加载错误
+# ClawSandbox：RC1 和 RC1 加 090 后的首次加载错误
 
-**原版 CLI 安装服务成功；驱动启动失败。** RC1 内核实际报告不能从 `fltmgr.sys` 绑定 `FltInitializePushLock`。GUI 另有独立的用户态加载错误：`USER32.dll!GetDpiForWindow`。这两个错误来自不同的映像和加载器。
+**同一原版驱动的内核首错从 `fltmgr.sys!FltInitializePushLock` 移到了 `fltmgr.sys!FltAcquirePushLockExclusiveEx`。** 两轮 CLI 都能安装服务，`start` 都退出 `182`；只有对应的来宾加载器记录能区分这两项。下表是原 RC1 对照，GUI 的 `USER32.dll!GetDpiForWindow` 是独立的用户态错误。
 
 ## 哪个系统、哪个样品
 
@@ -20,3 +20,11 @@
 对同批 PE 的**静态对照**还显示：SYS 向 FltMgr 导入的 19 个名字中缺 7 个，向 MP 内核导入的 20 个名字中缺 4 个；GUI 还导入了 RC1 USER32 没有的 `AdjustWindowRectExForDpi`。这些是导入/导出集合差异；只有表中两个首错有对应的来宾加载器记录。
 
 驱动在进入 `DriverEntry` 前已失败，未达 `FltRegisterFilter`，**没有产生该产品的卷实例，未验收受过滤 I/O**。默认实例键、停止服务的清理成功、旧 CLI 的空白实例列表，都不能替代注册、附加或卸载回调证据。
+
+## 两份 090 之后的客体对照
+
+这次使用相同历史 RC1 的独立差分副本，只替换 `fltmgr.sys`。RC1 基础树为 `d44f4b2a0835c6e2780d74cd4a35510228bc4d0d`，加入[两份 090](ClientDDIs.md)的构建树为 `57b130a97644e1ffb38cb3c07b40d4ede1c52b5f`；它与本专题 005 + 045 的构建基线不同。两份关机系统盘都读回新 FltMgr：55,808 字节，SHA-256 `bfc29631efe4a1eb950c0e9417798fa36ad611428007672f162729c958297fe5`。MP 内核、FltLib 及原版产品 SYS 的身份未变。
+
+调试客体实际载入的 FltMgr 导出目录共 1,292 字节，与这个构建 PE 的相应字节一致（SHA-256 `778de15dd24ef352f1bee7300879982cfba7233f575a55f24040bab6706e714c`）。内存中有 **35 个具名导出**：RC1 的 30 个原名/序号和 090 的 64–68。静态对照原版 SYS 的 19 个 FltMgr 硬导入，匹配数由 12 增至 **14**。
+
+普通副本的原版 `install` 退出 `0`，`start` 退出 `182`，产品服务仍 `STOPPED`，FltMgr 为 `RUNNING`。独立诊断副本的 `fltmc load ClawSandbox` 打印 `0x800700B6`，进程退出 `0`；**同次**内核 `MiResolveImageReferences` 报 `0xC0000262`，明确点名 `fltmgr.sys!FltAcquirePushLockExclusiveEx`。这证明载入器已越过旧缺名，并不说明产品执行过任何锁或端口例程。它仍未进入 `DriverEntry`，没有产品注册、实例或受过滤 I/O 结果。其余未满足的导入见[客户端清单](ClientDDIs.md)。
