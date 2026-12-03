@@ -1,0 +1,262 @@
+{
+  "description": "Historical amd64 RC2 serial QA checkpoint; hashes identify tested bytes, not fresh-build reproducibility.",
+  "superproject_base": "499ef09944156d116e208862ad4341b0b321e5f3",
+  "pin": "4fbbefd614b218afd3f0cbf09aa32998ea3ad7a6",
+  "head_tree": "937d0e601c4136e61f02ea190272c0abb267e538",
+  "series_sha256": "55c4ed52942179f7f86e9d2689ffa0b5b2aa1ec5ab546c94d632bf7bb063dfcb",
+  "sealed_media_manifest_sha256": "fb8c405527c9788a1e135d2a3408f37e022985d2ff0792165e0fe70a191e903d",
+  "seven_hashes_sha256": "35b6882a51d0b58ee5d84c6d9227346e94efdaadd3afd186774638ee9c834ccb",
+  "series": [
+    {
+      "name": "BuildSystem/Spec2DefCppExports/Spec2DefCppExports.patch",
+      "sha256": "63849f43fd8be666e2eed5568c80c41e626691ee27b0766e3325a17b1728a997"
+    },
+    {
+      "name": "BuildSystem/FreeLdrTargetFile/FreeLdrTargetFile.patch",
+      "sha256": "c840ba4fe4dc77fa7c8f10319c9a7097fab91fa90a7dc07f9af9ac1d5d40cfed"
+    },
+    {
+      "name": "BuildSystem/GeneratedHeaderDeps/GeneratedHeaderDeps.patch",
+      "sha256": "5317c159b0730566dbb38bab4817aa413f47f90348d6fb26cb92bb1f0dc955a1"
+    },
+    {
+      "name": "BuildSystem/VSMediaDeps/VSMediaDeps.patch",
+      "sha256": "36210c93bbdf993c004317d3281a52bb1a5a6e99e8adc5ae1c5540ccab5dc325"
+    },
+    {
+      "name": "BuildSystem/OEMMedia/OEMMedia.patch",
+      "sha256": "791d7baf9210b98e664d881d191845bca989dc93953b156a4bf4f4d9c7d2a7cc"
+    },
+    {
+      "name": "Kernel/IoSyncStatus/IoSyncStatus.patch",
+      "sha256": "f97259a71e0d3759c293443631a3c19a1160d798f767fc1a2e589dbfd5afe1d0"
+    },
+    {
+      "name": "Kernel/KdAutoProbe/KdAutoProbe.patch",
+      "sha256": "85b2edb8e4beb01ee5f7a38ce0cb9a22ee864cb6e991bc1986eda3507b272cb2"
+    },
+    {
+      "name": "Kernel/RtcPeriodic/RtcPeriodic.patch",
+      "sha256": "3af3d23847ab75bd4a056fa77307a052fd2df03929871ea0b737456740f0b54c"
+    },
+    {
+      "name": "Storage/MMFlushWriteErrors/MmFlushStatus.patch",
+      "sha256": "936fb906927568603ce1aedf2dc7eb9f43dccf7a598daade872ffb62771182b5"
+    },
+    {
+      "name": "Storage/FAT32VolumeFlush/CcBcbOwnership.patch",
+      "sha256": "53279097c7282e2be88afa2230d7162efbb72f3491c0f7ea1bb585d37d4830b8"
+    },
+    {
+      "name": "Graphics/VBoxVGATextMode/SetupBootFramebuffer.patch",
+      "sha256": "9843a1d81537068339abf8bd68a406f8007c3353ec7fa656f39b28eb46121f05"
+    },
+    {
+      "name": "Graphics/UserInitUnlock/UserInitUnlock.patch",
+      "sha256": "5420bf264100f5753963615e225e6768e3bf65efdc9539c4be3fd848121ac7be"
+    },
+    {
+      "name": "Graphics/MonitorTargetRelation/MonitorRelationCompletion.patch",
+      "sha256": "57ad7f4f02d26b7244f771a31e927e64d96424b9395b7940ab91145e2a2cd86f"
+    },
+    {
+      "name": "Graphics/MonitorListCompletion/MonitorListCompletion.patch",
+      "sha256": "1f8b82806353a9c69936fe46ef60bb625f5444b3cfd0c1d2dfad8862f7052df3"
+    },
+    {
+      "name": "Applications/SortEof/SortEof.patch",
+      "sha256": "84259c1db2f337b777871f4f7f99f39dd91e109fbb82196cf234be48c8f708be"
+    },
+    {
+      "name": "Applications/WhereScopedSearch/WhereScoped.patch",
+      "sha256": "b8a4720b560a1392f80748ff4f98a3bd2226492350f04bee712e18d7ba534345"
+    },
+    {
+      "name": "Applications/NotepadMixedLineEndings/NotepadMajorityEol.patch",
+      "sha256": "9afc6d60c567b3955b5b88547fd66e1cf17d82959613762f2fb5b2a08e5480e6"
+    },
+    {
+      "name": "Storage/FilterManager/005-InstallFltMgrDriver.patch",
+      "sha256": "0f5df5f42501984b869ef5b0970f8dc2454b29152463ea61f1aad56ba7f70c15"
+    },
+    {
+      "name": "Storage/FilterManager/010-FilterLifetime.patch",
+      "sha256": "4022fce52c6555e9d4d3ad48e918c29322764f6d456b281c43b28fdeb858ab1e"
+    },
+    {
+      "name": "Storage/FilterManager/020-FilesystemServiceUnload.patch",
+      "sha256": "ba7ea35294d24c7d4fab27e2929da542f71c3f0de09739ab427721e9ac0cb98c"
+    },
+    {
+      "name": "Storage/FilterManager/030-RegisteredFilterQueries.patch",
+      "sha256": "a660071298aecc52ae4d39662c0afcc054d23096df43bbe8daff181e4db765b5"
+    },
+    {
+      "name": "Storage/FilterManager/045-FltLibManagementStatus.patch",
+      "sha256": "770abaa684534071c3432d4879ca5d4505943cb444b98a81df7f6bf68711e35f"
+    },
+    {
+      "name": "Storage/FilterManager/050-FltLibFilterQuery.patch",
+      "sha256": "ed14a25112971aae887724d77a340b223999d5d4163586dc2c46780301719453"
+    },
+    {
+      "name": "Storage/FilterManager/060-AggregateBasicFilterQueries.patch",
+      "sha256": "bdfc462ed30d51641f117a2f123ac21d8a8d27e21eebbc9593de7fe935a8807f"
+    }
+  ],
+  "source_blobs": {
+    "boot/bootdata/txtsetup.sif": {
+      "git_blob": "0fba3abc45466351cfded3dfb2367852354622e6",
+      "blob_sha256": "18f9474feefe890e8eff5bc7b04ce372ee190cba2651ad07f4682002e30efc34"
+    },
+    "dll/win32/fltlib/CMakeLists.txt": {
+      "git_blob": "ed58660608fb4f9a9cd16317565a61bed98a503a",
+      "blob_sha256": "0765ee101b6d1c6d5aa923fc04c0f35cbbc95b99a037479938be5c6182617e6d"
+    },
+    "dll/win32/fltlib/fltlib.c": {
+      "git_blob": "227030902602b8b1d9d65ca047fc9a42d6f15768",
+      "blob_sha256": "8aff4362b8bcad294ec4f6a6a0cb5c44f11776dffe4ce86ec8e41a61e922a760"
+    },
+    "dll/win32/fltlib/fltlib.h": {
+      "git_blob": "4fb886053f299c6fad027466b782bbde100446a9",
+      "blob_sha256": "0305931199170a3c2bba3a1b365803d63c2b64c62fb9296cc6138ce6da2b3d42"
+    },
+    "dll/win32/fltlib/fltlib.spec": {
+      "git_blob": "209bc379524929a12fa68a6a46ab42002fd2e1a8",
+      "blob_sha256": "9b7086fd08db4a9aa207df50a1f415953437fa295daa0c626a3217ac1fbfac32"
+    },
+    "dll/win32/fltlib/management.c": {
+      "git_blob": "9be4745c873380bc60012dad358d59a8b7ed2191",
+      "blob_sha256": "72ad081768108776a13ba9fbf3565eab678f33bc3f374b32c3313a57d7fb08f6"
+    },
+    "dll/win32/fltlib/stubs.c": {
+      "git_blob": "121c7731da66f7bd650bf6401ab3a6874ce0ea29",
+      "blob_sha256": "c0b38605123d1c524550fac6e28bc103163bf850ab81f7da17e4b1ca47fb6553"
+    },
+    "drivers/filters/fltmgr/Aggregate.c": {
+      "git_blob": "5efbc5c96c165caa6a7aefb87e0766ecfef5c576",
+      "blob_sha256": "8e3aecb0735870b8c625cbf264f855f16d8458f1d9cac914bb906c186a030526"
+    },
+    "drivers/filters/fltmgr/AggregateIndex.inc": {
+      "git_blob": "1419a26097366c11754afdb8740ce853a2309c4d",
+      "blob_sha256": "e470f04f9d937ada9658aa40abf5763cf2eefcbd5bc1bf6de390efe330891d8e"
+    },
+    "drivers/filters/fltmgr/CMakeLists.txt": {
+      "git_blob": "c263d8071f4665c3b530d5a07ba07a3b6c6027b6",
+      "blob_sha256": "02df64da167da2462fb8fa1981e3e5210ede8c039f278fdc2fbc1b53708787c9"
+    },
+    "drivers/filters/fltmgr/Context.c": {
+      "git_blob": "e8d4c45a4d33fae10b634628ee0bf0de4d62456c",
+      "blob_sha256": "798e806e5fdf004955fe124717edcb875a76716ad44f32f19506347935ed7549"
+    },
+    "drivers/filters/fltmgr/Dispatch.c": {
+      "git_blob": "d87a9e5cf6c2540f63412ff08470843eccaa079a",
+      "blob_sha256": "471208f9efc8a1e1ccd33c6e11ad3e16b97f64ebdb028a8a3bc05d4a82fdd964"
+    },
+    "drivers/filters/fltmgr/Filter.c": {
+      "git_blob": "ee58a68e36530cd78ec1791a898a89d3001e47ba",
+      "blob_sha256": "71e7968f67ad43aec813581fd3453554672cf18cf3a184cdc3d137e003bc120d"
+    },
+    "drivers/filters/fltmgr/Interface.c": {
+      "git_blob": "96cf757efdca217c25fe2a2a9a5da661949942fd",
+      "blob_sha256": "ee5f44a64009f7e0cf1d25be4f7ac3712fdbc142234c5e1fed47de858d4ce55b"
+    },
+    "drivers/filters/fltmgr/Messaging.c": {
+      "git_blob": "a580df16a24fc54b4989f64ac461e5566bb41801",
+      "blob_sha256": "f3f80eea1e6226aac8adde480dbf55c2592516088597c507470efc69c53af51e"
+    },
+    "drivers/filters/fltmgr/Object.c": {
+      "git_blob": "a2cdfb0a208112f61bb712659ef79c255afab672",
+      "blob_sha256": "6fb2665581bee05fbbf9886ce6b6cc56c9f03a27285893fec3a740a27cd63978"
+    },
+    "drivers/filters/fltmgr/Query.c": {
+      "git_blob": "ab5e494415a87e32130999dbc4aa2cab994becd3",
+      "blob_sha256": "a198ff59dad5f0b3a5832377a9194eebd9ec98bff298dcaed7021fe7d2da7b69"
+    },
+    "drivers/filters/fltmgr/Registry.c": {
+      "git_blob": "8b044bc2896000fe7bca8e28e738a2d2c6386f5f",
+      "blob_sha256": "ff4c8f9ff61c5bd1d6016822901046872c5b13c60b5e200c04cc50ea5f8ecb04"
+    },
+    "drivers/filters/fltmgr/Unload.c": {
+      "git_blob": "ede9f429c068d4814ecd66c91763f32f8516d492",
+      "blob_sha256": "61d988409e861885940b991c69633093a819754d4c7b7974cc52acacd8976c6c"
+    },
+    "drivers/filters/fltmgr/fltmgr.h": {
+      "git_blob": "de71c9c14a787f0ecef813197867f9786a06b9a8",
+      "blob_sha256": "2aeb5fb5126fbd3cfde359ac31f0b6a8457c7e5a07111f77bc969906b9cb8877"
+    },
+    "drivers/filters/fltmgr/fltmgr.spec": {
+      "git_blob": "5853abe1c60e9f55c9648b6f505cf9340af3bbea",
+      "blob_sha256": "624261bc97abfc5a4eb1d48ba59952d0f9280eab420d57e4a8ac921bbc625600"
+    },
+    "drivers/filters/fltmgr/fltmgrint.h": {
+      "git_blob": "4b7f3f174a6aca8bc9af0021a92f488896e735f0",
+      "blob_sha256": "c56d2870bb2616373abf73d707f66570ef4821f4e82e8f0dcfd4b820af5102e2"
+    },
+    "ntoskrnl/io/iomgr/driver.c": {
+      "git_blob": "901667d7c2d15a615a6093c63997ad47118339a8",
+      "blob_sha256": "4e6116a209f05ad1978036738cbf67655f99c083d6d5161663c74d973d730f76"
+    },
+    "ntoskrnl/io/iomgr/volume.c": {
+      "git_blob": "8998bced27cb9b25a1e831319568834efc59375b",
+      "blob_sha256": "52b7b8de81968a1dd67c7c2d0769f82c8d7d654308ba048bdc620c4d45578f25"
+    },
+    "ntoskrnl/ntoskrnl.spec": {
+      "git_blob": "61b5e2dd657b92974b85e780cf45e12cf006e9d6",
+      "blob_sha256": "8f4c0ea1d24170787c044aa25acb40a32542ca6565d75ace725d5e7537a048cc"
+    },
+    "sdk/include/ddk/fltuserstructures.h": {
+      "git_blob": "b9942d03571cd7b875cac4fe9a25a538d1feaa6d",
+      "blob_sha256": "9674bf9d0a6c41158b18b38a54e9e1f4b11980f6a47e28e94e299fdd64293d39"
+    },
+    "sdk/include/ndk/iotypes.h": {
+      "git_blob": "10c57452c2c27db4512cfb74c31b4217ba83dd00",
+      "blob_sha256": "760db69475ccf9a955ba5b2cabb79b552240ffe459488a64f0d5ad32545e3913"
+    },
+    "sdk/include/reactos/drivers/fltmgr/fltmgr_shared.h": {
+      "git_blob": "16f6f73c9849fb74885498e263a3c7973f41fe1e",
+      "blob_sha256": "9aa036b2915d94896368dcb1a9dc9888b8f8318c1de1de5cc1453d7d18237f6b"
+    }
+  },
+  "installation_media": {
+    "bytes": 287309824,
+    "sha256": "47e19c5f4dba960a78b8ef16dc6df4b25669fb8bf097bac2bb5fbd8239e3bc71"
+  },
+  "installed_expected": {
+    "ReactOS\\system32\\ntoskrnl.exe": [
+      "e3eec2cf4f8df6536ac084cc1b83073bd90edebb025815d161c4206af4330fa3",
+      "63ef74aa678a8dadbcc0a8d4ebe6f3fcfd7a03a9b1e3eb1981fff299de8e546b"
+    ],
+    "ReactOS\\system32\\drivers\\fltmgr.sys": [
+      "a440907535349e0781100f83dae591af78653076e58053bafcb8f52467b5a435"
+    ],
+    "ReactOS\\system32\\fltlib.dll": [
+      "9b79aabe9e69526df7a6b53ae1334c12b918411d716c182ccdaa12deeec576f1"
+    ],
+    "ReactOS\\system32\\fltmc.exe": [
+      "36e56291f04c45286bcbd78444a3fe65bc28a414fd25be7d4ee65e5687a0dc45"
+    ],
+    "FLTQA\\PROBE.EXE": [
+      "a4897483ea1c34df778df655b2f053729bca4b627909e9309be752382c1a85f9"
+    ],
+    "FLTQA\\CURSOR.EXE": [
+      "3b243f2c87ef514785a40153ce3805f81bf215f112c7a61e877c1b44ebfbd20d"
+    ]
+  },
+  "data_cd_sha256": {
+    "first": "e03680430f0db46271e4a05773cdd3081e1cf1e5fbd6ad177f8ea3d927c2d167",
+    "pair": "5abd4d4659e25cf5b04c2ca1bbc33b1ef3fcbcb15a9c621a579d64f8d17c564d",
+    "agg_unload": "ace39a645b0e1ac9615e492cc5d42753143389b93169d6a802b05b8ec92bb14d"
+  },
+  "fixture_ids": {
+    "AGG/AGGID.TXT": "bbd5c3049dae08e7473efbb8a330c4458931c84136e824384b9acd83da5a471c",
+    "UNLOAD/UNID.TXT": "5bd71811871d1c9f406d08fcba2be0ef489895fc897f6c4ba51d5a9b07b4e358"
+  },
+  "score_sha256": {
+    "first": "8c16d69fff6fdcbf011d6d018b318f7447622c39bc9af8175dd46384cec0cfa3",
+    "pair": "bd49fef0d0818993c9b4a7ab84e5f03be08c27edf1f24c72932916bf6394fe9e",
+    "lengths": "8c16d69fff6fdcbf011d6d018b318f7447622c39bc9af8175dd46384cec0cfa3",
+    "agg": "ad685c15c576947b88491b7171f049eef4b613b32a65b6dccdaabf47d790bc26",
+    "unload": "625d275e33c6b6ce0edb366f673e348400427a10415c788a4f5c729096f53fbb"
+  }
+}

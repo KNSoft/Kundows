@@ -1,0 +1,718 @@
+diff --git a/sdk/include/ddk/fltuserstructures.h b/sdk/include/ddk/fltuserstructures.h
+index 031ef0bc451d2f343c270b31b36e3487a43cff4e..b9942d03571cd7b875cac4fe9a25a538d1feaa6d 100644
+--- a/sdk/include/ddk/fltuserstructures.h
++++ b/sdk/include/ddk/fltuserstructures.h
+@@ -117,10 +117,11 @@ typedef struct _FILTER_AGGREGATE_BASIC_INFORMATION {
+   } Type;
+ } FILTER_AGGREGATE_BASIC_INFORMATION, *PFILTER_AGGREGATE_BASIC_INFORMATION;
+ 
+-#if FLT_MGR_LONGHORN
+-
+ #define FLTFL_AGGREGATE_INFO_IS_MINIFILTER   0x00000001
+ #define FLTFL_AGGREGATE_INFO_IS_LEGACYFILTER 0x00000002
++
++#if FLT_MGR_LONGHORN
++
+ #define FLTFL_ASI_IS_MINIFILTER              0x00000001
+ #define FLTFL_ASI_IS_LEGACYFILTER            0x00000002
+ #define FLTFL_VSI_DETACHED_VOLUME            0x00000001
+diff --git a/sdk/include/reactos/drivers/fltmgr/fltmgr_shared.h b/sdk/include/reactos/drivers/fltmgr/fltmgr_shared.h
+index 99184ea24f364d9e95a00e72f4bbab5fbe243859..16f6f73c9849fb74885498e263a3c7973f41fe1e 100644
+--- a/sdk/include/reactos/drivers/fltmgr/fltmgr_shared.h
++++ b/sdk/include/reactos/drivers/fltmgr/fltmgr_shared.h
+@@ -12,6 +12,25 @@
+ #define IOCTL_FILTER_FIND_NEXT      CTL_CODE(FILE_DEVICE_DISK_FILE_SYSTEM, 0x0A, METHOD_BUFFERED, FILE_READ_DATA)  //84028
+ #define IOCTL_FILTER_GET_INFO       CTL_CODE(FILE_DEVICE_DISK_FILE_SYSTEM, 0x0B, METHOD_BUFFERED, FILE_READ_DATA)  //8402C
+ 
++/* IOCTL_FILTER_CREATE on the manager control device. The offsets and
++ * the counted UTF-16 string are in bytes; the packet contains no pointers. */
++#define FLT_CTL_NAMED_FILTER  0
++#define FLT_CTL_FILTER_SEARCH 3
++
++typedef struct _FLT_CTL_OPEN
++{
++    ULONG Type;
++    ULONG DataOffset; /* From the start of FLT_CTL_OPEN, zero for a search */
++} FLT_CTL_OPEN, *PFLT_CTL_OPEN;
++
++typedef struct _FLT_CTL_NAME
++{
++    USHORT Length;
++    USHORT Offset; /* From the start of FLT_CTL_NAME */
++} FLT_CTL_NAME, *PFLT_CTL_NAME;
++
++C_ASSERT(sizeof(FLT_CTL_OPEN) == 8);
++C_ASSERT(sizeof(FLT_CTL_NAME) == 4);
+ 
+ typedef struct _FILTER_NAME
+ {
+diff --git a/drivers/filters/fltmgr/CMakeLists.txt b/drivers/filters/fltmgr/CMakeLists.txt
+index 921624b0a13d5a2f490a10ef595e9a8bfabc37cb..9fa59716c604671015b5a2525e40aecf923b66bd 100644
+--- a/drivers/filters/fltmgr/CMakeLists.txt
++++ b/drivers/filters/fltmgr/CMakeLists.txt
+@@ -14,6 +14,7 @@ list(APPEND SOURCE
+     Messaging.c
+     Misc.c
+     Object.c
++    Query.c
+     Registry.c
+     Unload.c
+     Volume.c
+diff --git a/drivers/filters/fltmgr/Dispatch.c b/drivers/filters/fltmgr/Dispatch.c
+index 7c4c57eaa30f9a6ecb332a01f6a51e4af5f43afc..d87a9e5cf6c2540f63412ff08470843eccaa079a 100644
+--- a/drivers/filters/fltmgr/Dispatch.c
++++ b/drivers/filters/fltmgr/Dispatch.c
+@@ -24,11 +24,136 @@ HandleLoadUnloadIoctl(
+     _Inout_ PIRP Irp
+ );
+ 
+-NTSTATUS
+-HandleFindFirstIoctl(
+-    _In_ PDEVICE_OBJECT DeviceObject,
+-    _Inout_ PIRP Irp
+-);
++/* Context of an open manager *file object*. Duplicated handles share it;
++ * independent searches do not. The CCB is released at final close. */
++typedef struct _FLT_QUERY_CCB
++{
++    ULONG Type;
++    union
++    {
++        struct
++        {
++            FAST_MUTEX Lock;
++            ULONG NextIndex;
++        } Search;
++        ULONGLONG FilterId;
++    };
++} FLT_QUERY_CCB, *PFLT_QUERY_CCB;
++
++static NTSTATUS
++FltpOpenQuery(_Inout_ PIRP Irp, _In_ PIO_STACK_LOCATION Stack)
++{
++    PFLT_CTL_OPEN Open = Irp->AssociatedIrp.SystemBuffer;
++    ULONG Length = Stack->Parameters.DeviceIoControl.InputBufferLength;
++    UNICODE_STRING Name;
++    PFLT_QUERY_CCB Ccb;
++    NTSTATUS Status;
++
++    if (!Open || Length < sizeof(*Open))
++        return STATUS_INVALID_PARAMETER;
++    if (!FltpRegistrationReady())
++        return STATUS_FLT_NOT_INITIALIZED;
++    switch (Open->Type)
++    {
++        case FLT_CTL_FILTER_SEARCH:
++            if (Open->DataOffset != 0 || Length != sizeof(*Open))
++                return STATUS_INVALID_PARAMETER;
++            break;
++
++        case FLT_CTL_NAMED_FILTER:
++        {
++            PFLT_CTL_NAME Data = (PFLT_CTL_NAME)(Open + 1);
++            if (Open->DataOffset != sizeof(*Open) ||
++                Length < sizeof(*Open) + sizeof(*Data) ||
++                Data->Offset != sizeof(*Data) ||
++                Data->Length % sizeof(WCHAR) ||
++                Data->Length > FILTER_NAME_MAX_BYTES ||
++                Data->Length != Length - sizeof(*Open) - sizeof(*Data))
++                return STATUS_INVALID_PARAMETER;
++            Name.Buffer = (PWCHAR)(Data + 1);
++            Name.MaximumLength = Name.Length = Data->Length;
++            break;
++        }
++        default:
++            return STATUS_NOT_SUPPORTED;
++    }
++
++    Ccb = ExAllocatePoolWithTag(NonPagedPool, sizeof(*Ccb), FM_TAG_CCB);
++    if (!Ccb)
++        return STATUS_INSUFFICIENT_RESOURCES;
++    Ccb->Type = Open->Type;
++    if (Ccb->Type == FLT_CTL_FILTER_SEARCH)
++    {
++        ExInitializeFastMutex(&Ccb->Search.Lock);
++        Ccb->Search.NextIndex = 0;
++    }
++    else
++    {
++        Status = FltpGetFilterQueryId(&Name, &Ccb->FilterId);
++        if (!NT_SUCCESS(Status))
++        {
++            ExFreePoolWithTag(Ccb, FM_TAG_CCB);
++            return Status;
++        }
++    }
++    if (InterlockedCompareExchangePointer(&Stack->FileObject->FsContext2, Ccb, NULL))
++    {
++        ExFreePoolWithTag(Ccb, FM_TAG_CCB);
++        return STATUS_INVALID_DEVICE_STATE;
++    }
++    return STATUS_SUCCESS;
++}
++
++static NTSTATUS
++FltpQueryInformation(_Inout_ PIRP Irp, _In_ PIO_STACK_LOCATION Stack)
++{
++    ULONG Code = Stack->Parameters.DeviceIoControl.IoControlCode;
++    ULONG Size = Stack->Parameters.DeviceIoControl.OutputBufferLength;
++    PVOID Buffer = Irp->AssociatedIrp.SystemBuffer;
++    FILTER_INFORMATION_CLASS Class;
++    PFLT_QUERY_CCB Ccb;
++    ULONG Returned;
++    NTSTATUS Status;
++
++    if (Stack->Parameters.DeviceIoControl.InputBufferLength < sizeof(Class) || !Buffer)
++        return STATUS_INVALID_PARAMETER;
++    /* METHOD_BUFFERED: input and output share the same system buffer. */
++    Class = *(PFILTER_INFORMATION_CLASS)Buffer;
++    Ccb = InterlockedCompareExchangePointer(&Stack->FileObject->FsContext2, NULL, NULL);
++    if (!Ccb)
++        return STATUS_INVALID_HANDLE;
++    if (Code == IOCTL_FILTER_GET_INFO)
++    {
++        if (Ccb->Type != FLT_CTL_NAMED_FILTER)
++            return STATUS_INVALID_HANDLE;
++        Status = FltpQueryFilterById(Ccb->FilterId, Class, Buffer, Size, &Returned);
++    }
++    else
++    {
++        ULONG Index;
++        if (Ccb->Type != FLT_CTL_FILTER_SEARCH)
++            return STATUS_INVALID_HANDLE;
++
++        ExAcquireFastMutex(&Ccb->Search.Lock);
++        Index = Code == IOCTL_FILTER_FIND_FIRST ? 0 : Ccb->Search.NextIndex;
++        Status = FltEnumerateFilterInformation(Index, Class, Buffer, Size, &Returned);
++        if (NT_SUCCESS(Status))
++            Ccb->Search.NextIndex = Index + 1;
++        ExReleaseFastMutex(&Ccb->Search.Lock);
++    }
++
++    if (Status == STATUS_BUFFER_TOO_SMALL)
++    {
++        /* The native protocol returns a warning and the REQUIRED size in
++         * the IOSB. This is not a byte count to copy to the user buffer. */
++        Irp->Flags &= ~IRP_INPUT_OPERATION;
++        Irp->IoStatus.Information = Returned;
++        return STATUS_FLT_BUFFER_TOO_SMALL;
++    }
++    if (NT_SUCCESS(Status))
++        Irp->IoStatus.Information = Returned;
++    return Status;
++}
+ 
+ 
+ /* sdsfds *******************************************************************/
+@@ -43,6 +168,7 @@ FltpDeviceControlHandler(_In_ PDEVICE_OBJECT DeviceObject,
+ 
+     StackPtr = IoGetCurrentIrpStackLocation(Irp);
+     FLT_ASSERT(StackPtr->MajorFunction == IRP_MJ_DEVICE_CONTROL);
++    Irp->IoStatus.Information = 0;
+ 
+     ControlCode = StackPtr->Parameters.DeviceIoControl.IoControlCode;
+     switch (ControlCode)
+@@ -56,7 +182,7 @@ FltpDeviceControlHandler(_In_ PDEVICE_OBJECT DeviceObject,
+             break;
+ 
+         case IOCTL_FILTER_CREATE:
+-            Status = STATUS_NOT_SUPPORTED;
++            Status = FltpOpenQuery(Irp, StackPtr);
+             break;
+ 
+         case IOCTL_FILTER_ATTATCH:
+@@ -80,15 +206,9 @@ FltpDeviceControlHandler(_In_ PDEVICE_OBJECT DeviceObject,
+             break;
+ 
+         case IOCTL_FILTER_FIND_FIRST:
+-            Status = STATUS_NOT_SUPPORTED;
+-            break;
+-
+         case IOCTL_FILTER_FIND_NEXT:
+-            Status = STATUS_NOT_SUPPORTED;
+-            break;
+-
+         case IOCTL_FILTER_GET_INFO:
+-            Status = STATUS_NOT_SUPPORTED;
++            Status = FltpQueryInformation(Irp, StackPtr);
+             break;
+ 
+         default:
+@@ -105,9 +225,11 @@ FltpDispatchHandler(_In_ PDEVICE_OBJECT DeviceObject,
+ {
+     PIO_STACK_LOCATION StackPtr;
+     StackPtr = IoGetCurrentIrpStackLocation(Irp);
+-    UNREFERENCED_PARAMETER(StackPtr);
+-
+-    // implement me
++    if (StackPtr->MajorFunction == IRP_MJ_CLOSE && StackPtr->FileObject->FsContext2)
++    {
++        ExFreePoolWithTag(StackPtr->FileObject->FsContext2, FM_TAG_CCB);
++        StackPtr->FileObject->FsContext2 = NULL;
++    }
+ 
+     return STATUS_SUCCESS;
+ }
+diff --git a/drivers/filters/fltmgr/Filter.c b/drivers/filters/fltmgr/Filter.c
+index 67ebf99a4a83f41f177e335817c28a313eb5af2f..ee58a68e36530cd78ec1791a898a89d3001e47ba 100644
+--- a/drivers/filters/fltmgr/Filter.c
++++ b/drivers/filters/fltmgr/Filter.c
+@@ -356,18 +356,6 @@ FltStartFiltering(_In_ PFLT_FILTER Filter)
+     return Status;
+ }
+ 
+-NTSTATUS
+-NTAPI
+-FltGetFilterFromName(_In_ PCUNICODE_STRING FilterName,
+-                     _Out_ PFLT_FILTER *RetFilter)
+-{
+-   UNIMPLEMENTED;
+-    UNREFERENCED_PARAMETER(FilterName);
+-    *RetFilter = NULL;
+-    return STATUS_NOT_IMPLEMENTED;
+-}
+-
+-
+ /* INTERNAL FUNCTIONS ******************************************************/
+ 
+ NTSTATUS
+diff --git a/drivers/filters/fltmgr/fltmgr.spec b/drivers/filters/fltmgr/fltmgr.spec
+index 1812f305a8812f205669c384d907cc4d77a2e713..5853abe1c60e9f55c9648b6f505cf9340af3bbea 100644
+--- a/drivers/filters/fltmgr/fltmgr.spec
++++ b/drivers/filters/fltmgr/fltmgr.spec
+@@ -22,6 +22,10 @@
+  @ stdcall FltAttachVolume(ptr ptr ptr ptr)
+  @ stdcall FltGetDestinationFileNameInformation(ptr ptr ptr ptr long long ptr)
+  @ stdcall FltReleaseFileNameInformation(ptr)
++ @ stdcall FltEnumerateFilterInformation(long long ptr long ptr)
++ @ stdcall FltEnumerateFilters(ptr long ptr)
++ @ stdcall FltGetFilterFromName(ptr ptr)
++ @ stdcall FltGetFilterInformation(ptr long ptr long ptr)
+ 
+ 24 stdcall FltLoadFilter(ptr)
+ 25 stdcall FltUnloadFilter(ptr)
+diff --git a/drivers/filters/fltmgr/fltmgrint.h b/drivers/filters/fltmgr/fltmgrint.h
+index b42731f54c64373bb7d65e0b715f3b550bff7962..3867463bb8badbb0c16454b32905a60f9f9bc859 100644
+--- a/drivers/filters/fltmgr/fltmgrint.h
++++ b/drivers/filters/fltmgr/fltmgrint.h
+@@ -122,6 +122,10 @@ typedef struct _FLT_FILTER   // size = 0x120
+     UNICODE_STRING AltitudeInteger;
+     UNICODE_STRING AltitudeFraction;
+ 
++    /* Nonzero only after the first user-mode query handle is opened.
++     * Protected by FilterListLock; never reused for another registration. */
++    ULONGLONG QueryId;
++
+ }  FLT_FILTER, *PFLT_FILTER;
+ 
+ typedef enum _FLT_INSTANCE_FLAGS
+@@ -450,4 +454,19 @@ FltpDeviceControlHandler(
+ 
++NTSTATUS
++FltpGetFilterQueryId(
++    _In_ PCUNICODE_STRING Name,
++    _Out_ PULONGLONG Id
++);
++
++NTSTATUS
++FltpQueryFilterById(
++    _In_ ULONGLONG Id,
++    _In_ FILTER_INFORMATION_CLASS InformationClass,
++    _Out_writes_bytes_to_opt_(BufferSize, *BytesReturned) PVOID Buffer,
++    _In_ ULONG BufferSize,
++    _Out_ PULONG BytesReturned
++);
++
+ NTSTATUS
+ FltpDispatchHandler(
+     _In_ PDEVICE_OBJECT DeviceObject,
+diff --git a/drivers/filters/fltmgr/Interface.c b/drivers/filters/fltmgr/Interface.c
+index 7e88b4dcc88cb972391ea3b9c0441332f1a50ad4..96cf757efdca217c25fe2a2a9a5da661949942fd 100644
+--- a/drivers/filters/fltmgr/Interface.c
++++ b/drivers/filters/fltmgr/Interface.c
+@@ -360,7 +360,6 @@ FltpDeviceControl(_In_ PDEVICE_OBJECT DeviceObject,
+         if (Status != STATUS_REPARSE)
+         {
+             Irp->IoStatus.Status = Status;
+-            Irp->IoStatus.Information = 0;
+             IoCompleteRequest(Irp, 0);
+         }
+ 
+diff --git a/drivers/filters/fltmgr/Query.c b/drivers/filters/fltmgr/Query.c
+new file mode 100644
+index 0000000000000000000000000000000000000000..ab5e494415a87e32130999dbc4aa2cab994becd3
+--- /dev/null
++++ b/drivers/filters/fltmgr/Query.c
+@@ -0,0 +1,372 @@
++/*
++ * Queries against the list of registered minifilters.
++ *
++ * Copyright (c) 2026 Kundows contributors
++ * SPDX-License-Identifier: MIT
++ *
++ * Permission is hereby granted, free of charge, to any person obtaining a copy
++ * of this software and associated documentation files (the "Software"), to deal
++ * in the Software without restriction, including without limitation the rights
++ * to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
++ * copies of the Software, and to permit persons to whom the Software is
++ * furnished to do so, subject to the following conditions:
++ *
++ * The above copyright notice and this permission notice shall be included in all
++ * copies or substantial portions of the Software.
++ *
++ * THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
++ * IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
++ * FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
++ * AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
++ * LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
++ * OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
++ * SOFTWARE.
++ */
++
++#include "fltmgr.h"
++#include "fltmgrint.h"
++
++static ULONGLONG LastQueryId;
++
++/* Called with FilterListLock held. Do not expose a pointer without rundown. */
++static NTSTATUS
++FltpReferenceListedFilter(_In_ PFLT_FILTER Filter)
++{
++    if (FlagOn(Filter->Base.Flags, FLT_OBFL_DRAINING))
++        return STATUS_FLT_DELETING_OBJECT;
++    return FltObjectReference(Filter);
++}
++
++/* RtlEqualUnicodeString requires PASSIVE_LEVEL. This DDI allows APC_LEVEL. */
++static BOOLEAN
++FltpEqualFilterNames(_In_ PCUNICODE_STRING First,
++                     _In_ PCUNICODE_STRING Second)
++{
++    ULONG i;
++
++    if (First->Length != Second->Length)
++        return FALSE;
++    for (i = 0; i < First->Length / sizeof(WCHAR); i++)
++    {
++        if (RtlUpcaseUnicodeChar(First->Buffer[i]) != RtlUpcaseUnicodeChar(Second->Buffer[i]))
++            return FALSE;
++    }
++    return TRUE;
++}
++
++/* Borrowed pointer, valid only while the caller holds FilterListLock. */
++static PFLT_FILTER
++FltpFindFilterByName(_In_ PCUNICODE_STRING Name)
++{
++    PLIST_ENTRY Entry;
++
++    for (Entry = FilterList.Flink; Entry != &FilterList; Entry = Entry->Flink)
++    {
++        PFLT_FILTER Filter = CONTAINING_RECORD(Entry, FLT_FILTER, Base.PrimaryLink);
++        if (FltpEqualFilterNames(&Filter->Name, Name))
++            return Filter;
++    }
++    return NULL;
++}
++
++CODE_SEG("PAGE")
++NTSTATUS
++FLTAPI
++FltGetFilterFromName(_In_ PCUNICODE_STRING FilterName,
++                     _Outptr_ PFLT_FILTER *RetFilter)
++{
++    PFLT_FILTER Filter;
++    NTSTATUS Status = STATUS_FLT_FILTER_NOT_FOUND;
++
++    PAGED_CODE();
++    if (!RetFilter)
++        return STATUS_INVALID_PARAMETER;
++    *RetFilter = NULL;
++    if (!FilterName || (FilterName->Length && !FilterName->Buffer) ||
++        (FilterName->Length % sizeof(WCHAR)))
++        return STATUS_INVALID_PARAMETER;
++    if (!FltpRegistrationReady())
++        return STATUS_FLT_NOT_INITIALIZED;
++
++    KeEnterCriticalRegion();
++    ExAcquireResourceSharedLite(&FilterListLock, TRUE);
++    Filter = FltpFindFilterByName(FilterName);
++    if (Filter)
++    {
++        Status = FltpReferenceListedFilter(Filter);
++        if (NT_SUCCESS(Status))
++            *RetFilter = Filter;
++    }
++    ExReleaseResourceLite(&FilterListLock);
++    KeLeaveCriticalRegion();
++    return Status;
++}
++
++/* An HFILTER must not keep unregister blocked while a user is idle, or
++ * silently switch to a new registration with the same service name. */
++CODE_SEG("PAGE")
++NTSTATUS
++FltpGetFilterQueryId(_In_ PCUNICODE_STRING Name,
++                     _Out_ PULONGLONG Id)
++{
++    PFLT_FILTER Filter;
++    NTSTATUS Status = STATUS_SUCCESS;
++
++    PAGED_CODE();
++    KeEnterCriticalRegion();
++    ExAcquireResourceExclusiveLite(&FilterListLock, TRUE);
++    Filter = FltpFindFilterByName(Name);
++    if (!Filter)
++        Status = STATUS_FLT_FILTER_NOT_FOUND;
++    else if (FlagOn(Filter->Base.Flags, FLT_OBFL_DRAINING))
++        Status = STATUS_FLT_DELETING_OBJECT;
++    else if (!Filter->QueryId && LastQueryId == (ULONGLONG)-1)
++        Status = STATUS_INSUFFICIENT_RESOURCES;
++    else
++    {
++        if (!Filter->QueryId)
++            Filter->QueryId = ++LastQueryId;
++        *Id = Filter->QueryId;
++    }
++    ExReleaseResourceLite(&FilterListLock);
++    KeLeaveCriticalRegion();
++    return Status;
++}
++
++CODE_SEG("PAGE")
++NTSTATUS
++FLTAPI
++FltEnumerateFilters(_Out_writes_to_opt_(FilterListSize, *NumberFiltersReturned) PFLT_FILTER *Filters,
++                    _In_ ULONG FilterListSize,
++                    _Out_ PULONG NumberFiltersReturned)
++{
++    PLIST_ENTRY Entry;
++    ULONG Count = 0, Referenced = 0;
++    NTSTATUS Status = STATUS_SUCCESS;
++
++    PAGED_CODE();
++    if (!NumberFiltersReturned)
++        return STATUS_INVALID_PARAMETER;
++    *NumberFiltersReturned = 0;
++    if (FilterListSize && !Filters)
++        return STATUS_INVALID_PARAMETER;
++    if (!FltpRegistrationReady())
++        return STATUS_FLT_NOT_INITIALIZED;
++
++    /* Count and acquire under the same lock. No partial references on a
++     * sizing call, even when a new filter registered since the last call. */
++    KeEnterCriticalRegion();
++    ExAcquireResourceSharedLite(&FilterListLock, TRUE);
++    for (Entry = FilterList.Flink; Entry != &FilterList; Entry = Entry->Flink)
++        Count++;
++
++    if (Count > FilterListSize)
++    {
++        *NumberFiltersReturned = Count;
++        Status = STATUS_BUFFER_TOO_SMALL;
++    }
++    else
++    {
++        for (Entry = FilterList.Flink; Entry != &FilterList; Entry = Entry->Flink)
++        {
++            PFLT_FILTER Filter = CONTAINING_RECORD(Entry, FLT_FILTER, Base.PrimaryLink);
++            Status = FltpReferenceListedFilter(Filter);
++            if (!NT_SUCCESS(Status))
++                break;
++            Filters[Referenced++] = Filter;
++        }
++        if (NT_SUCCESS(Status))
++            *NumberFiltersReturned = Referenced;
++        else
++        {
++            while (Referenced)
++            {
++                FltObjectDereference(Filters[--Referenced]);
++                Filters[Referenced] = NULL;
++            }
++        }
++    }
++    ExReleaseResourceLite(&FilterListLock);
++    KeLeaveCriticalRegion();
++    return Status;
++}
++
++/* Name, altitude and frame are set before publication and remain valid
++ * under rundown. Instance membership is protected by its own resource. */
++static NTSTATUS
++FltpGetFilterInformation(_In_ PFLT_FILTER Filter,
++                         _In_ FILTER_INFORMATION_CLASS InformationClass,
++                         _Out_writes_bytes_to_opt_(BufferSize, *BytesReturned) PVOID Buffer,
++                         _In_ ULONG BufferSize,
++                         _Out_ PULONG BytesReturned)
++{
++    PFILTER_FULL_INFORMATION Full = Buffer;
++    PFILTER_AGGREGATE_BASIC_INFORMATION Basic = Buffer;
++    ULONG Required, Instances, AltitudeOffset = 0;
++
++    if (InformationClass == FilterFullInformation)
++    {
++        Required = FIELD_OFFSET(FILTER_FULL_INFORMATION, FilterNameBuffer) + Filter->Name.Length;
++    }
++    else if (InformationClass == FilterAggregateBasicInformation)
++    {
++        AltitudeOffset = sizeof(*Basic) + Filter->Name.Length;
++        if (AltitudeOffset > MAXUSHORT)
++            return STATUS_INTEGER_OVERFLOW;
++        Required = AltitudeOffset + Filter->DefaultAltitude.Length;
++    }
++    else
++        return STATUS_INVALID_PARAMETER;
++
++    if (!Filter->Frame)
++        return STATUS_INVALID_DEVICE_STATE;
++    *BytesReturned = Required;
++    if (BufferSize < Required)
++        return STATUS_BUFFER_TOO_SMALL;
++
++    KeEnterCriticalRegion();
++    ExAcquireResourceSharedLite(&Filter->InstanceList.rLock, TRUE);
++    Instances = Filter->InstanceList.rCount;
++    ExReleaseResourceLite(&Filter->InstanceList.rLock);
++    KeLeaveCriticalRegion();
++
++    if (InformationClass == FilterFullInformation)
++    {
++        Full->NextEntryOffset = 0;
++        Full->FrameID = Filter->Frame->FrameID;
++        Full->NumberOfInstances = Instances;
++        Full->FilterNameLength = Filter->Name.Length;
++        RtlCopyMemory(Full->FilterNameBuffer, Filter->Name.Buffer, Filter->Name.Length);
++    }
++    else
++    {
++        Basic->NextEntryOffset = 0;
++        Basic->Flags = FLTFL_AGGREGATE_INFO_IS_MINIFILTER;
++        Basic->Type.MiniFilter.FrameID = Filter->Frame->FrameID;
++        Basic->Type.MiniFilter.NumberOfInstances = Instances;
++        Basic->Type.MiniFilter.FilterNameLength = Filter->Name.Length;
++        Basic->Type.MiniFilter.FilterNameBufferOffset = sizeof(*Basic);
++        Basic->Type.MiniFilter.FilterAltitudeLength = Filter->DefaultAltitude.Length;
++        Basic->Type.MiniFilter.FilterAltitudeBufferOffset = (USHORT)AltitudeOffset;
++        RtlCopyMemory(Basic + 1, Filter->Name.Buffer, Filter->Name.Length);
++        RtlCopyMemory((PUCHAR)Buffer + AltitudeOffset, Filter->DefaultAltitude.Buffer,
++                      Filter->DefaultAltitude.Length);
++    }
++    return STATUS_SUCCESS;
++}
++
++CODE_SEG("PAGE")
++NTSTATUS
++FLTAPI
++FltGetFilterInformation(_In_ PFLT_FILTER Filter,
++                        _In_ FILTER_INFORMATION_CLASS InformationClass,
++                        _Out_writes_bytes_to_opt_(BufferSize, *BytesReturned) PVOID Buffer,
++                        _In_ ULONG BufferSize,
++                        _Out_ PULONG BytesReturned)
++{
++    NTSTATUS Status;
++
++    PAGED_CODE();
++    if (!BytesReturned)
++        return STATUS_INVALID_PARAMETER;
++    *BytesReturned = 0;
++    if (!Filter || (BufferSize && !Buffer))
++        return STATUS_INVALID_PARAMETER;
++    Status = FltObjectReference(Filter);
++    if (NT_SUCCESS(Status))
++    {
++        Status = FltpGetFilterInformation(Filter, InformationClass, Buffer, BufferSize, BytesReturned);
++        FltObjectDereference(Filter);
++    }
++    return Status;
++}
++
++CODE_SEG("PAGE")
++NTSTATUS
++FltpQueryFilterById(_In_ ULONGLONG Id,
++                    _In_ FILTER_INFORMATION_CLASS InformationClass,
++                    _Out_writes_bytes_to_opt_(BufferSize, *BytesReturned) PVOID Buffer,
++                    _In_ ULONG BufferSize,
++                    _Out_ PULONG BytesReturned)
++{
++    PLIST_ENTRY Entry;
++    PFLT_FILTER Filter = NULL;
++    NTSTATUS Status = STATUS_FLT_DELETING_OBJECT;
++
++    PAGED_CODE();
++    FLT_ASSERT(Id != 0);
++    *BytesReturned = 0;
++    KeEnterCriticalRegion();
++    ExAcquireResourceSharedLite(&FilterListLock, TRUE);
++    for (Entry = FilterList.Flink; Entry != &FilterList; Entry = Entry->Flink)
++    {
++        Filter = CONTAINING_RECORD(Entry, FLT_FILTER, Base.PrimaryLink);
++        if (Filter->QueryId == Id)
++        {
++            Status = FltpReferenceListedFilter(Filter);
++            break;
++        }
++    }
++    ExReleaseResourceLite(&FilterListLock);
++    KeLeaveCriticalRegion();
++    if (NT_SUCCESS(Status))
++    {
++        Status = FltpGetFilterInformation(Filter, InformationClass, Buffer, BufferSize, BytesReturned);
++        FltObjectDereference(Filter);
++    }
++    return Status;
++}
++
++#ifdef FLTMGR_AGGREGATE_INDEX
++#include "AggregateIndex.inc"
++#else
++CODE_SEG("PAGE")
++NTSTATUS
++FLTAPI
++FltEnumerateFilterInformation(_In_ ULONG Index,
++                              _In_ FILTER_INFORMATION_CLASS InformationClass,
++                              _Out_writes_bytes_to_opt_(BufferSize, *BytesReturned) PVOID Buffer,
++                              _In_ ULONG BufferSize,
++                              _Out_ PULONG BytesReturned)
++{
++    PLIST_ENTRY Entry;
++    PFLT_FILTER Filter = NULL;
++    NTSTATUS Status = STATUS_NO_MORE_ENTRIES;
++
++    PAGED_CODE();
++    if (!BytesReturned)
++        return STATUS_INVALID_PARAMETER;
++    *BytesReturned = 0;
++    if (BufferSize && !Buffer)
++        return STATUS_INVALID_PARAMETER;
++    /* Aggregate enumeration also includes legacy drivers. Never present
++     * the minifilter-only list as a complete aggregate result. */
++    if (InformationClass == FilterAggregateBasicInformation)
++        return STATUS_NOT_SUPPORTED;
++    if (InformationClass != FilterFullInformation)
++        return STATUS_INVALID_PARAMETER;
++    if (!FltpRegistrationReady())
++        return STATUS_FLT_NOT_INITIALIZED;
++
++    KeEnterCriticalRegion();
++    ExAcquireResourceSharedLite(&FilterListLock, TRUE);
++    /* Registration maintains the list in descending altitude order. */
++    for (Entry = FilterList.Flink; Entry != &FilterList; Entry = Entry->Flink)
++    {
++        if (!Index--)
++        {
++            Filter = CONTAINING_RECORD(Entry, FLT_FILTER, Base.PrimaryLink);
++            Status = FltpReferenceListedFilter(Filter);
++            break;
++        }
++    }
++    ExReleaseResourceLite(&FilterListLock);
++    KeLeaveCriticalRegion();
++    if (NT_SUCCESS(Status))
++    {
++        Status = FltpGetFilterInformation(Filter, InformationClass, Buffer, BufferSize, BytesReturned);
++        FltObjectDereference(Filter);
++    }
++    return Status;
++}
++#endif

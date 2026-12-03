@@ -1,0 +1,7 @@
+# UNLOAD: veto, accepted unregister and same-name reload
+
+[Build.cmd](Build.cmd) and [Pack.py](Pack.py) build both serial fixtures using the in-tree WDK client and public probe. Follow the [RC2 instructions](../RC2/README.md) for the stock BootCD, media and identity checks. Keep the host-generated `UNID.TXT` for scoring. The historical receipt identifies the earlier approved media, not any newly assembled CD.
+
+[RunUn.cmd](RunUn.cmd) targets only `QAUNMINI` in the test guest. It starts from an empty mini inventory and runs the installed `fltmc.exe unload QAUNMINI`. [VetoMini.c](VetoMini.c) records the callback flags, count and return from unregister in its own service key. The first optional request returns `801F0010` and leaves the service running and freshly queryable. The second allows unregister; a fresh search is empty. Reload uses the same service and SYS; the final SCM stop has the mandatory flag. A successful status query or a zero CLI exit alone proves none of these transitions.
+
+[CheckUnload.py](CheckUnload.py) correlates the public result, state, fresh Full and named queries, callback witnesses and cleanup. The [five historical guest scores](../../Analysis/RC2Guest.md) were serial. These calls are not a test of a concurrent STOP. [TestScore.py](TestScore.py) runs offline negative controls on the checker. If interrupted, keep logs and use the runner's `UNDO` mode with the same installer hash and fixture, or revert the private guest.

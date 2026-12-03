@@ -1,5 +1,7 @@
 # 100：FltLib 从卷名取得 DOS 名
 
+> 下文“本分支”及短序列实测专指 `50a98576`。本次合流采用 050 的纯上下文修订；未改变 100 或历史客体记录。
+
 [100-FltLibVolumeDosName.patch](../100-FltLibVolumeDosName.patch) 实现既有的 R3 入口 [`FilterGetDosName`][ddi]。它从调用者给出的卷名查挂载路径，不推算盘号，也不打开 FltMgr。改动限于 `dll/win32/fltlib/`：从 `stubs.c` 删除原来的 `E_NOTIMPL`，在 `volume.c` 实现函数，并将该文件加入 `CMakeLists.txt`。DLL 导出表及内核均未改变。
 
 ## 名称与缓冲区契约

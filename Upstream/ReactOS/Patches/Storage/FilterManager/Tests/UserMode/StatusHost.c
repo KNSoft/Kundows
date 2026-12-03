@@ -20,8 +20,8 @@
  * OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
  * SOFTWARE.
  */
-/* Exercise public load/unload and the DLL's private synchronous control helper.
- * File opens, device I/O and waits use only the fixture below. */
+/* Offline test of the patched public functions; included sources retain their
+ * own notices. File opens, device I/O and waits use only the fixture below. */
 #define WIN32_NO_STATUS
 #include <windef.h>
 #include <winbase.h>
@@ -130,6 +130,7 @@ static ULONG Dos(NTSTATUS status)
 #define NtWaitForSingleObject Wait
 #define RtlNtStatusToDosError Dos
 #include "fltlib.c"
+#include "management.c"
 
 static void Expect(const char *label, HRESULT hr, HRESULT expected)
 {
@@ -190,6 +191,21 @@ void entry(void)
     hr = FilterpManagementControl(FILE_TOKEN, Io.Code, &info, sizeof(info), &buffer, sizeof(buffer), &bytes);
     Expect("control/no more entries", hr, HRESULT_FROM_WIN32(ERROR_NO_MORE_ITEMS));
     CHECK(bytes == 0 && buffer == 0xaaaaaaaa);
+    CHECK(Io.Submits == 1 && Io.Waits == 0 && Io.Events == 1 && Io.EventCloses == 1 && !Io.FileCloses);
+
+    ZeroMemory(&Io, sizeof(Io));
+    Io.Code = IOCTL_FILTER_GET_INFO; Io.Pending = TRUE;
+    Io.Final = STATUS_FLT_BUFFER_TOO_SMALL; Io.Information = 38;
+    bytes = 0;
+    hr = FilterGetInformation(FILE_TOKEN, FilterFullInformation, &buffer, sizeof(buffer), &bytes);
+    Expect("query/pending size", hr, HRESULT_FROM_WIN32(ERROR_INSUFFICIENT_BUFFER));
+    CHECK(bytes == 38 && buffer == 0xaaaaaaaa);
+    CHECK(Io.Submits == 1 && Io.Waits == 1 && Io.Events == 1 && Io.EventCloses == 1 && !Io.FileCloses);
+
+    ZeroMemory(&Io, sizeof(Io));
+    Io.Code = IOCTL_FILTER_FIND_NEXT; Io.Final = STATUS_NO_MORE_ENTRIES;
+    hr = FilterFindNext(FILE_TOKEN, FilterFullInformation, &buffer, sizeof(buffer), &bytes);
+    Expect("find/end", hr, HRESULT_FROM_WIN32(ERROR_NO_MORE_ITEMS));
     CHECK(Io.Submits == 1 && Io.Waits == 0 && Io.Events == 1 && Io.EventCloses == 1 && !Io.FileCloses);
     printf("PASS StatusHost (%u-bit); all device I/O was simulated\n", (unsigned)(8 * sizeof(PVOID)));
     exit(0);

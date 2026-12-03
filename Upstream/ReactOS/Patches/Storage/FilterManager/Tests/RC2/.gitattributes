@@ -1,0 +1,4 @@
+# Text receipts compared byte-for-byte with the approved guest media.
+seven-hashes.json text eol=lf
+AGGID.TXT -text
+UNID.TXT -text

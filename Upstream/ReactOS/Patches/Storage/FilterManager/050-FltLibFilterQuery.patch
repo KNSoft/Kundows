@@ -1,0 +1,289 @@
+diff --git a/dll/win32/fltlib/CMakeLists.txt b/dll/win32/fltlib/CMakeLists.txt
+index c138c74dfe1..ed58660608f 100644
+--- a/dll/win32/fltlib/CMakeLists.txt
++++ b/dll/win32/fltlib/CMakeLists.txt
+@@ -9,5 +9,6 @@ include_directories(
+ 
+ list(APPEND SOURCE
+     fltlib.c
++    management.c
+     message.c
+     stubs.c
+diff --git a/dll/win32/fltlib/fltlib.spec b/dll/win32/fltlib/fltlib.spec
+index a7eb3f81ece..209bc379524 100644
+--- a/dll/win32/fltlib/fltlib.spec
++++ b/dll/win32/fltlib/fltlib.spec
+@@ -6,7 +6,7 @@
+ @ stdcall FilterDetach(wstr wstr wstr)
+ @ stdcall FilterFindClose(ptr)
+ @ stdcall FilterFindFirst(long ptr long ptr ptr)
+-@ stdcall FilterFindNext(ptr ptr long ptr ptr)
++@ stdcall FilterFindNext(ptr long ptr long ptr)
+ @ stdcall FilterGetDosName(wstr wstr long)
+ @ stdcall FilterGetInformation(ptr long ptr long ptr)
+ @ stdcall FilterGetMessage(ptr ptr long ptr)
+diff --git a/dll/win32/fltlib/management.c b/dll/win32/fltlib/management.c
+new file mode 100644
+index 00000000000..9be4745c873
+--- /dev/null
++++ b/dll/win32/fltlib/management.c
+@@ -0,0 +1,155 @@
++/*
++ * Copyright (c) 2026 Kundows contributors
++ * SPDX-License-Identifier: MIT
++ *
++ * Permission is hereby granted, free of charge, to any person obtaining a copy
++ * of this software and associated documentation files (the "Software"), to deal
++ * in the Software without restriction, including without limitation the rights
++ * to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
++ * copies of the Software, and to permit persons to whom the Software is
++ * furnished to do so, subject to the following conditions:
++ *
++ * The above copyright notice and this permission notice shall be included in all
++ * copies or substantial portions of the Software.
++ *
++ * THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
++ * IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
++ * FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
++ * AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
++ * LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
++ * OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
++ * SOFTWARE.
++ */
++
++#define WIN32_NO_STATUS
++#include <windef.h>
++#include <winbase.h>
++#define NTOS_MODE_USER
++#include <ndk/iofuncs.h>
++#include <ndk/rtlfuncs.h>
++#include <fltuser.h>
++#include <fltmgr_shared.h>
++#include "fltlib.h"
++
++/* The manager binds either a search cursor or one registered filter to the
++ * file object. The caller owns the handle only after a successful bind. */
++static HRESULT
++FilterpOpenManagement(PFLT_CTL_OPEN Request, DWORD Size, PDWORD BytesReturned, PHANDLE Result)
++{
++    const BOOL Named = (Request->Type == FLT_CTL_NAMED_FILTER);
++    HANDLE File;
++    HRESULT hr;
++
++    File = CreateFileW(L"\\\\.\\FltMgr",
++                       Named ? GENERIC_READ | GENERIC_WRITE : GENERIC_READ,
++                       Named ? FILE_SHARE_READ | FILE_SHARE_WRITE : FILE_SHARE_READ,
++                       NULL, OPEN_EXISTING,
++                       FILE_ATTRIBUTE_NORMAL | (Named ? FILE_FLAG_OVERLAPPED : 0), NULL);
++    if (File == INVALID_HANDLE_VALUE)
++        return HRESULT_FROM_WIN32(GetLastError());
++
++    hr = FilterpManagementControl(File, IOCTL_FILTER_CREATE, Request, Size,
++                                  NULL, 0, BytesReturned);
++    if (FAILED(hr))
++        CloseHandle(File);
++    else
++        *Result = File;
++    return hr;
++}
++
++/* Class support, ordering and position on retry belong to the manager. */
++static HRESULT
++FilterpReadRecord(HANDLE File, ULONG Code, FILTER_INFORMATION_CLASS Class,
++                  LPVOID Buffer, DWORD Size, LPDWORD BytesReturned)
++{
++    if (!BytesReturned || (Size && !Buffer))
++        return E_INVALIDARG;
++    return FilterpManagementControl(File, Code, &Class, sizeof(Class),
++                                    Buffer, Size, BytesReturned);
++}
++
++HRESULT WINAPI
++FilterFindFirst(FILTER_INFORMATION_CLASS Class, LPVOID Buffer, DWORD Size,
++                LPDWORD BytesReturned, LPHANDLE FindHandle)
++{
++    FLT_CTL_OPEN Bind = {FLT_CTL_FILTER_SEARCH, 0};
++    HANDLE File;
++    HRESULT hr;
++
++    if (!FindHandle)
++        return E_INVALIDARG;
++    *FindHandle = INVALID_HANDLE_VALUE;
++    if (!BytesReturned || (Size && !Buffer))
++        return E_INVALIDARG;
++
++    hr = FilterpOpenManagement(&Bind, sizeof(Bind), BytesReturned, &File);
++    if (SUCCEEDED(hr))
++    {
++        hr = FilterpReadRecord(File, IOCTL_FILTER_FIND_FIRST, Class, Buffer, Size, BytesReturned);
++        if (FAILED(hr))
++            CloseHandle(File);
++        else
++            *FindHandle = File;
++    }
++    return hr;
++}
++
++HRESULT WINAPI
++FilterFindNext(HANDLE FindHandle, FILTER_INFORMATION_CLASS Class,
++               LPVOID Buffer, DWORD Size, LPDWORD BytesReturned)
++{
++    return FilterpReadRecord(FindHandle, IOCTL_FILTER_FIND_NEXT, Class, Buffer, Size, BytesReturned);
++}
++
++HRESULT WINAPI
++FilterFindClose(HANDLE FindHandle)
++{
++    return CloseHandle(FindHandle) ? S_OK : HRESULT_FROM_WIN32(GetLastError());
++}
++
++HRESULT WINAPI
++FilterCreate(LPCWSTR FilterName, HFILTER *FilterHandle)
++{
++    PFLT_CTL_OPEN Bind;
++    PFLT_CTL_NAME Name;
++    SIZE_T Chars;
++    DWORD Size, Transferred;
++    HRESULT hr;
++
++    if (!FilterHandle)
++        return E_INVALIDARG;
++    *FilterHandle = INVALID_HANDLE_VALUE;
++    if (!FilterName)
++        return E_INVALIDARG;
++
++    Chars = wcslen(FilterName);
++    if (Chars > MAXUSHORT / sizeof(WCHAR))
++        return HRESULT_FROM_WIN32(ERROR_FILENAME_EXCED_RANGE);
++    Size = (DWORD)(sizeof(*Bind) + sizeof(*Name) + Chars * sizeof(WCHAR));
++    Bind = HeapAlloc(GetProcessHeap(), 0, Size);
++    if (!Bind)
++        return E_OUTOFMEMORY;
++    Bind->Type = FLT_CTL_NAMED_FILTER;
++    Bind->DataOffset = sizeof(*Bind);
++    Name = (PFLT_CTL_NAME)(Bind + 1);
++    Name->Length = (USHORT)(Chars * sizeof(WCHAR));
++    Name->Offset = sizeof(*Name);
++    CopyMemory(Name + 1, FilterName, Name->Length);
++
++    hr = FilterpOpenManagement(Bind, Size, &Transferred, FilterHandle);
++    HeapFree(GetProcessHeap(), 0, Bind);
++    return hr;
++}
++
++HRESULT WINAPI
++FilterGetInformation(HFILTER FilterHandle, FILTER_INFORMATION_CLASS Class,
++                     LPVOID Buffer, DWORD Size, LPDWORD BytesReturned)
++{
++    return FilterpReadRecord(FilterHandle, IOCTL_FILTER_GET_INFO, Class, Buffer, Size, BytesReturned);
++}
++
++HRESULT WINAPI
++FilterClose(HFILTER FilterHandle)
++{
++    return CloseHandle(FilterHandle) ? S_OK : HRESULT_FROM_WIN32(GetLastError());
++}
+diff --git a/dll/win32/fltlib/stubs.c b/dll/win32/fltlib/stubs.c
+index dec0d7f9c58..121c7731da6 100644
+--- a/dll/win32/fltlib/stubs.c
++++ b/dll/win32/fltlib/stubs.c
+@@ -11,25 +11,6 @@
+ #include <winbase.h>
+ #include <fltuser.h>
+ 
+-_Must_inspect_result_
+-HRESULT
+-WINAPI
+-FilterCreate(_In_ LPCWSTR lpFilterName,
+-             _Outptr_ HFILTER *hFilter)
+-{
+-    UNREFERENCED_PARAMETER(lpFilterName);
+-    UNREFERENCED_PARAMETER(hFilter);
+-    return E_NOTIMPL;
+-}
+-
+-HRESULT
+-WINAPI
+-FilterClose(_In_ HFILTER hFilter)
+-{
+-    UNREFERENCED_PARAMETER(hFilter);
+-    return E_NOTIMPL;
+-}
+-
+ _Must_inspect_result_
+ HRESULT
+ WINAPI
+@@ -103,49 +84,6 @@ FilterDetach(_In_ LPCWSTR lpFilterName,
+     return E_NOTIMPL;
+ }
+ 
+-_Must_inspect_result_
+-HRESULT
+-WINAPI
+-FilterFindFirst(_In_ FILTER_INFORMATION_CLASS dwInformationClass,
+-                _Out_writes_bytes_to_(dwBufferSize, *lpBytesReturned) LPVOID lpBuffer,
+-                _In_ DWORD dwBufferSize,
+-                _Out_ LPDWORD lpBytesReturned,
+-                _Out_ LPHANDLE lpFilterFind)
+-{
+-    UNREFERENCED_PARAMETER(dwInformationClass);
+-    UNREFERENCED_PARAMETER(lpBuffer);
+-    UNREFERENCED_PARAMETER(dwBufferSize);
+-    UNREFERENCED_PARAMETER(lpBytesReturned);
+-    UNREFERENCED_PARAMETER(lpFilterFind);
+-    return E_NOTIMPL;
+-}
+-
+-_Must_inspect_result_
+-HRESULT
+-WINAPI
+-FilterFindNext(_In_ HANDLE hFilterFind,
+-               _In_ FILTER_INFORMATION_CLASS dwInformationClass,
+-               _Out_writes_bytes_to_(dwBufferSize, *lpBytesReturned) LPVOID lpBuffer,
+-               _In_ DWORD dwBufferSize,
+-               _Out_ LPDWORD lpBytesReturned)
+-{
+-    UNREFERENCED_PARAMETER(hFilterFind);
+-    UNREFERENCED_PARAMETER(dwInformationClass);
+-    UNREFERENCED_PARAMETER(lpBuffer);
+-    UNREFERENCED_PARAMETER(dwBufferSize);
+-    UNREFERENCED_PARAMETER(lpBytesReturned);
+-    return E_NOTIMPL;
+-}
+-
+-_Must_inspect_result_
+-HRESULT
+-WINAPI
+-FilterFindClose(_In_ HANDLE hFilterFind)
+-{
+-    UNREFERENCED_PARAMETER(hFilterFind);
+-    return E_NOTIMPL;
+-}
+-
+ _Must_inspect_result_
+ HRESULT
+ WINAPI
+@@ -278,23 +216,6 @@ FilterVolumeInstanceFindClose(_In_ HANDLE hVolumeInstanceFind)
+     return E_NOTIMPL;
+ }
+ 
+-_Must_inspect_result_
+-HRESULT
+-WINAPI
+-FilterGetInformation(_In_ HFILTER hFilter,
+-                     _In_ FILTER_INFORMATION_CLASS dwInformationClass,
+-                     _Out_writes_bytes_to_(dwBufferSize, *lpBytesReturned) LPVOID lpBuffer,
+-                     _In_ DWORD dwBufferSize,
+-                     _Out_ LPDWORD lpBytesReturned)
+-{
+-    UNREFERENCED_PARAMETER(hFilter);
+-    UNREFERENCED_PARAMETER(dwInformationClass);
+-    UNREFERENCED_PARAMETER(lpBuffer);
+-    UNREFERENCED_PARAMETER(dwBufferSize);
+-    UNREFERENCED_PARAMETER(lpBytesReturned);
+-    return E_NOTIMPL;
+-}
+-
+ _Must_inspect_result_
+ HRESULT
+ WINAPI

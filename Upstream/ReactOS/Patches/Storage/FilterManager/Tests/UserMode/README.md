@@ -1,0 +1,5 @@
+# Public FltLib probe
+
+From a matching x64 or x86 Native Tools prompt, `Build.cmd <new-output-directory>` builds [FltUserProbe.c](FltUserProbe.c) with SDK headers. Run the EXE alone in an empty test directory so `loaded=` identifies the installed DLL. In `cmd`, `set KUNDOWS_FLT_SCOPE=filters` selects the focused scans, named query, 255/256 boundary and independent retry control. Clear the variable for the full probe. `0` means the selected comparisons completed, `1` means a failure, and `2` means incomplete coverage without failures. Inspect `LIMIT`, `SUMMARY`, returned counts and actual rows, not just the exit code. This probe does not request a real driver load or unload.
+
+The [045-only regression](../../Analysis/FltLibStatus.md) tested the client with simulated I/O before 050. In this checkpoint the [status fixture](StatusHost.c) tests the combined client: its last two cases go through the public functions from 050. See the [RC2 runner instructions](../RC2/README.md). The installed-image five-group test and the separate failing full-scope run are recorded in [RC2Guest.md](../../Analysis/RC2Guest.md).

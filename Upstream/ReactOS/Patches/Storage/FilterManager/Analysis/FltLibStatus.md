@@ -1,5 +1,7 @@
 # FltLib: preserve the manager's result on load and unload
 
+> The joined host fixture runs both pairs of status controls: direct 045 transport and public 050 query/Next. The standalone and RC2 measurements below retain their original scopes.
+
 On the [ReactOS pin][pin], `FilterLoad` and `FilterUnload` translated the request's `NTSTATUS` to a DOS error before building an `HRESULT`. The pin's DOS table does not know the FLT facility: “filter not found” and “client refused” could both become `0x8007013D` (message ID not found). [045](../045-FltLibManagementStatus.patch) keeps the native result until the DLL can distinguish those outcomes.
 
 ## Credit and Windows reference
@@ -15,6 +17,8 @@ The static Windows control was the native `fltLib.dll` from Windows 11 x64 build
 * The patch also provides a **private** synchronous output-buffer helper, `FilterpManagementControl`. It waits on a request-specific event if pending and returns `Information` separately from the status. No public find/get implementation calls it at this stage. The DLL export list, communication-port path and kernel service implementation are unchanged.
 
 ## Reproduce the DLL and the status cases
+
+The standalone instructions and results in this section refer to commit `0fd4cced9fe92537a973d6cbbea57d337a4fe3c9`. In the [RC2 snapshot](../Tests/RC2/README.md) the last two cases use the public 050 functions instead of calling the 045 helper directly.
 
 Use a **disposable clean checkout of this revision** in a path without spaces, with the [build prerequisites](../../../../../../Docs/Building.md). From the checkout root in an x64 Native Tools Command Prompt:
 

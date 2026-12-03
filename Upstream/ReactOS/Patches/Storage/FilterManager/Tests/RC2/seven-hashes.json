@@ -1,0 +1,9 @@
+{
+  "Storage/FilterManager/005-InstallFltMgrDriver.patch": "0f5df5f42501984b869ef5b0970f8dc2454b29152463ea61f1aad56ba7f70c15",
+  "Storage/FilterManager/010-FilterLifetime.patch": "4022fce52c6555e9d4d3ad48e918c29322764f6d456b281c43b28fdeb858ab1e",
+  "Storage/FilterManager/020-FilesystemServiceUnload.patch": "ba7ea35294d24c7d4fab27e2929da542f71c3f0de09739ab427721e9ac0cb98c",
+  "Storage/FilterManager/030-RegisteredFilterQueries.patch": "a660071298aecc52ae4d39662c0afcc054d23096df43bbe8daff181e4db765b5",
+  "Storage/FilterManager/045-FltLibManagementStatus.patch": "770abaa684534071c3432d4879ca5d4505943cb444b98a81df7f6bf68711e35f",
+  "Storage/FilterManager/050-FltLibFilterQuery.patch": "ed14a25112971aae887724d77a340b223999d5d4163586dc2c46780301719453",
+  "Storage/FilterManager/060-AggregateBasicFilterQueries.patch": "bdfc462ed30d51641f117a2f123ac21d8a8d27e21eebbc9593de7fe935a8807f"
+}

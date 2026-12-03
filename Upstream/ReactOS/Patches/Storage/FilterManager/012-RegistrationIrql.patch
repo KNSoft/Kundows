@@ -1,0 +1,855 @@
+diff --git a/drivers/filters/fltmgr/Filter.c b/drivers/filters/fltmgr/Filter.c
+index d71f3f6b211ffc1177e0d67ae8a4ed7fdbca7b14..d8b69713dfe8d8c7fca3c67388247ee6899346aa 100644
+--- a/drivers/filters/fltmgr/Filter.c
++++ b/drivers/filters/fltmgr/Filter.c
+@@ -18,95 +18,81 @@
+ 
+ /* DATA *********************************************************************/
+ 
+-#define SERVICES_KEY L"\\Registry\\Machine\\System\\CurrentControlSet\\Services\\"
+-#define MAX_KEY_LENGTH  0x200
+-
+ LIST_ENTRY FilterList;
+ ERESOURCE FilterListLock;
++static FLTP_FRAME FrameZero;
++static LONG RegistrationReady;
+ 
+-NTSTATUS
+-FltpStartingToDrainObject(
+-    _Inout_ PFLT_OBJECT Object
+-);
+-
+-VOID
+-FltpMiniFilterDriverUnload(
+-);
+-
+-NTSTATUS
+-FltpAttachFrame(
+-    _In_ PUNICODE_STRING Altitude,
+-    _Inout_ PFLTP_FRAME *Frame
+-);
++/* Unload.c arbitrates callback delivery and ordinary unregistration. */
++BOOLEAN FltpUnlinkFilter(_In_ PFLT_FILTER Filter);
+ 
+ static
+ NTSTATUS
+ GetFilterAltitude(
+     _In_ PFLT_FILTER Filter,
+-    _Inout_ PUNICODE_STRING AltitudeString
++    _Out_ PUNICODE_STRING AltitudeString
+ );
+ 
++/* Keep counted views into DefaultAltitude; never round to an integer or
++ * compare by load order. The original spelling is what queries return. */
+ static
+-NTSTATUS
+-GetFilterFrame(
+-    _In_ PFLT_FILTER Filter,
+-    _In_ PUNICODE_STRING Altitude,
+-    _Out_ PFLTP_FRAME *Frame
+-);
+-
+-
+-/* EXPORTED FUNCTIONS ******************************************************/
+-
+-NTSTATUS
+-NTAPI
+-FltLoadFilter(_In_ PCUNICODE_STRING FilterName)
++BOOLEAN
++SplitAltitude(_Inout_ PFLT_FILTER Filter)
+ {
+-    UNICODE_STRING DriverServiceName;
+-    UNICODE_STRING ServicesKey;
+-    CHAR Buffer[MAX_KEY_LENGTH];
+-
+-    /* Setup the base services key */
+-    RtlInitUnicodeString(&ServicesKey, SERVICES_KEY);
+-
+-    /* Initialize the string data */
+-    DriverServiceName.Length = 0;
+-    DriverServiceName.Buffer = (PWCH)Buffer;
+-    DriverServiceName.MaximumLength = MAX_KEY_LENGTH;
++    PWCHAR Digits = Filter->DefaultAltitude.Buffer;
++    ULONG Count = Filter->DefaultAltitude.Length / sizeof(WCHAR);
++    ULONG Dot = Count, First = 0, i;
+ 
+-    /* Create the full service key for this filter */
+-    RtlCopyUnicodeString(&DriverServiceName, &ServicesKey);
+-    RtlAppendUnicodeStringToString(&DriverServiceName, FilterName);
++    for (i = 0; i < Count; i++)
++    {
++        if (Digits[i] == L'.' && Dot == Count)
++            Dot = i;
++        else if (Digits[i] < L'0' || Digits[i] > L'9')
++            return FALSE;
++    }
++    if (!Dot || Dot + 1 == Count) return FALSE;
++    while (First < Dot && Digits[First] == L'0') First++;
++    RtlInitEmptyUnicodeString(&Filter->AltitudeInteger, Digits + First,
++                              (USHORT)((Dot - First) * sizeof(WCHAR)));
++    Filter->AltitudeInteger.Length = Filter->AltitudeInteger.MaximumLength;
++    if (Dot != Count)
++    {
++        while (Count > Dot + 1 && Digits[Count - 1] == L'0') Count--;
++        RtlInitEmptyUnicodeString(&Filter->AltitudeFraction, Digits + Dot + 1,
++                                  (USHORT)((Count - Dot - 1) * sizeof(WCHAR)));
++        Filter->AltitudeFraction.Length = Filter->AltitudeFraction.MaximumLength;
++    }
++    return TRUE;
++}
+ 
+-    /* Ask the kernel to load it for us */
+-    return ZwLoadDriver(&DriverServiceName);
++static
++LONG
++CompareAltitudeDigits(_In_ PCUNICODE_STRING Left, _In_ PCUNICODE_STRING Right)
++{
++    ULONG i, Count = min(Left->Length, Right->Length) / sizeof(WCHAR);
++    for (i = 0; i < Count; ++i)
++        if (Left->Buffer[i] != Right->Buffer[i])
++            return (LONG)Left->Buffer[i] - Right->Buffer[i];
++    return (LONG)Left->Length - Right->Length;
+ }
+ 
+-NTSTATUS
+-NTAPI
+-FltUnloadFilter(_In_ PCUNICODE_STRING FilterName)
++static
++LONG
++CompareAltitude(_In_ PFLT_FILTER Left, _In_ PFLT_FILTER Right)
+ {
+-    //
+-    //FIXME: This is a temp hack, it needs properly implementing
+-    //
+-
+-    UNICODE_STRING DriverServiceName;
+-    UNICODE_STRING ServicesKey;
+-    CHAR Buffer[MAX_KEY_LENGTH];
+-
+-    /* Setup the base services key */
+-    RtlInitUnicodeString(&ServicesKey, SERVICES_KEY);
+-
+-    /* Initialize the string data */
+-    DriverServiceName.Length = 0;
+-    DriverServiceName.Buffer = (PWCH)Buffer;
+-    DriverServiceName.MaximumLength = MAX_KEY_LENGTH;
+-
+-    /* Create the full service key for this filter */
+-    RtlCopyUnicodeString(&DriverServiceName, &ServicesKey);
+-    RtlAppendUnicodeStringToString(&DriverServiceName, FilterName);
+-    return ZwUnloadDriver(&DriverServiceName);
++    LONG Order = (LONG)Left->AltitudeInteger.Length - Right->AltitudeInteger.Length;
++    if (!Order)
++        Order = CompareAltitudeDigits(&Left->AltitudeInteger, &Right->AltitudeInteger);
++    if (!Order)
++        Order = CompareAltitudeDigits(&Left->AltitudeFraction, &Right->AltitudeFraction);
++    return Order;
+ }
+ 
++/* Configuration preparation is private; only FltRegisterFilter can commit. */
++#include "RegistrationConfig.inc"
++
++/* EXPORTED FUNCTIONS ******************************************************/
++
+ NTSTATUS
+ NTAPI
+ FltRegisterFilter(_In_ PDRIVER_OBJECT DriverObject,
+@@ -115,14 +101,18 @@ FltRegisterFilter(_In_ PDRIVER_OBJECT DriverObject,
+ {
+     PFLT_OPERATION_REGISTRATION Callbacks;
+     PFLT_FILTER Filter;
+-    PFLTP_FRAME Frame;
++    PLIST_ENTRY Link, Before;
+     ULONG CallbackBufferSize;
+     ULONG FilterBufferSize;
+     ULONG Count = 0;
+     PCHAR Ptr;
+     NTSTATUS Status;
+ 
++    if (!RetFilter) return STATUS_INVALID_PARAMETER;
+     *RetFilter = NULL;
++    if (!DriverObject || !Registration) return STATUS_INVALID_PARAMETER;
++    if (!FltpRegistrationReady())
++        return STATUS_FLT_NOT_INITIALIZED;
+ 
+     /* Make sure we're targeting the correct major revision */
+     if ((Registration->Version & 0xFF00) != FLT_MAJOR_VERSION)
+@@ -147,7 +137,9 @@ FltRegisterFilter(_In_ PDRIVER_OBJECT DriverObject,
+         if (Callbacks->MajorFunction == IRP_MJ_OPERATION_END)
+             break;
+ 
+-        /* Move to the next item */
++        /* MajorFunction is a byte; a documented table has at most one
++         * entry for each operation, plus its terminator. */
++        if (Count >= 256) return STATUS_INVALID_PARAMETER;
+         Callbacks++;
+     }
+ 
+@@ -155,7 +147,7 @@ FltRegisterFilter(_In_ PDRIVER_OBJECT DriverObject,
+     CallbackBufferSize = Count * sizeof(FLT_OPERATION_REGISTRATION);
+     FilterBufferSize = sizeof(FLT_FILTER) +
+                        CallbackBufferSize +
+-                       DriverObject->DriverExtension->ServiceKeyName.Length;
++                       2u * DriverObject->DriverExtension->ServiceKeyName.Length;
+ 
+     /* Allocate a buffer to hold our filter data */
+     Filter = ExAllocatePoolWithTag(NonPagedPool,
+@@ -167,14 +159,14 @@ FltRegisterFilter(_In_ PDRIVER_OBJECT DriverObject,
+     /* Find the end of the fixed struct */
+     Ptr = (PCHAR)(Filter + 1);
+ 
+-    /* Store a copy of the driver object of this filter */
++    /* The registration owner keeps the allocation until rundown finishes. */
+     Filter->DriverObject = DriverObject;
+ 
+     /* Initialize the base object data */
+     Filter->Base.Flags = FLT_OBFL_TYPE_FILTER;
+     Filter->Base.PointerCount = 1;
+     FltpExInitializeRundownProtection(&Filter->Base.RundownRef);
+-    FltObjectReference(&Filter->Base);
++    KeInitializeEvent(&Filter->Unregistered, NotificationEvent, FALSE);
+ 
+     /* Set the callback addresses */
+     Filter->FilterUnload = Registration->FilterUnloadCallback;
+@@ -187,7 +179,12 @@ FltRegisterFilter(_In_ PDRIVER_OBJECT DriverObject,
+     Filter->NormalizeContextCleanup = Registration->NormalizeContextCleanupCallback;
+ 
+     /* Initialize the instance list */
+-    ExInitializeResourceLite(&Filter->InstanceList.rLock);
++    Status = ExInitializeResourceLite(&Filter->InstanceList.rLock);
++    if (!NT_SUCCESS(Status))
++    {
++        ExFreePoolWithTag(Filter, FM_TAG_FILTER);
++        return Status;
++    }
+     InitializeListHead(&Filter->InstanceList.rList);
+     Filter->InstanceList.rCount = 0;
+ 
+@@ -212,7 +209,7 @@ FltRegisterFilter(_In_ PDRIVER_OBJECT DriverObject,
+     {
+         /* Register the contexts for this filter */
+         Status = FltpRegisterContexts(Filter, Registration->ContextRegistration);
+-        if (NT_SUCCESS(Status))
++        if (!NT_SUCCESS(Status))
+         {
+             goto Quit;
+         }
+@@ -253,60 +250,55 @@ FltRegisterFilter(_In_ PDRIVER_OBJECT DriverObject,
+     Filter->Name.Buffer = (PWCH)Ptr;
+     RtlCopyUnicodeString(&Filter->Name, &DriverObject->DriverExtension->ServiceKeyName);
+ 
+-    /* Lookup the altitude of the mini-filter */
+-    Status = GetFilterAltitude(Filter, &Filter->DefaultAltitude);
++    Status = PrepareRegistration(Filter);
+     if (!NT_SUCCESS(Status))
+     {
+         goto Quit;
+     }
+ 
+-    /* Lookup the filter frame */
+-    Status = GetFilterFrame(Filter, &Filter->DefaultAltitude, &Frame);
+-    if (Status == STATUS_NOT_FOUND)
+-    {
+-        /* Store the frame this mini-filter's main struct */
+-        Filter->Frame = Frame;
+-
+-        Status = FltpAttachFrame(&Filter->DefaultAltitude, &Frame);
+-    }
+-
+-    if (!NT_SUCCESS(Status))
++    Filter->Frame = &FrameZero;
++    Before = &FilterList;
++    KeEnterCriticalRegion();
++    ExAcquireResourceExclusiveLite(&FilterListLock, TRUE);
++    for (Link = FilterList.Flink; Link != &FilterList; Link = Link->Flink)
+     {
+-        goto Quit;
++        PFLT_FILTER Other = CONTAINING_RECORD(Link, FLT_FILTER, Base.PrimaryLink);
++        LONG Order = CompareAltitude(Filter, Other);
++        if (!Order || Other->DriverObject == DriverObject ||
++            SameRegistrationName(Filter, Other))
++        {
++            Status = STATUS_FLT_INSTANCE_ALTITUDE_COLLISION;
++            break;
++        }
++        if (Order > 0 && Before == &FilterList) Before = Link;
+     }
+ 
+-    //
+-    // - Slot the filter into the correct altitude location
+-    // - More stuff??
+-    //
+-
+-    /* Store any existing driver unload routine before we make any changes */
+-    Filter->OldDriverUnload = (PFLT_FILTER_UNLOAD_CALLBACK)DriverObject->DriverUnload;
+-
+-    /* Check we opted not to have an unload routine, or if we want to stop the driver from being unloaded */
+-    if (Registration->FilterUnloadCallback && !FlagOn(Filter->Flags, FLTFL_REGISTRATION_DO_NOT_SUPPORT_SERVICE_STOP))
+-    {
+-        DriverObject->DriverUnload = (PDRIVER_UNLOAD)FltpMiniFilterDriverUnload;
+-    }
+-    else
++    if (NT_SUCCESS(Status))
++        Status = FltpInstallUnload(Filter, Registration->Flags);
++    if (NT_SUCCESS(Status))
+     {
+-        DriverObject->DriverUnload = (PDRIVER_UNLOAD)NULL;
++        /* Publish the handle and the list entry together. */
++        *RetFilter = Filter;
++        InsertTailList(Before, &Filter->Base.PrimaryLink);
+     }
+-
++    ExReleaseResourceLite(&FilterListLock);
++    KeLeaveCriticalRegion();
+ 
+ Quit:
+ 
+     if (NT_SUCCESS(Status))
+     {
+-        DPRINT1("Loaded FS mini-filter %wZ\n", &DriverObject->DriverExtension->ServiceKeyName);
+-        *RetFilter = Filter;
++        if (KeGetCurrentIrql() == PASSIVE_LEVEL)
++            DPRINT1("Loaded FS mini-filter %wZ\n", &DriverObject->DriverExtension->ServiceKeyName);
+     }
+     else
+     {
+-        DPRINT1("Failed to load FS mini-filter %wZ : 0x%X\n", &DriverObject->DriverExtension->ServiceKeyName, Status);
+-
+-        // Add cleanup for context resources
++        if (KeGetCurrentIrql() == PASSIVE_LEVEL)
++            DPRINT1("Failed to load FS mini-filter %wZ : 0x%X\n", &DriverObject->DriverExtension->ServiceKeyName, Status);
+ 
++        FltpFreeUnicodeString(&Filter->DefaultAltitude);
++        if (Filter->SupportedContextsListHead)
++            ExFreePoolWithTag(Filter->SupportedContextsListHead, FM_TAG_CONTEXT_REGISTA);
+         ExDeleteResourceLite(&Filter->InstanceList.rLock);
+         ExFreePoolWithTag(Filter, FM_TAG_FILTER);
+     }
+@@ -318,58 +310,26 @@ VOID
+ FLTAPI
+ FltUnregisterFilter(_In_ PFLT_FILTER Filter)
+ {
+-    PFLT_INSTANCE Instance;
+-    PLIST_ENTRY CurrentEntry;
+-    NTSTATUS Status;
+-
+-    /* Set the draining flag */
+-    Status = FltpStartingToDrainObject(&Filter->Base);
+-    if (!NT_SUCCESS(Status))
+-    {
+-        /* Someone already unregistered us, just remove our ref and bail */
+-        FltObjectDereference(&Filter->Base);
+-        return;
+-    }
++    if (!FltpUnlinkFilter(Filter)) return;
++
++    /* No list lock while waiting for users (including enumeration results).
++     * The pin has no instance publisher. A future publisher needs to drain
++     * its setup/teardown and operations here before deleting the resource. */
++    ExWaitForRundownProtectionRelease(&Filter->Base.RundownRef);
++    ExRundownCompleted(&Filter->Base.RundownRef);
++    ASSERT(IsListEmpty(&Filter->InstanceList.rList));
++    ExDeleteResourceLite(&Filter->InstanceList.rLock);
++    FltpFreeUnicodeString(&Filter->DefaultAltitude);
++    if (Filter->SupportedContextsListHead)
++        ExFreePoolWithTag(Filter->SupportedContextsListHead, FM_TAG_CONTEXT_REGISTA);
+ 
+-    /* Lock the instance list */
+     KeEnterCriticalRegion();
+-    ExAcquireResourceSharedLite(&Filter->InstanceList.rLock, TRUE);
+-
+-    /* Set the first entry in the list */
+-    CurrentEntry = Filter->InstanceList.rList.Flink;
+-
+-    /* Free all instances referenced by the filter */
+-    while (CurrentEntry != &Filter->InstanceList.rList)
+-    {
+-        /* Get the record pointer */
+-        Instance = CONTAINING_RECORD(CurrentEntry, FLT_INSTANCE, FilterLink);
+-
+-        // FIXME: implement
+-        (void)Instance;
+-
+-        /* Reset the pointer and move to next entry */
+-        Instance = NULL;
+-        CurrentEntry = CurrentEntry->Flink;
+-    }
+-
+-    /* We're done with instances now */
+-    ExReleaseResourceLite(&Filter->InstanceList.rLock);
++    ExAcquireResourceExclusiveLite(&FilterListLock, TRUE);
++    FltpRestoreUnload(Filter);
++    KeSetEvent(&Filter->Unregistered, IO_NO_INCREMENT, FALSE);
++    ExReleaseResourceLite(&FilterListLock);
+     KeLeaveCriticalRegion();
+-
+-    /* Remove the reference from the base object */
+-    FltObjectDereference(&Filter->Base);
+-
+-    /* Wait until we're sure nothing is using the filter */
+-    FltpObjectRundownWait(&Filter->Base.RundownRef);
+-
+-    /* Delete the instance list lock */
+-    ExDeleteResourceLite(&Filter->InstanceList.rLock);
+-
+-    /* We're finished cleaning up now */
+-    FltpExRundownCompleted(&Filter->Base.RundownRef);
+-
+-    /* Hand the memory back */
+-    ExFreePoolWithTag(Filter, FM_TAG_FILTER);
++    FltpObjectPointerDereference(&Filter->Base);
+ }
+ 
+ NTSTATUS
+@@ -382,16 +342,16 @@ FltStartFiltering(_In_ PFLT_FILTER Filter)
+     Status = FltObjectReference(&Filter->Base);
+     if (NT_SUCCESS(Status))
+     {
+-        /* Make sure we aren't already starting up */
+-        if (!(Filter->Flags & FLTFL_FILTERING_INITIATED))
+-        {
+-            // Startup
+-        }
+-        else
+-        {
++        KeEnterCriticalRegion();
++        ExAcquireResourceExclusiveLite(&FilterListLock, TRUE);
++        if (FlagOn(Filter->Base.Flags, FLT_OBFL_DRAINING))
++            Status = STATUS_FLT_DELETING_OBJECT;
++        else if (FlagOn(Filter->Flags, FLTFL_FILTERING_INITIATED))
+             Status = STATUS_INVALID_PARAMETER;
+-        }
+-
++        else
++            SetFlag(Filter->Flags, FLTFL_FILTERING_INITIATED);
++        ExReleaseResourceLite(&FilterListLock);
++        KeLeaveCriticalRegion();
+         FltObjectDereference(&Filter->Base);
+     }
+ 
+@@ -413,187 +373,119 @@ FltGetFilterFromName(_In_ PCUNICODE_STRING FilterName,
+ /* INTERNAL FUNCTIONS ******************************************************/
+ 
+ NTSTATUS
+-FltpStartingToDrainObject(_Inout_ PFLT_OBJECT Object)
++FltpInitializeFilterList(VOID)
+ {
+-    /*
+-     * Set the draining flag for the filter. This let's us force
+-     * a post op callback for minifilters currently awaiting one.
+-     */
+-    if (InterlockedOr((PLONG)&Object->Flags, FLT_OBFL_DRAINING) & 1)
++    NTSTATUS Status;
++
++    InitializeListHead(&FilterList);
++    InitializeListHead(&FrameZero.AttachedVolumes.rList);
++    Status = ExInitializeResourceLite(&FilterListLock);
++    if (NT_SUCCESS(Status))
+     {
+-        /* We've been called once, we're already being deleted */
+-        return STATUS_FLT_DELETING_OBJECT;
++        Status = ExInitializeResourceLite(&FrameZero.AttachedVolumes.rLock);
++        if (NT_SUCCESS(Status))
++        {
++            Status = StartConfigReader();
++            if (!NT_SUCCESS(Status)) ExDeleteResourceLite(&FrameZero.AttachedVolumes.rLock);
++        }
++        if (!NT_SUCCESS(Status)) ExDeleteResourceLite(&FilterListLock);
+     }
+-
+-    return STATUS_SUCCESS;
++    return Status;
+ }
+ 
+ VOID
+-FltpMiniFilterDriverUnload()
++FltpEnableRegistration(VOID)
+ {
+-    __debugbreak();
++    InterlockedExchange(&RegistrationReady, TRUE);
+ }
+ 
++BOOLEAN
++FltpRegistrationReady(VOID)
++{
++    return (BOOLEAN)InterlockedCompareExchange(&RegistrationReady, 0, 0);
++}
+ 
+-NTSTATUS
+-FltpAttachFrame(
+-    _In_ PUNICODE_STRING Altitude,
+-    _Inout_ PFLTP_FRAME *Frame)
++VOID
++FltpDeleteFilterList(VOID)
+ {
+-    UNIMPLEMENTED;
+-    UNREFERENCED_PARAMETER(Altitude);
+-    *Frame = NULL;
+-    return STATUS_SUCCESS;
++    /* DriverEntry failure before publication; no filter has been admitted. */
++    StopConfigReader();
++    ExDeleteResourceLite(&FrameZero.AttachedVolumes.rLock);
++    ExDeleteResourceLite(&FilterListLock);
+ }
+ 
+ /* PRIVATE FUNCTIONS ******************************************************/
+ 
+ static
+ NTSTATUS
+-GetFilterAltitude(_In_ PFLT_FILTER Filter,
+-                  _Inout_ PUNICODE_STRING AltitudeString)
++ReadRegistryString(_In_ HANDLE Key, _In_ PUNICODE_STRING Name, _Out_ PUNICODE_STRING String)
+ {
+-    UNICODE_STRING InstancesKey = RTL_CONSTANT_STRING(L"Instances");
+-    UNICODE_STRING DefaultInstance = RTL_CONSTANT_STRING(L"DefaultInstance");
+-    UNICODE_STRING Altitude = RTL_CONSTANT_STRING(L"Altitude");
+-    OBJECT_ATTRIBUTES ObjectAttributes;
+-    UNICODE_STRING FilterInstancePath;
+-    ULONG BytesRequired;
+-    HANDLE InstHandle = NULL;
+-    HANDLE RootHandle;
+-    PWCH InstBuffer = NULL;
+-    PWCH AltBuffer = NULL;
++    ULONG Size, Length, i;
++    PWCHAR Buffer;
+     NTSTATUS Status;
+ 
+-    /* Get a handle to the instances key in the filter's services key */
+-    Status = FltpOpenFilterServicesKey(Filter,
+-                                       KEY_QUERY_VALUE,
+-                                       &InstancesKey,
+-                                       &RootHandle);
+-    if (!NT_SUCCESS(Status))
+-    {
+-        return Status;
+-    }
+-
+-    /* Read the size 'default instances' string value */
+-    Status = FltpReadRegistryValue(RootHandle,
+-                                   &DefaultInstance,
+-                                   REG_SZ,
+-                                   NULL,
+-                                   0,
+-                                   &BytesRequired);
+-
+-    /* We should get a buffer too small error */
+-    if (Status == STATUS_BUFFER_TOO_SMALL)
+-    {
+-        /* Allocate the buffer we need to hold the string */
+-        InstBuffer = ExAllocatePoolWithTag(PagedPool, BytesRequired, FM_TAG_UNICODE_STRING);
+-        if (InstBuffer == NULL)
+-        {
+-            Status = STATUS_INSUFFICIENT_RESOURCES;
+-            goto Quit;
+-        }
+-
+-        /* Now read the string value */
+-        Status = FltpReadRegistryValue(RootHandle,
+-                                       &DefaultInstance,
+-                                       REG_SZ,
+-                                       InstBuffer,
+-                                       BytesRequired,
+-                                       &BytesRequired);
+-    }
+-
+-    if (!NT_SUCCESS(Status))
+-    {
+-        goto Quit;
+-    }
+-
+-    /* Convert the string to a unicode_string */
+-    RtlInitUnicodeString(&FilterInstancePath, InstBuffer);
++    Status = FltpReadRegistryValue(Key, Name, REG_SZ, NULL, 0, &Size);
++    if (Status != STATUS_BUFFER_TOO_SMALL) return Status;
++    if (!Size || Size > MAXUSHORT || Size % sizeof(WCHAR))
++        return STATUS_INVALID_PARAMETER;
+ 
+-    /* Setup the attributes using the root key handle */
+-    InitializeObjectAttributes(&ObjectAttributes,
+-                               &FilterInstancePath,
+-                               OBJ_KERNEL_HANDLE | OBJ_CASE_INSENSITIVE,
+-                               RootHandle,
+-                               NULL);
++    Buffer = ExAllocatePoolWithTag(PagedPool, Size, FM_TAG_UNICODE_STRING);
++    if (!Buffer) return STATUS_INSUFFICIENT_RESOURCES;
+ 
+-    /* Now open the key name which was stored in the default instance */
+-    Status = ZwOpenKey(&InstHandle, KEY_QUERY_VALUE, &ObjectAttributes);
++    Status = FltpReadRegistryValue(Key, Name, REG_SZ, Buffer, Size, &Length);
+     if (NT_SUCCESS(Status))
+     {
+-        /* Get the size of the buffer that holds the altitude */
+-        Status = FltpReadRegistryValue(InstHandle,
+-                                       &Altitude,
+-                                       REG_SZ,
+-                                       NULL,
+-                                       0,
+-                                       &BytesRequired);
+-        if (Status == STATUS_BUFFER_TOO_SMALL)
+-        {
+-            /* Allocate the required buffer */
+-            AltBuffer = ExAllocatePoolWithTag(PagedPool, BytesRequired, FM_TAG_UNICODE_STRING);
+-            if (AltBuffer == NULL)
+-            {
+-                Status = STATUS_INSUFFICIENT_RESOURCES;
+-                goto Quit;
+-            }
+-
+-            /* And now finally read in the actual altitude string */
+-            Status = FltpReadRegistryValue(InstHandle,
+-                                           &Altitude,
+-                                           REG_SZ,
+-                                           AltBuffer,
+-                                           BytesRequired,
+-                                           &BytesRequired);
+-            if (NT_SUCCESS(Status))
+-            {
+-                /* We made it, setup the return buffer */
+-                AltitudeString->Length = BytesRequired;
+-                AltitudeString->MaximumLength = BytesRequired;
+-                AltitudeString->Buffer = AltBuffer;
+-            }
+-        }
+-    }
+-
+-Quit:
+-    if (!NT_SUCCESS(Status))
+-    {
+-        if (AltBuffer)
+-        {
+-            ExFreePoolWithTag(AltBuffer, FM_TAG_UNICODE_STRING);
+-        }
+-    }
+-
+-    if (InstBuffer)
+-    {
+-        ExFreePoolWithTag(InstBuffer, FM_TAG_UNICODE_STRING);
++        /* REG_SZ data isn't necessarily terminated. Count the returned data,
++         * excluding at most one trailing NUL, never scan past the value. */
++        if (Length >= sizeof(WCHAR) && Buffer[Length / sizeof(WCHAR) - 1] == UNICODE_NULL)
++            Length -= sizeof(WCHAR);
++        if (!Length || Length % sizeof(WCHAR))
++            Status = STATUS_INVALID_PARAMETER;
++        for (i = 0; i < Length / sizeof(WCHAR); i++)
++            if (!Buffer[i] || Buffer[i] == L'\\') Status = STATUS_INVALID_PARAMETER;
+     }
+-
+-    if (InstHandle)
++    if (NT_SUCCESS(Status))
+     {
+-        ZwClose(InstHandle);
++        String->Buffer = Buffer;
++        String->Length = (USHORT)Length;
++        String->MaximumLength = (USHORT)Size;
+     }
+-    ZwClose(RootHandle);
+-
++    else
++        ExFreePoolWithTag(Buffer, FM_TAG_UNICODE_STRING);
+     return Status;
+ }
+ 
+ static
+ NTSTATUS
+-GetFilterFrame(_In_ PFLT_FILTER Filter,
+-               _In_ PUNICODE_STRING Altitude,
+-               _Out_ PFLTP_FRAME *Frame)
++GetFilterAltitude(_In_ PFLT_FILTER Filter, _Out_ PUNICODE_STRING AltitudeString)
+ {
+-    UNIMPLEMENTED;
+-    UNREFERENCED_PARAMETER(Filter);
+-    UNREFERENCED_PARAMETER(Altitude);
++    UNICODE_STRING Instances = RTL_CONSTANT_STRING(L"Parameters\\Instances");
++    UNICODE_STRING LegacyInstances = RTL_CONSTANT_STRING(L"Instances");
++    UNICODE_STRING DefaultInstance = RTL_CONSTANT_STRING(L"DefaultInstance");
++    UNICODE_STRING Altitude = RTL_CONSTANT_STRING(L"Altitude");
++    UNICODE_STRING InstanceName;
++    OBJECT_ATTRIBUTES Attributes;
++    HANDLE Parent, Child;
++    NTSTATUS Status;
+ 
+-    //
+-    // Try to find a frame from our existing filter list (see FilterList)
+-    // If none exists, create a new frame, add it and return it
+-    //
++    Status = FltpOpenFilterServicesKey(Filter, KEY_READ, &Instances, &Parent);
++    if (Status == STATUS_OBJECT_PATH_NOT_FOUND || Status == STATUS_OBJECT_NAME_NOT_FOUND)
++        Status = FltpOpenFilterServicesKey(Filter, KEY_READ, &LegacyInstances, &Parent);
++    if (!NT_SUCCESS(Status)) return Status;
+ 
+-    *Frame = NULL;
+-    return STATUS_SUCCESS;
++    Status = ReadRegistryString(Parent, &DefaultInstance, &InstanceName);
++    if (NT_SUCCESS(Status))
++    {
++        InitializeObjectAttributes(&Attributes, &InstanceName, OBJ_KERNEL_HANDLE | OBJ_CASE_INSENSITIVE,
++                                   Parent, NULL);
++        Status = ZwOpenKey(&Child, KEY_QUERY_VALUE, &Attributes);
++        if (NT_SUCCESS(Status))
++        {
++            Status = ReadRegistryString(Child, &Altitude, AltitudeString);
++            ZwClose(Child);
++        }
++        FltpFreeUnicodeString(&InstanceName);
++    }
++    ZwClose(Parent);
++    return Status;
+ }
+diff --git a/drivers/filters/fltmgr/RegistrationConfig.inc b/drivers/filters/fltmgr/RegistrationConfig.inc
+new file mode 100644
+index 0000000000000000000000000000000000000000..f2bd744adbad23661b02a1945bcd1d622c6ff344
+--- /dev/null
++++ b/drivers/filters/fltmgr/RegistrationConfig.inc
+@@ -0,0 +1,152 @@
++/*
++ * Copyright (c) 2026 Kundows contributors
++ * SPDX-License-Identifier: MIT
++ *
++ * Permission is hereby granted, free of charge, to any person obtaining a copy
++ * of this software and associated documentation files (the "Software"), to deal
++ * in the Software without restriction, including without limitation the rights
++ * to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
++ * copies of the Software, and to permit persons to whom the Software is
++ * furnished to do so, subject to the following conditions:
++ *
++ * The above copyright notice and this permission notice shall be included in all
++ * copies or substantial portions of the Software.
++ *
++ * THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
++ * IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
++ * FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
++ * AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
++ * LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
++ * OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
++ * SOFTWARE.
++ */
++
++/* The allocation ends with two counted names: original for registry/queries
++ * and its invariant uppercase key for comparisons under the publication lock. */
++static PWCHAR
++RegistrationNameKey(PFLT_FILTER Filter)
++{
++    return Filter->Name.Buffer + Filter->Name.Length / sizeof(WCHAR);
++}
++
++static BOOLEAN
++SameRegistrationName(PFLT_FILTER Left, PFLT_FILTER Right)
++{
++    USHORT Length = Left->Name.Length;
++    return Length == Right->Name.Length &&
++           RtlCompareMemory(RegistrationNameKey(Left), RegistrationNameKey(Right), Length) == Length;
++}
++
++/* Only manager code. Never call a client, install an unload hook, acquire a
++ * lifecycle lock, or publish from here. All input belongs to the candidate. */
++_IRQL_requires_(PASSIVE_LEVEL)
++static NTSTATUS
++ReadRegistrationConfig(PFLT_FILTER Filter)
++{
++    NTSTATUS Status;
++    ULONG i;
++    PWCHAR Key = RegistrationNameKey(Filter);
++    ASSERT(!KeAreAllApcsDisabled());
++    Status = GetFilterAltitude(Filter, &Filter->DefaultAltitude);
++    if (!NT_SUCCESS(Status)) return Status;
++    if (!SplitAltitude(Filter)) return STATUS_INVALID_PARAMETER;
++    for (i = 0; i < Filter->Name.Length / sizeof(WCHAR); ++i)
++        Key[i] = RtlUpcaseUnicodeChar(Filter->Name.Buffer[i]);
++    return STATUS_SUCCESS;
++}
++
++/* One independently scheduled reader for the resident manager. The private
++ * queue has one consumer; it is not an executive worker pool. */
++#define FLTP_READER_TAG 'qrMF'
++typedef struct _FLTP_CONFIG_READER
++{
++    KQUEUE Queue;
++    HANDLE Thread;
++    LIST_ENTRY Stop;
++} FLTP_CONFIG_READER;
++
++static FLTP_CONFIG_READER *Reader;
++
++typedef struct _FLTP_CONFIG_REQUEST
++{
++    LIST_ENTRY Link;
++    KEVENT Done;
++    PFLT_FILTER Filter;
++    NTSTATUS Status;
++} FLTP_CONFIG_REQUEST;
++
++static VOID NTAPI
++ConfigReader(_In_opt_ PVOID Context)
++{
++    FLTP_CONFIG_READER *Self = Context;
++    for (;;)
++    {
++        /* No timeout, user APC or queue rundown. Only this thread removes. */
++        PLIST_ENTRY Link = KeRemoveQueue(&Self->Queue, KernelMode, NULL);
++        FLTP_CONFIG_REQUEST *Request;
++        if (Link == &Self->Stop) break;
++        Request = CONTAINING_RECORD(Link, FLTP_CONFIG_REQUEST, Link);
++        Request->Status = ReadRegistrationConfig(Request->Filter);
++        /* Final access to request/filter. A returning caller can immediately
++         * roll back, or publish and unregister. */
++        KeSetEvent(&Request->Done, IO_NO_INCREMENT, FALSE);
++    }
++    PsTerminateSystemThread(STATUS_SUCCESS);
++}
++
++_IRQL_requires_(PASSIVE_LEVEL)
++static NTSTATUS
++StartConfigReader(VOID)
++{
++    OBJECT_ATTRIBUTES Attributes;
++    FLTP_CONFIG_READER *Self;
++    NTSTATUS Status;
++
++    Self = ExAllocatePoolWithTag(NonPagedPool, sizeof(*Self), FLTP_READER_TAG);
++    if (!Self) return STATUS_INSUFFICIENT_RESOURCES;
++    KeInitializeQueue(&Self->Queue, 1);
++    InitializeObjectAttributes(&Attributes, NULL, OBJ_KERNEL_HANDLE, NULL, NULL);
++    Status = PsCreateSystemThread(&Self->Thread, SYNCHRONIZE, &Attributes,
++                                  NULL, NULL, ConfigReader, Self);
++    if (NT_SUCCESS(Status))
++        Reader = Self;
++    else
++        ExFreePoolWithTag(Self, FLTP_READER_TAG);
++    return Status;
++}
++
++/* DriverEntry rollback only: registration was never enabled. Join the
++ * thread itself, not an event set by code still executing in this image. */
++_IRQL_requires_(PASSIVE_LEVEL)
++static VOID
++StopConfigReader(VOID)
++{
++    KeInsertQueue(&Reader->Queue, &Reader->Stop);
++    NT_VERIFY(ZwWaitForSingleObject(Reader->Thread, FALSE, NULL) == STATUS_SUCCESS);
++    NT_VERIFY(ZwClose(Reader->Thread) == STATUS_SUCCESS);
++    ExFreePoolWithTag(Reader, FLTP_READER_TAG);
++    Reader = NULL;
++}
++
++_IRQL_requires_max_(APC_LEVEL)
++static NTSTATUS
++PrepareRegistration(_Inout_ PFLT_FILTER Filter)
++{
++    FLTP_CONFIG_REQUEST *Request;
++    NTSTATUS Status;
++    if (!KeAreAllApcsDisabled())
++        return ReadRegistrationConfig(Filter);
++
++    /* KeInsertQueue entries are allocated from nonpaged pool. The caller
++     * owns both allocations throughout; the reader borrows until signal. */
++    Request = ExAllocatePoolWithTag(NonPagedPool, sizeof(*Request), FLTP_READER_TAG);
++    if (!Request) return STATUS_INSUFFICIENT_RESOURCES;
++    Request->Filter = Filter;
++    KeInitializeEvent(&Request->Done, NotificationEvent, FALSE);
++    KeInsertQueue(&Reader->Queue, &Request->Link);
++    NT_VERIFY(KeWaitForSingleObject(&Request->Done, Executive, KernelMode,
++                                    FALSE, NULL) == STATUS_SUCCESS);
++    Status = Request->Status;
++    ExFreePoolWithTag(Request, FLTP_READER_TAG);
++    return Status;
++}
