@@ -185,6 +185,44 @@ The guest shut down cleanly (Worker `19725:18508`); 9/9 installed system files m
 **Data disk.** The cold disk differed from the original in 203 bytes across six sectors. The FAT access date of `KW-070.TXT` advanced from 2026-12-14 to 2026-12-15; all 42 marker bytes matched.
 The other changes were FAT entries, directory entries and data for the new `RECYCLED` directory and its `INFO2` and `DESKTOP.INI` files. The evidence does not identify the writer.
 
+**[CURSOR](../Tests/UserMode/README.md) — PASS (VM3, short `Next` only).** MANUAL remains `INCOMPLETE` (exit 2).
+With two passive filters registered throughout the probe, a short `Next` did not skip the second row. This matches the [Windows analysis](KernelReference.md).
+
+The host saved, exported and unregistered the first two VMs. Neither ran the probe.
+
+- **VM1.** Both INFs installed. Before either filter loaded, `config` exited 1 at the `qc2-01` foreground check. Cause unknown.
+- **VM2.** Before installation, `identity` exited 1 at `err`. All eight frames differed in the top 572 rows. The last showed `END` without a ready prompt.
+
+**VM3.** `52ff283b-6c06-49e7-97d5-8656ce18d505`, Worker PID 26620, x64 Debug boot `134418855639843750`, Native ON.
+Only `Ready` waited longer (8 frames/3 s → 48 frames/20 s). `Inspect` kept its eight-frame limit.
+Both original INFs set `Flags=1`. The only attachment was manual: `Null Instance` on FAT16 `\Device\HarddiskVolume2`.
+Before and after the probe, `fltmc filters` (`c3`, `c4`) and 4096 B Full controls (`x3`, `x4`) agreed. Each pair matched byte-for-byte.
+Frame 0: `InstanceSampleR2` (0 instances), then `NullFilter` (1). AggregateBasic altitudes: `385742` and `370020`, respectively.
+
+**Probe.** `FltUserProbe` (`scope=filters`, system `FLTLIB.DLL`) exited 0: `SUMMARY failures=0 incomplete=0`.
+Both scans returned `0x8007007A` at 4 B for `First` (invalid handle) and `Next` (live handle). Both reached EOF (`0x80070103`, 0 B) and closed successfully.
+
+| Scan | Successful `First` retry | Successful `Next` retry on the same handle |
+|---|---|---|
+| `SCAN filters.full` | 46 B → `InstanceSampleR2` | 34 B → `NullFilter` |
+| `SCAN filters.aggregate-basic` | 68 B → `InstanceSampleR2` | 56 B → `NullFilter` |
+
+**Independent Full witness.** `cursor_pair` compared two searches: `cursor witness="NullFilter" retry="NullFilter"`. Both `FindClose` calls succeeded.
+Process handles: 14 → 14 over 16 rounds. Standard enumeration and named query each reported `LIMIT` (`0x80070057`).
+
+**Teardown.** Unload `InstanceSampleR2` → detach `Null Instance` → unload `NullFilter` (all exited 0).
+Both volumes remained, with no filters or data-volume instances. Module counts: 63 → 66 → 64. `end` listed `fltmgr.sys` but neither sample.
+Guest exits: 47×0, 4×1 (expected absences). Clean shutdown (Worker `19833:18508`).
+Cold disk: 31 TXT files (43,458 B); 9/9 system files matched the media. Data disk: 203 B differed across six sectors; 42 B marker unchanged. Writer unknown.
+
+**Offline review.** The first check read the mouse pointer as `??` in the blank space after `more.com c3.txt`. No command text was obscured. The original exit 1 is preserved.
+The recheck corrected only the same two blank cells in `c3` and `c4` (zero-based row 17, columns 49–50). Both matched the MANUAL pointer template on black exactly.
+Each command reappeared in full after scrolling. The recheck exited 0.
+
+After VM removal (VMMS `7081:13003`), no VM, CIM or storage references remained. Neither disk was attached.
+
+**[Windows](Runtime.md#observed-public-calls).** `FilterFindNext` returned `0x8007007A` at 21 B. The same-handle 22 B retry matched the control: `UCPD` second, `WdFilter` third.
+
 **AUTO (separate INF, `Flags=0`).** VM `c0e8d587-d90b-4e6a-9d56-43c632867ba5`, Worker PID 21704, Debug boot `134418176458281250`.
 `fltmc load` and `unload` both exited 0. **0 → 2 → 0** instances without an attach command.
 AUTO produced one `Null Instance` at `370020` per volume (frame 0). The same `NullFilter.sys` with the original MANUAL INF (`Flags=1`) produced none automatically.
