@@ -1,0 +1,430 @@
+diff --git a/drivers/filters/fltmgr/CreateOwner.c b/drivers/filters/fltmgr/CreateOwner.c
+index c5e307c568fadb78e5e805b29899cc522265e289..7d01ae1b269695c98ab2a38a904787954aa16391 100644
+--- a/drivers/filters/fltmgr/CreateOwner.c
++++ b/drivers/filters/fltmgr/CreateOwner.c
+@@ -345,11 +345,16 @@ RunPosts(FLTP_CREATE_OWNER *Owner, PIO_STATUS_BLOCK Final)
+             if (!FltpEnterCreateCall(I))
+             {
+                 FLT_IO_PARAMETER_BLOCK Input = Layer->Input;
+-                FLT_CALLBACK_DATA Copy = { Layer->Data.Flags, Layer->Data.Thread, &Input };
++                FLT_CALLBACK_DATA Copy = { Layer->Data.Flags | FLTFL_CALLBACK_DATA_DRAINING_IO,
++                                           Layer->Data.Thread, &Input };
+                 Copy.RequestorMode = Layer->Data.RequestorMode;
+                 Copy.IoStatus = *Final;
+                 RtlCopyMemory(Copy.FilterContext, Layer->Data.FilterContext, sizeof(Copy.FilterContext));
+-                /* Late drain: never grant the copy ownership or use its IOSB. */
++                /* Normal admission was lost to close. Keep the snapshot lease
++                 * but no execution lease while Start gets to return pends.
++                 * This is late cleanup, not an independent early drain. */
++                KeWaitForSingleObject(&I->CreateStartDone, Executive, KernelMode, FALSE, NULL);
++                /* Never grant the copy ownership or use its IOSB. */
+                 (VOID)Layer->Operation->PostOperation(&Copy, &Objects, Layer->PostContext,
+                                                        FLTFL_POST_OPERATION_DRAINING);
+                 continue;
+@@ -357,6 +362,8 @@ RunPosts(FLTP_CREATE_OWNER *Owner, PIO_STATUS_BLOCK Final)
+             OpenWindow(Layer, CreatePostWindow);
+             Status = Layer->Operation->PostOperation(&Layer->Data, &Objects, Layer->PostContext, 0);
+             ExReleaseRundownProtection(&I->CreateCalls);
++            /* This one invocation already owns the subscription. Even if
++             * Start now closes the instance, only hand back the original CBD. */
+             CloseWindow(Layer, Status == FLT_POSTOP_MORE_PROCESSING_REQUIRED, NULL, NULL);
+             /* Accept IOSB edits without DIRTY, as long as the same file-open
+              * state and reparse ownership remain true. Cancel-open, reissue
+diff --git a/drivers/filters/fltmgr/CreateOwner.h b/drivers/filters/fltmgr/CreateOwner.h
+index ae2c3e59195ee6e23499b46ee761d08b15b7a616..fdf2d48073e3fd2098b4c79a089c155fe1839bb4 100644
+--- a/drivers/filters/fltmgr/CreateOwner.h
++++ b/drivers/filters/fltmgr/CreateOwner.h
+@@ -32,6 +32,7 @@ typedef struct _FLTP_CREATE_LAYER
+ 
+ typedef struct _FLTP_CREATE_OWNER
+ {
++    /* DiskCreateOwners pins the binding's lower ref, not publication or VPB. */
+     PFLTMGR_DEVICE_EXTENSION Edge;
+     PDEVICE_OBJECT Lower;
+     PIRP Irp;
+diff --git a/drivers/filters/fltmgr/DiskLifecycle.c b/drivers/filters/fltmgr/DiskLifecycle.c
+index 43c8327aadd00bcbdb2a06f398775cb889886dbd..eb04dc078c383bfe74767c8a1c2ab354c12fec88 100644
+--- a/drivers/filters/fltmgr/DiskLifecycle.c
++++ b/drivers/filters/fltmgr/DiskLifecycle.c
+@@ -33,6 +33,8 @@
+ extern DRIVER_DATA DriverData;
+ static ULONGLONG LastStartId;
+ 
++enum { DiskIdle, DiskArmed, DiskPublishing, DiskPublished, DiskClosed };
++
+ /* Writers: registration lock, then volume list, then filter instance list.
+  * Query.c's filter count and the public pointer DDIs can take a single list
+  * shared. No list lock or raised IRQL crosses a callback or rundown wait. */
+@@ -78,9 +80,9 @@ FilterReason(PFLT_FILTER F)
+ static BOOLEAN
+ VolumeLeaving(PFLT_VOLUME V)
+ {
++    PFLTMGR_DEVICE_EXTENSION Edge = V->DeviceObject ? V->DeviceObject->DeviceExtension : NULL;
+     return FlagOn(V->Base.Flags, FLT_OBFL_DRAINING) ||
+-           (V->DeviceObject &&
+-            ((PFLTMGR_DEVICE_EXTENSION)V->DeviceObject->DeviceExtension)->Detaching);
++           (Edge && (ReadAcquire(&Edge->Detaching) || ReadAcquire(&Edge->DiskState) == DiskClosed));
+ }
+ 
+ /* Storage remains usable by the holder of a returned instance pointer even
+@@ -120,19 +122,28 @@ NotifyQuery(PFLT_INSTANCE I)
+     return I->Filter->InstanceQueryTeardown(&Objects, 0);
+ }
+ 
++/* The caller has closed membership and holds its reference. No list, VPB
++ * or FAT lock crosses either phase. Query and call execution can finish here;
++ * no wait on a retained CBD, selected request or lower terminal before Start. */
+ static VOID
+-FinishTeardown(PFLT_INSTANCE I, FLT_INSTANCE_TEARDOWN_FLAGS Reason)
++StartTeardown(PFLT_INSTANCE I, FLT_INSTANCE_TEARDOWN_FLAGS Reason)
+ {
+     FLT_RELATED_OBJECTS Objects = {sizeof(Objects), 0, I->Filter, I->Volume, I, NULL, NULL};
+ 
+-    /* Membership is already closed. Join Query and executing normal calls,
+-     * but let Start hand back client-owned pends before waiting for owners. */
+     ExWaitForRundownProtectionRelease(&I->Base.RundownRef);
+     ExRundownCompleted(&I->Base.RundownRef);
+     ExWaitForRundownProtectionRelease(&I->CreateCalls);
+     ExRundownCompleted(&I->CreateCalls);
+     if (I->Filter->InstanceTeardownStart)
+         I->Filter->InstanceTeardownStart(&Objects, Reason);
++    KeSetEvent(&I->CreateStartDone, IO_NO_INCREMENT, FALSE);
++}
++
++static VOID
++CompleteTeardown(PFLT_INSTANCE I, FLT_INSTANCE_TEARDOWN_FLAGS Reason)
++{
++    FLT_RELATED_OBJECTS Objects = {sizeof(Objects), 0, I->Filter, I->Volume, I, NULL, NULL};
++
+     ExWaitForRundownProtectionRelease(&I->CreateOwners);
+     ExRundownCompleted(&I->CreateOwners);
+     if (I->Filter->InstanceTeardownComplete)
+@@ -143,6 +154,13 @@ FinishTeardown(PFLT_INSTANCE I, FLT_INSTANCE_TEARDOWN_FLAGS Reason)
+     FltpReleaseDiskInstance(I);
+ }
+ 
++static VOID
++FinishTeardown(PFLT_INSTANCE I, FLT_INSTANCE_TEARDOWN_FLAGS Reason)
++{
++    StartTeardown(I, Reason);
++    CompleteTeardown(I, Reason);
++}
++
+ static VOID
+ MarkInstanceDeleting(PFLT_INSTANCE I)
+ {
+@@ -153,8 +171,8 @@ MarkInstanceDeleting(PFLT_INSTANCE I)
+     KeReleaseSpinLock(&I->ContextLock, Irql);
+ }
+ 
+-/* Called under LockLifecycle. Ownership of the membership ref passes to
+- * the thread that unlinks; that thread alone calls FinishTeardown. */
++/* Called under LockLifecycle. The unlink winner alone owns both teardown
++ * phases and the transferred membership ref. DiskSlot is not membership. */
+ static VOID
+ ChangeMembership(PFLT_INSTANCE I, BOOLEAN Publish)
+ {
+@@ -240,6 +258,7 @@ AttachOne(PFLT_FILTER F, PFLT_VOLUME V, PCUNICODE_STRING Name,
+                 ExInitializeRundownProtection(&I->Base.RundownRef);
+                 ExInitializeRundownProtection(&I->CreateCalls);
+                 ExInitializeRundownProtection(&I->CreateOwners);
++                KeInitializeEvent(&I->CreateStartDone, NotificationEvent, FALSE);
+                 KeInitializeSpinLock(&I->ContextLock);
+                 I->Flags = INSFL_INITING;
+                 I->Filter = F;
+@@ -361,24 +380,58 @@ Start(PFLT_FILTER F)
+     return Status;
+ }
+ 
++/* Under LockLifecycle, take the whole remaining set. A simultaneous manual
++ * detach, filter stop or volume close cannot claim an already unlinked row.
++ * No allocation: the transferred membership ref keeps RetireLink resident. */
+ static VOID
+-Drain(PFLT_FILTER F, PFLT_VOLUME V)
++CollectTeardowns(PFLT_FILTER F, PFLT_VOLUME V, PLIST_ENTRY Batch)
+ {
+     PLIST_ENTRY Head = F ? &F->InstanceList.rList : &V->InstanceList.rList;
+     PFLT_INSTANCE I;
+-    FLT_INSTANCE_TEARDOWN_FLAGS Reason;
+-    LockLifecycle();
+-    Reason = F ? FilterReason(F) : FLTFL_INSTANCE_TEARDOWN_VOLUME_DISMOUNT;
++
+     while (!IsListEmpty(Head))
+     {
+         I = F ? CONTAINING_RECORD(Head->Flink, FLT_INSTANCE, FilterLink) :
+                 CONTAINING_RECORD(Head->Flink, FLT_INSTANCE, Base.PrimaryLink);
+         ChangeMembership(I, FALSE);
+-        UnlockLifecycle();
+-        FinishTeardown(I, Reason);
+-        LockLifecycle();
++        InsertTailList(Batch, &I->RetireLink);
++    }
++}
++
++static VOID
++StartTeardowns(PLIST_ENTRY Batch, FLT_INSTANCE_TEARDOWN_FLAGS Reason)
++{
++    PLIST_ENTRY Link;
++
++    /* A snapshot can span this entire set; do not join any of its owners
++     * while a later Start could still be responsible for returning it. */
++    for (Link = Batch->Flink; Link != Batch; Link = Link->Flink)
++        StartTeardown(CONTAINING_RECORD(Link, FLT_INSTANCE, RetireLink), Reason);
++}
++
++static VOID
++CompleteTeardowns(PLIST_ENTRY Batch, FLT_INSTANCE_TEARDOWN_FLAGS Reason)
++{
++    while (!IsListEmpty(Batch))
++    {
++        PLIST_ENTRY Link = RemoveHeadList(Batch);
++        CompleteTeardown(CONTAINING_RECORD(Link, FLT_INSTANCE, RetireLink), Reason);
+     }
++}
++
++static VOID
++DrainFilter(PFLT_FILTER F)
++{
++    LIST_ENTRY Batch;
++    FLT_INSTANCE_TEARDOWN_FLAGS Reason;
++
++    InitializeListHead(&Batch);
++    LockLifecycle();
++    Reason = FilterReason(F);
++    CollectTeardowns(F, NULL, &Batch);
+     UnlockLifecycle();
++    StartTeardowns(&Batch, Reason);
++    CompleteTeardowns(&Batch, Reason);
+ }
+ 
+ static NTSTATUS
+@@ -441,7 +494,7 @@ DoDiskCall(DISK_CALL *Call)
+     switch (Call->Kind)
+     {
+         case StartCall: Call->Status = Start(Call->Filter); break;
+-        case UnregisterCall: Drain(Call->Filter, NULL); break;
++        case UnregisterCall: DrainFilter(Call->Filter); break;
+         case AttachCall:
+             Call->Status = AttachOne(Call->Filter, Call->Volume, Call->Name,
+                                      FLTFL_INSTANCE_SETUP_MANUAL_ATTACHMENT, Call->Result);
+@@ -699,11 +752,12 @@ static NTSTATUS
+ CommitDiskVolume(PFLT_VOLUME V, PDEVICE_OBJECT Frame, PULONGLONG Cut)
+ {
+     PFLT_RESOURCE_LIST_HEAD Volumes = &V->Frame->AttachedVolumes;
++    PFLTMGR_DEVICE_EXTENSION Edge = Frame->DeviceExtension;
+     PLIST_ENTRY Link;
+     NTSTATUS Status = STATUS_SUCCESS;
+     LockLifecycle();
+     if (FlagOn(V->Base.Flags, FLT_OBFL_DRAINING) ||
+-        ((PFLTMGR_DEVICE_EXTENSION)Frame->DeviceExtension)->Detaching ||
++        ReadAcquire(&Edge->Detaching) || ReadAcquire(&Edge->DiskState) == DiskClosed ||
+         !IsMountedPair(V->FileSystemDeviceObject, V->DiskDeviceObject))
+         Status = STATUS_VOLUME_DISMOUNTED;
+     for (Link = Volumes->rList.Flink; NT_SUCCESS(Status) && Link != &Volumes->rList; Link = Link->Flink)
+@@ -760,30 +814,44 @@ OfferDiskVolume(PFLT_VOLUME V, ULONGLONG Cut, const ULONGLONG *MountId)
+ }
+ 
+ static VOID
+-RetireDiskVolume(PFLT_VOLUME V)
++RetireDiskVolume(PFLTMGR_DEVICE_EXTENSION Edge)
+ {
+-    PFLT_RESOURCE_LIST_HEAD Volumes = &V->Frame->AttachedVolumes;
+-    LIST_ENTRY RetiredContexts;
++    PFLT_VOLUME V = Edge->DiskOwner;
++    LIST_ENTRY Batch, RetiredContexts;
+ 
+     PAGED_CODE();
+     FLT_ASSERT(KeGetCurrentIrql() == PASSIVE_LEVEL);
++    InitializeListHead(&Batch);
+     InitializeListHead(&RetiredContexts);
+-    LockLifecycle();
+-    ExAcquireResourceExclusiveLite(&Volumes->rLock, TRUE);
+-    InterlockedOr((PLONG)&V->Base.Flags, FLT_OBFL_DRAINING);
+-    if (V->DeviceObject)
++    if (V)
+     {
+-        RemoveEntryList(&V->Base.PrimaryLink);
+-        --Volumes->rCount;
++        PFLT_RESOURCE_LIST_HEAD Volumes = &V->Frame->AttachedVolumes;
++        LockLifecycle();
++        ExAcquireResourceExclusiveLite(&Volumes->rLock, TRUE);
++        InterlockedOr((PLONG)&V->Base.Flags, FLT_OBFL_DRAINING);
++        if (V->DeviceObject)
++        {
++            RemoveEntryList(&V->Base.PrimaryLink);
++            --Volumes->rCount;
++        }
++        ExReleaseResourceLite(&Volumes->rLock);
++        FltpUnlinkVolumeContexts(NULL, V, &RetiredContexts);
++        CollectTeardowns(NULL, V, &Batch);
++        UnlockLifecycle();
+     }
+-    ExReleaseResourceLite(&Volumes->rLock);
+-    FltpUnlinkVolumeContexts(NULL, V, &RetiredContexts);
+-    UnlockLifecycle();
+-    Drain(NULL, V);
++
++    StartTeardowns(&Batch, FLTFL_INSTANCE_TEARDOWN_VOLUME_DISMOUNT);
++    /* Also covers a snapshot whose instance was taken by an independent
++     * detach/stop. Its unlink winner runs Start, not the volume batch. */
++    ExWaitForRundownProtectionRelease(&Edge->DiskCreateOwners);
++    ExRundownCompleted(&Edge->DiskCreateOwners);
++    CompleteTeardowns(&Batch, FLTFL_INSTANCE_TEARDOWN_VOLUME_DISMOUNT);
++    if (!V) return; /* armed rollback, no published volume */
+     FltpReleaseVolumeContexts(&RetiredContexts);
+     ExWaitForRundownProtectionRelease(&V->Base.RundownRef);
+     ExRundownCompleted(&V->Base.RundownRef);
+     FLT_ASSERT(IsListEmpty(&V->DiskSlots) && IsListEmpty(&V->InstanceList.rList));
++    Edge->DiskOwner = NULL;
+     FreeVolume(V);
+ }
+ 
+@@ -792,8 +860,6 @@ RetireDiskVolume(PFLT_VOLUME V)
+  * it supplies the *real* storage DO and the cut saved on lower success. At the
+  * latter boundary FastFAT has set VPB.DeviceObject but the I/O manager need
+  * not have committed VPB_MOUNTED yet. Never open a disk to force a mount. */
+-enum { DiskIdle, DiskArmed, DiskPublishing, DiskPublished, DiskClosed };
+-
+ BOOLEAN
+ FltpEnterCreateCall(PFLT_INSTANCE Instance)
+ {
+@@ -803,6 +869,7 @@ FltpEnterCreateCall(PFLT_INSTANCE Instance)
+     ExAcquireResourceSharedLite(&FilterListLock, TRUE);
+     Enter = !FlagOn(Instance->Base.Flags, FLT_OBFL_DRAINING) &&
+             !FlagOn(Instance->Filter->Base.Flags, FLT_OBFL_DRAINING) &&
++            !VolumeLeaving(Instance->Volume) &&
+             ExAcquireRundownProtection(&Instance->CreateCalls);
+     ExReleaseResourceLite(&FilterListLock);
+     KeLeaveCriticalRegion();
+@@ -849,7 +916,7 @@ FltpReleaseCreate(FLTP_CREATE_OWNER *Owner)
+         ExReleaseRundownProtection(&Instance->CreateOwners);
+     }
+     ExFreePoolWithTag(Owner, TAG_CREATE);
+-    ExReleaseRundownProtection(&Edge->DiskAdmission);
++    ExReleaseRundownProtection(&Edge->DiskCreateOwners);
+ }
+ 
+ /* Select from the actual 080 descending instance list only once. No partial
+@@ -863,16 +930,20 @@ FltpSnapshotCreate(PDEVICE_OBJECT Frame, PIRP Irp, FLTP_CREATE_OWNER **Result)
+     PFLT_VOLUME V;
+     PLIST_ENTRY Head, Link;
+     SIZE_T Count = 0, Bytes;
++    BOOLEAN Borrowed = FALSE;
+ 
+     *Result = NULL;
+     if (!Edge || !Edge->IsFastFatVolume || ReadAcquire(&Edge->Detaching) ||
+-        ReadAcquire(&Edge->DiskState) != DiskPublished || !ExAcquireRundownProtection(&Edge->DiskAdmission))
++        ReadAcquire(&Edge->DiskState) != DiskPublished)
+         return Status;
+ 
+     KeEnterCriticalRegion();
+     ExAcquireResourceSharedLite(&FilterListLock, TRUE);
++    /* The close transition takes the same lifecycle lock. Do not even read
++     * DiskOwner until Published; the publisher makes the pointer ready first. */
++    if (ReadAcquire(&Edge->DiskState) != DiskPublished) goto Unlock;
+     V = Edge->DiskOwner;
+-    if (ReadAcquire(&Edge->DiskState) != DiskPublished || !V || VolumeLeaving(V) ||
++    if (!V || VolumeLeaving(V) ||
+         Edge->DiskSawMount || V->DeviceObject != Frame ||
+         Edge->AttachedToDeviceObject != V->FileSystemDeviceObject || Edge->DiskFsVolume != V->FileSystemDeviceObject)
+         goto Unlock;
+@@ -882,6 +953,12 @@ FltpSnapshotCreate(PDEVICE_OBJECT Frame, PIRP Irp, FLTP_CREATE_OWNER **Result)
+             ++Count;
+     if (!Count || !SameMountedCreate(V, IoGetCurrentIrpStackLocation(Irp)->FileObject))
+         goto Unlock;
++    Borrowed = ExAcquireRundownProtection(&Edge->DiskCreateOwners);
++    if (!Borrowed)
++    {
++        Status = STATUS_FLT_DELETING_OBJECT;
++        goto Unlock;
++    }
+     if (Count > MAXULONG || Count > (MAXULONG_PTR - FIELD_OFFSET(FLTP_CREATE_OWNER, Layer)) / sizeof(FLTP_CREATE_LAYER))
+     {
+         Status = STATUS_INSUFFICIENT_RESOURCES;
+@@ -917,10 +994,11 @@ FltpSnapshotCreate(PDEVICE_OBJECT Frame, PIRP Irp, FLTP_CREATE_OWNER **Result)
+ Unlock:
+     ExReleaseResourceLite(&FilterListLock);
+     KeLeaveCriticalRegion();
+-    if (!Owner)
+-        ExReleaseRundownProtection(&Edge->DiskAdmission);
+-    else if (!NT_SUCCESS(Status))
+-        FltpReleaseCreate(Owner);
++    if (!NT_SUCCESS(Status))
++    {
++        if (Owner) FltpReleaseCreate(Owner);
++        else if (Borrowed) ExReleaseRundownProtection(&Edge->DiskCreateOwners);
++    }
+     return Status;
+ }
+ 
+@@ -959,6 +1037,7 @@ FltpPrepareDiskBinding(PDEVICE_OBJECT Frame, PDEVICE_OBJECT Cdo, PDEVICE_OBJECT
+     if (!Fs) return STATUS_VOLUME_DISMOUNTED;
+ 
+     ExInitializeRundownProtection(&Ext->DiskAdmission);
++    ExInitializeRundownProtection(&Ext->DiskCreateOwners);
+     ObReferenceObject(Cdo);
+     ObReferenceObject(Disk);
+     Ext->DiskFsControl = Cdo;
+@@ -1008,9 +1087,8 @@ FltpActivateDiskBinding(PDEVICE_OBJECT Frame)
+     ExReleaseRundownProtection(&Ext->DiskAdmission);
+ }
+ 
+-/* The single stack owner calls this on attach failure as well as ordered
+- * removal. DiskAdmission pins publication and the logical CREATE borrow.
+- * The physical edge and VPB lifetime still belong to the 070/082 owner. */
++/* Single logical close owner: rollback, or 070 RetireFrame after releasing
++ * the physical edge. The root callback never joins either of these loans. */
+ VOID
+ FltpCloseDiskBinding(PDEVICE_OBJECT Frame)
+ {
+@@ -1018,14 +1096,17 @@ FltpCloseDiskBinding(PDEVICE_OBJECT Frame)
+     LONG Old;
+     PAGED_CODE();
+     FLT_ASSERT(KeGetCurrentIrql() == PASSIVE_LEVEL);
++    LockLifecycle();
+     Old = InterlockedExchange(&Ext->DiskState, DiskClosed);
++    UnlockLifecycle();
+     if (Old == DiskIdle || Old == DiskClosed) return;
++    /* Join only publication before taking the logical retirement set.
++     * A selected CREATE never holds this gate (nor starts in Publishing). */
+     ExWaitForRundownProtectionRelease(&Ext->DiskAdmission);
+     ExRundownCompleted(&Ext->DiskAdmission);
+-    if (Ext->DiskOwner) RetireDiskVolume(Ext->DiskOwner);
++    RetireDiskVolume(Ext);
+     ObDereferenceObject(Ext->DiskFsVolume);
+     ObDereferenceObject(Ext->DiskStorage);
+     ObDereferenceObject(Ext->DiskFsControl);
+-    Ext->DiskOwner = NULL;
+     Ext->DiskFsVolume = Ext->DiskStorage = Ext->DiskFsControl = NULL;
+ }
+diff --git a/drivers/filters/fltmgr/fltmgr.h b/drivers/filters/fltmgr/fltmgr.h
+index 6994ac78dfdb983e7ed1eccfad5484c16e504ca8..cc688f5bc3c1a245349bb60465f1fc4d0a792118 100644
+--- a/drivers/filters/fltmgr/fltmgr.h
++++ b/drivers/filters/fltmgr/fltmgr.h
+@@ -61,7 +61,8 @@ typedef struct _FLTMGR_DEVICE_EXTENSION
+     /* Zero on control devices. The physical stack owner arms/closes once. */
+     volatile LONG DiskState;
+     volatile LONG DiskMayOffer; /* set by producer after releasing the root handle */
+-    EX_RUNDOWN_REF DiskAdmission;
++    EX_RUNDOWN_REF DiskAdmission;    /* Activation/publication, never a CREATE owner. */
++    EX_RUNDOWN_REF DiskCreateOwners; /* Binding/lower borrow through upper continuation. */
+     PDEVICE_OBJECT DiskFsControl, DiskFsVolume, DiskStorage;
+     PFLT_VOLUME DiskOwner;
+     ULONGLONG DiskMountCut;
+diff --git a/drivers/filters/fltmgr/fltmgrint.h b/drivers/filters/fltmgr/fltmgrint.h
+index 5a63ec881abe6d7b242307f948998db8751f75e2..75f152543c7b20b49516bb8e93e048e581d7d26e 100644
+--- a/drivers/filters/fltmgr/fltmgrint.h
++++ b/drivers/filters/fltmgr/fltmgrint.h
+@@ -154,10 +154,12 @@ typedef struct _FLT_INSTANCE   // size = 0x144 (324)
+     UNICODE_STRING Name;
+     LIST_ENTRY FilterLink;
+     LIST_ENTRY DiskSlot;
++    LIST_ENTRY RetireLink;      /* Unlink winner's private batch, not public membership. */
+     BOOLEAN Querying;
+     KSPIN_LOCK ContextLock; /* Slot and FLT_OBFL_DRAINING transition. */
+     EX_RUNDOWN_REF CreateCalls;  /* Executing callbacks, not pended ownership. */
+     EX_RUNDOWN_REF CreateOwners; /* Selected CREATEs through posts/continuation. */
++    KEVENT CreateStartDone;      /* Start has returned (or was NULL); late drain may run. */
+     PFLT_CONTEXT Context;
+     PVOID TrackCompletionNodes; //PRACK_COMPLETION_NODES
+     PVOID CallbackNodes[50]; //PCALLBACK_NODE

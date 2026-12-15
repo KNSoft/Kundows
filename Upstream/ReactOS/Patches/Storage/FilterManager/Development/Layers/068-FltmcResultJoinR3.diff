@@ -1,0 +1,31 @@
+diff --git a/base/applications/fltmc/fltmc.cpp b/base/applications/fltmc/fltmc.cpp
+index 3676382f8396e2af873113a1d84a5ceb8bca5a98..ec46304960093d64c1f9cff4ea83c6c321cb069d 100644
+--- a/base/applications/fltmc/fltmc.cpp
++++ b/base/applications/fltmc/fltmc.cpp
+@@ -242,7 +242,7 @@ LoadFilter(_In_ LPWSTR FilterName)
+         return 1;
+ 
+     HRESULT hr = FilterLoad(FilterName);
+-    if (hr != S_OK)
++    if (FAILED(hr))
+     {
+         LoadAndPrintString(IDS_ERROR_LOAD, hr);
+         PrintErrorText(hr);
+@@ -258,7 +258,7 @@ UnloadFilter(_In_ LPWSTR FilterName)
+         return 1;
+ 
+     HRESULT hr = FilterUnload(FilterName);
+-    if (hr != S_OK)
++    if (FAILED(hr))
+     {
+         LoadAndPrintString(IDS_ERROR_UNLOAD, hr);
+         PrintErrorText(hr);
+@@ -696,7 +696,7 @@ Attach(PCWSTR Filter, PCWSTR Volume, PCWSTR Instance, PCWSTR Altitude)
+     FillMemory(Created, sizeof(Created), 0xff);
+     HRESULT hr = Altitude ? FilterAttachAtAltitude(Filter, Volume, Altitude, Instance, sizeof(Created), Created)
+                           : FilterAttach(Filter, Volume, Instance, sizeof(Created), Created);
+-    if (hr != S_OK)
++    if (FAILED(hr))
+         return ReportError(IDS_ERROR_ATTACH, hr);
+     AttachmentSucceeded = true;
+     /* Attach has no BytesReturned and must never be repeated for sizing. */

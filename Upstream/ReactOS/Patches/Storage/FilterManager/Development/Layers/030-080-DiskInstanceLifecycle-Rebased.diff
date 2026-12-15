@@ -1,0 +1,1515 @@
+diff --git a/drivers/filters/fltmgr/CMakeLists.txt b/drivers/filters/fltmgr/CMakeLists.txt
+index c0cb11a3b17468b42f477c771ac112b644919e3f..8283f4ced3e1cbfb72e77944ff8fd497e320025d 100644
+--- a/drivers/filters/fltmgr/CMakeLists.txt
++++ b/drivers/filters/fltmgr/CMakeLists.txt
+@@ -31,5 +31,6 @@ set_module_type(fltmgr kernelmodedriver)
+ target_link_libraries(fltmgr ${PSEH_LIB})
+ add_importlibs(fltmgr ntoskrnl hal)
+ target_compile_definitions(fltmgr PRIVATE NTDDI_VERSION=NTDDI_WS03SP1)
++target_sources(fltmgr PRIVATE DiskLifecycle.c DiskSource.c)
+ add_pch(fltmgr fltmgr.h SOURCE)
+ add_cd_file(TARGET fltmgr DESTINATION reactos/system32/drivers NO_CAB FOR all)
+diff --git a/drivers/filters/fltmgr/DiskLifecycle.c b/drivers/filters/fltmgr/DiskLifecycle.c
+new file mode 100644
+index 0000000000000000000000000000000000000000..b52b5d99b2fcdcc81cbc466d74f6182df3d787ae
+--- /dev/null
++++ b/drivers/filters/fltmgr/DiskLifecycle.c
+@@ -0,0 +1,757 @@
++/*
++ * One-frame, single-definition FAT disk instance lifecycle.
++ * Copyright (c) 2026 Kundows contributors
++ * SPDX-License-Identifier: MIT
++ *
++ * Permission is hereby granted, free of charge, to any person obtaining a copy
++ * of this software and associated documentation files (the "Software"), to deal
++ * in the Software without restriction, including without limitation the rights
++ * to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
++ * copies of the Software, and to permit persons to whom the Software is
++ * furnished to do so, subject to the following conditions:
++ *
++ * The above copyright notice and this permission notice shall be included in all
++ * copies or substantial portions of the Software.
++ *
++ * THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
++ * IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
++ * FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
++ * AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
++ * LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
++ * OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
++ * SOFTWARE.
++ */
++#include "fltmgr.h"
++#include "fltmgrint.h"
++
++#define TAG_VOLUME   'ovMF'
++#define TAG_INSTANCE 'siMF'
++#define TAG_ARRAY    'arMF'
++
++extern DRIVER_DATA DriverData;
++static ULONGLONG LastStartId;
++
++/* Writers: registration lock, then volume list, then filter instance list.
++ * Query.c's filter count and the public pointer DDIs can take a single list
++ * shared. No list lock or raised IRQL crosses a callback or rundown wait. */
++static VOID
++LockLifecycle(VOID)
++{
++    KeEnterCriticalRegion();
++    ExAcquireResourceExclusiveLite(&FilterListLock, TRUE);
++}
++
++static VOID
++UnlockLifecycle(VOID)
++{
++    ExReleaseResourceLite(&FilterListLock);
++    KeLeaveCriticalRegion();
++}
++
++ULONGLONG
++FltpCaptureDiskMount(VOID)
++{
++    ULONGLONG Id;
++    LockLifecycle();
++    Id = LastStartId;
++    UnlockLifecycle();
++    return Id;
++}
++
++static BOOLEAN
++LifecycleOnly(PFLT_FILTER F)
++{
++    return !F->SupportedContextsListHead &&
++           (!F->Operations || F->Operations->MajorFunction == IRP_MJ_OPERATION_END) &&
++           !F->GenerateFileName && !F->NormalizeNameComponent && !F->NormalizeContextCleanup;
++}
++
++static FLT_INSTANCE_TEARDOWN_FLAGS
++FilterReason(PFLT_FILTER F)
++{
++    return FlagOn(F->Flags, FLTFL_MANDATORY_UNLOAD_IN_PROGRESS) ?
++           FLTFL_INSTANCE_TEARDOWN_MANDATORY_FILTER_UNLOAD : FLTFL_INSTANCE_TEARDOWN_FILTER_UNLOAD;
++}
++
++static BOOLEAN
++VolumeLeaving(PFLT_VOLUME V)
++{
++    return FlagOn(V->Base.Flags, FLT_OBFL_DRAINING) ||
++           (V->DeviceObject &&
++            ((PFLTMGR_DEVICE_EXTENSION)V->DeviceObject->DeviceExtension)->Detaching);
++}
++
++/* Storage remains usable by the holder of a returned instance pointer even
++ * after teardown complete. These parent refs also pin names and callbacks
++ * through setup, failed publication, voluntary detach and concurrent unload. */
++VOID
++FltpReleaseDiskInstance(PFLT_INSTANCE I)
++{
++    if (!InterlockedDecrement((PLONG)&I->Base.PointerCount))
++    {
++        FLT_ASSERT(FlagOn(I->Base.Flags, FLT_OBFL_DRAINING));
++        FltObjectDereference(I->Volume);
++        FltObjectDereference(I->Filter);
++        ExFreePoolWithTag(I, TAG_INSTANCE);
++    }
++}
++
++static NTSTATUS
++NotifySetup(PFLT_INSTANCE I, FLT_INSTANCE_SETUP_FLAGS Flags)
++{
++    FLT_RELATED_OBJECTS Objects = {sizeof(Objects), 0, I->Filter, I->Volume, I, NULL, NULL};
++    if (!I->Filter->InstanceSetup) return STATUS_SUCCESS;
++    return I->Filter->InstanceSetup(&Objects, Flags, I->Volume->DeviceObject->DeviceType,
++                                    I->Volume->FileSystemType);
++}
++
++static NTSTATUS
++NotifyQuery(PFLT_INSTANCE I)
++{
++    FLT_RELATED_OBJECTS Objects = {sizeof(Objects), 0, I->Filter, I->Volume, I, NULL, NULL};
++    return I->Filter->InstanceQueryTeardown(&Objects, 0);
++}
++
++static VOID
++FinishTeardown(PFLT_INSTANCE I, FLT_INSTANCE_TEARDOWN_FLAGS Reason)
++{
++    FLT_RELATED_OBJECTS Objects = {sizeof(Objects), 0, I->Filter, I->Volume, I, NULL, NULL};
++
++    /* Only an admitted manual query can be in client code. Instance storage
++     * refs do NOT delay the teardown callbacks. No I/O ops are admitted. */
++    ExWaitForRundownProtectionRelease(&I->Base.RundownRef);
++    ExRundownCompleted(&I->Base.RundownRef);
++    if (I->Filter->InstanceTeardownStart)
++        I->Filter->InstanceTeardownStart(&Objects, Reason);
++    if (I->Filter->InstanceTeardownComplete)
++        I->Filter->InstanceTeardownComplete(&Objects, Reason);
++    LockLifecycle();
++    RemoveEntryList(&I->DiskSlot);
++    UnlockLifecycle();
++    FltpReleaseDiskInstance(I);
++}
++
++/* Called under LockLifecycle. Ownership of the membership ref passes to
++ * the thread that unlinks; that thread alone calls FinishTeardown. */
++static VOID
++ChangeMembership(PFLT_INSTANCE I, BOOLEAN Publish)
++{
++    PFLT_RESOURCE_LIST_HEAD V = &I->Volume->InstanceList, F = &I->Filter->InstanceList;
++    PLIST_ENTRY Link;
++
++    ExAcquireResourceExclusiveLite(&V->rLock, TRUE);
++    ExAcquireResourceExclusiveLite(&F->rLock, TRUE);
++    if (Publish)
++    {
++        for (Link = V->rList.Flink; Link != &V->rList; Link = Link->Flink)
++        {
++            PFLT_INSTANCE Other = CONTAINING_RECORD(Link, FLT_INSTANCE, Base.PrimaryLink);
++            if (FltpCompareDiskAltitudes(I->Filter, Other->Filter) > 0) break;
++        }
++        InsertTailList(Link, &I->Base.PrimaryLink);
++        InsertTailList(&F->rList, &I->FilterLink);
++        ++V->rCount;
++        ++F->rCount;
++        I->Flags = 0;
++    }
++    else
++    {
++        InterlockedOr((PLONG)&I->Base.Flags, FLT_OBFL_DRAINING);
++        I->Flags = INSFL_DELETING;
++        RemoveEntryList(&I->Base.PrimaryLink);
++        RemoveEntryList(&I->FilterLink);
++        --V->rCount;
++        --F->rCount;
++    }
++    ExReleaseResourceLite(&F->rLock);
++    ExReleaseResourceLite(&V->rLock);
++}
++
++static NTSTATUS
++AttachOne(PFLT_FILTER F, PFLT_VOLUME V, PCUNICODE_STRING Name,
++          FLT_INSTANCE_SETUP_FLAGS Flags, PFLT_INSTANCE *Result)
++{
++    PFLT_INSTANCE I, Other;
++    PLIST_ENTRY Link;
++    FLT_INSTANCE_TEARDOWN_FLAGS Reason = 0;
++    NTSTATUS Status;
++
++    LockLifecycle();
++    if (FlagOn(F->Base.Flags, FLT_OBFL_DRAINING) || VolumeLeaving(V))
++        Status = STATUS_FLT_DELETING_OBJECT;
++    else if (F->Frame != V->Frame || !F->DiskInstanceName.Buffer || !LifecycleOnly(F))
++        Status = STATUS_NOT_SUPPORTED;
++    else if (!(F->Flags & FLTFL_FILTERING_INITIATED))
++        Status = STATUS_FLT_FILTER_NOT_READY;
++    else if (Name && !RtlEqualUnicodeString(Name, &F->DiskInstanceName, TRUE))
++        Status = STATUS_OBJECT_NAME_NOT_FOUND;
++    else if (Flags & F->DiskInstanceFlags & (FLTFL_INSTANCE_SETUP_MANUAL_ATTACHMENT |
++                                             FLTFL_INSTANCE_SETUP_AUTOMATIC_ATTACHMENT))
++        Status = STATUS_FLT_DO_NOT_ATTACH;
++    else
++        Status = STATUS_SUCCESS;
++    for (Link = V->DiskSlots.Flink; NT_SUCCESS(Status) && Link != &V->DiskSlots; Link = Link->Flink)
++    {
++        Other = CONTAINING_RECORD(Link, FLT_INSTANCE, DiskSlot);
++        if (RtlEqualUnicodeString(&Other->Name, &F->DiskInstanceName, TRUE))
++            Status = STATUS_FLT_INSTANCE_NAME_COLLISION;
++        else if (!FltpCompareDiskAltitudes(F, Other->Filter))
++            Status = STATUS_OBJECT_NAME_COLLISION;
++    }
++    if (NT_SUCCESS(Status))
++    {
++        I = ExAllocatePoolWithTag(NonPagedPool, sizeof(*I), TAG_INSTANCE);
++        if (!I)
++            Status = STATUS_INSUFFICIENT_RESOURCES;
++        else
++        {
++            Status = FltObjectReference(F);
++            if (NT_SUCCESS(Status))
++            {
++                Status = FltObjectReference(V);
++                if (!NT_SUCCESS(Status)) FltObjectDereference(F);
++            }
++            if (NT_SUCCESS(Status))
++            {
++                RtlZeroMemory(I, sizeof(*I));
++                I->Base.Flags = FLT_OBFL_TYPE_INSTANCE;
++                I->Base.PointerCount = 1;
++                ExInitializeRundownProtection(&I->Base.RundownRef);
++                I->Flags = INSFL_INITING;
++                I->Filter = F;
++                I->Volume = V;
++                I->Name = F->DiskInstanceName;
++                I->Altitude = F->DefaultAltitude;
++                InsertTailList(&V->DiskSlots, &I->DiskSlot);
++            }
++            else
++                ExFreePoolWithTag(I, TAG_INSTANCE);
++        }
++    }
++    UnlockLifecycle();
++    if (!NT_SUCCESS(Status)) return Status;
++
++    Status = NotifySetup(I, Flags);
++    LockLifecycle();
++    if (NT_SUCCESS(Status) && !FlagOn(F->Base.Flags, FLT_OBFL_DRAINING) && !VolumeLeaving(V))
++    {
++        ChangeMembership(I, TRUE);
++        if (Result)
++        {
++            FltpObjectPointerReference(&I->Base);
++            *Result = I;
++        }
++        UnlockLifecycle();
++        return STATUS_SUCCESS;
++    }
++    InterlockedOr((PLONG)&I->Base.Flags, FLT_OBFL_DRAINING);
++    if (NT_SUCCESS(Status))
++    {
++        /* Accepted client setup racing removal: pair its teardown, but
++         * never expose a row or hand a draining instance to the caller. */
++        Reason = VolumeLeaving(V) ?
++                 FLTFL_INSTANCE_TEARDOWN_VOLUME_DISMOUNT : FilterReason(F);
++        Status = STATUS_FLT_DELETING_OBJECT;
++    }
++    else
++        RemoveEntryList(&I->DiskSlot);
++    UnlockLifecycle();
++    if (Reason) FinishTeardown(I, Reason);
++    else FltpReleaseDiskInstance(I);
++    return Status;
++}
++
++/* Take a single snapshot under the writer lock. Start vs arrival has a
++ * unique owner per (filter,volume), even if a callback subsequently declines. */
++static NTSTATUS
++SnapshotVolumes(PLIST_ENTRY Head, PVOID **SnapshotOut, PULONG Count)
++{
++    PLIST_ENTRY Link;
++    ULONG n = 0, Taken = 0;
++    PVOID *Array = NULL;
++    NTSTATUS Status;
++
++    *SnapshotOut = NULL;
++    *Count = 0;
++    for (Link = Head->Flink; Link != Head; Link = Link->Flink) n++;
++    if (!n) return STATUS_SUCCESS;
++    if (n > MAXULONG_PTR / sizeof(*Array)) return STATUS_INSUFFICIENT_RESOURCES;
++    Array = ExAllocatePoolWithTag(PagedPool, (SIZE_T)n * sizeof(*Array), TAG_ARRAY);
++    if (!Array) return STATUS_INSUFFICIENT_RESOURCES;
++    for (Link = Head->Flink; Link != Head; Link = Link->Flink)
++    {
++        PFLT_OBJECT Base = CONTAINING_RECORD(Link, FLT_OBJECT, PrimaryLink);
++        Status = FltObjectReference(Base);
++        if (!NT_SUCCESS(Status))
++        {
++            while (Taken) FltObjectDereference(Array[--Taken]);
++            ExFreePoolWithTag(Array, TAG_ARRAY);
++            return Status;
++        }
++        Array[Taken++] = Base;
++    }
++    *Count = Taken;
++    *SnapshotOut = Array;
++    return STATUS_SUCCESS;
++}
++
++static NTSTATUS
++Start(PFLT_FILTER F)
++{
++    PVOID *Volumes = NULL;
++    ULONG i, Count = 0;
++    NTSTATUS Status = STATUS_SUCCESS;
++    BOOLEAN Configured = F->DiskInstanceName.Buffer != NULL;
++    BOOLEAN Automatic = Configured &&
++                        !(F->DiskInstanceFlags & FLTFL_INSTANCE_SETUP_AUTOMATIC_ATTACHMENT);
++
++    LockLifecycle();
++    if (FlagOn(F->Base.Flags, FLT_OBFL_DRAINING)) Status = STATUS_FLT_DELETING_OBJECT;
++    else if (F->Flags & FLTFL_FILTERING_INITIATED) Status = STATUS_INVALID_PARAMETER;
++    else if (!LifecycleOnly(F)) Status = STATUS_NOT_SUPPORTED;
++    else if (!DriverData.DiscoverDisk && (F->InstanceSetup || F->InstanceQueryTeardown ||
++             F->InstanceTeardownStart || F->InstanceTeardownComplete))
++        Status = STATUS_NOT_SUPPORTED;
++    else if (LastStartId == (ULONGLONG)-1) Status = STATUS_INSUFFICIENT_RESOURCES;
++    else if (!Configured && (F->InstanceSetup || F->InstanceQueryTeardown ||
++             F->InstanceTeardownStart || F->InstanceTeardownComplete))
++        Status = STATUS_NOT_SUPPORTED;
++    else if (Automatic)
++        Status = SnapshotVolumes(&F->Frame->AttachedVolumes.rList, &Volumes, &Count);
++    if (NT_SUCCESS(Status))
++    {
++        /* S can start a passive, non-attaching filter with only altitude.
++         * Do not give it a cut or offer it any disk volume. */
++        if (Configured) F->DiskStartId = ++LastStartId;
++        SetFlag(F->Flags, FLTFL_FILTERING_INITIATED);
++    }
++    UnlockLifecycle();
++    for (i = 0; i < Count; i++)
++    {
++        AttachOne(F, Volumes[i], NULL, FLTFL_INSTANCE_SETUP_AUTOMATIC_ATTACHMENT, NULL);
++        FltObjectDereference(Volumes[i]);
++    }
++    if (Volumes) ExFreePoolWithTag(Volumes, TAG_ARRAY);
++    if (NT_SUCCESS(Status) && Automatic)
++        FltpReplayMountedDisks();
++    return Status;
++}
++
++static VOID
++Drain(PFLT_FILTER F, PFLT_VOLUME V)
++{
++    PLIST_ENTRY Head = F ? &F->InstanceList.rList : &V->InstanceList.rList;
++    PFLT_INSTANCE I;
++    FLT_INSTANCE_TEARDOWN_FLAGS Reason;
++    LockLifecycle();
++    Reason = F ? FilterReason(F) : FLTFL_INSTANCE_TEARDOWN_VOLUME_DISMOUNT;
++    while (!IsListEmpty(Head))
++    {
++        I = F ? CONTAINING_RECORD(Head->Flink, FLT_INSTANCE, FilterLink) :
++                CONTAINING_RECORD(Head->Flink, FLT_INSTANCE, Base.PrimaryLink);
++        ChangeMembership(I, FALSE);
++        UnlockLifecycle();
++        FinishTeardown(I, Reason);
++        LockLifecycle();
++    }
++    UnlockLifecycle();
++}
++
++static NTSTATUS
++Detach(PFLT_FILTER F, PFLT_VOLUME V, PCUNICODE_STRING Name)
++{
++    PLIST_ENTRY Link;
++    PFLT_INSTANCE I = NULL;
++    NTSTATUS Status = STATUS_FLT_INSTANCE_NOT_FOUND;
++    LockLifecycle();
++    for (Link = V->DiskSlots.Flink; Link != &V->DiskSlots; Link = Link->Flink)
++    {
++        I = CONTAINING_RECORD(Link, FLT_INSTANCE, DiskSlot);
++        if (I->Filter != F || (Name && !RtlEqualUnicodeString(Name, &I->Name, TRUE))) continue;
++        if (I->Flags || I->Querying || FlagOn(F->Base.Flags, FLT_OBFL_DRAINING) || VolumeLeaving(V))
++            Status = STATUS_FLT_DELETING_OBJECT;
++        else if (!F->InstanceQueryTeardown)
++            Status = STATUS_FLT_DO_NOT_DETACH;
++        else if (!ExAcquireRundownProtection(&I->Base.RundownRef))
++            Status = STATUS_FLT_DELETING_OBJECT;
++        else
++        {
++            I->Querying = TRUE;
++            FltpObjectPointerReference(&I->Base);
++            Status = STATUS_SUCCESS;
++        }
++        break;
++    }
++    UnlockLifecycle();
++    if (!NT_SUCCESS(Status)) return Status;
++    Status = NotifyQuery(I);
++    LockLifecycle();
++    I->Querying = FALSE;
++    if (FlagOn(I->Base.Flags | F->Base.Flags, FLT_OBFL_DRAINING) || VolumeLeaving(V))
++        Status = STATUS_FLT_DELETING_OBJECT;
++    if (NT_SUCCESS(Status)) ChangeMembership(I, FALSE);
++    UnlockLifecycle();
++    ExReleaseRundownProtection(&I->Base.RundownRef);
++    if (NT_SUCCESS(Status)) FinishTeardown(I, FLTFL_INSTANCE_TEARDOWN_MANUAL);
++    FltpReleaseDiskInstance(I);
++    return Status;
++}
++
++/* The pin allows some entry points at APC_LEVEL. Run synchronous client
++ * notifications at PASSIVE, as required even when the caller may wait. */
++typedef enum { StartCall, UnregisterCall, AttachCall, DetachCall } DISK_CALL_KIND;
++typedef struct {
++    DISK_CALL_KIND Kind;
++    PFLT_FILTER Filter;
++    PFLT_VOLUME Volume;
++    PCUNICODE_STRING Name;
++    PFLT_INSTANCE *Result;
++    NTSTATUS Status;
++    KEVENT Done;
++    WORK_QUEUE_ITEM Work;
++} DISK_CALL;
++
++static VOID
++DoDiskCall(DISK_CALL *Call)
++{
++    switch (Call->Kind)
++    {
++        case StartCall: Call->Status = Start(Call->Filter); break;
++        case UnregisterCall: Drain(Call->Filter, NULL); break;
++        case AttachCall:
++            Call->Status = AttachOne(Call->Filter, Call->Volume, Call->Name,
++                                     FLTFL_INSTANCE_SETUP_MANUAL_ATTACHMENT, Call->Result);
++            break;
++        case DetachCall: Call->Status = Detach(Call->Filter, Call->Volume, Call->Name); break;
++    }
++}
++
++static VOID NTAPI
++DiskWorker(PVOID Context)
++{
++    DISK_CALL *Call = Context;
++    DoDiskCall(Call);
++    KeSetEvent(&Call->Done, IO_NO_INCREMENT, FALSE);
++}
++
++static NTSTATUS
++RunDiskCall(DISK_CALL *Call)
++{
++    if (KeGetCurrentIrql() == PASSIVE_LEVEL) DoDiskCall(Call);
++    else
++    {
++        /* Stack remains resident during a non-alertable kernel wait, as in
++         * IopDoLoadUnloadDriver. The worker never touches Call after signal. */
++        KeInitializeEvent(&Call->Done, NotificationEvent, FALSE);
++        ExInitializeWorkItem(&Call->Work, DiskWorker, Call);
++        ExQueueWorkItem(&Call->Work, DelayedWorkQueue);
++        KeWaitForSingleObject(&Call->Done, Executive, KernelMode, FALSE, NULL);
++    }
++    return Call->Status;
++}
++
++NTSTATUS
++FltpStartDiskInstances(PFLT_FILTER F)
++{
++    DISK_CALL Call = {StartCall, F};
++    return RunDiskCall(&Call);
++}
++
++VOID
++FltpRetireFilterInstances(PFLT_FILTER F)
++{
++    DISK_CALL Call = {UnregisterCall, F};
++    RunDiskCall(&Call);
++}
++
++NTSTATUS FLTAPI
++FltAttachVolume(PFLT_FILTER F, PFLT_VOLUME V, PCUNICODE_STRING Name, PFLT_INSTANCE *Result)
++{
++    DISK_CALL Call = {AttachCall, F, V, Name, Result};
++    if (Result) *Result = NULL;
++    if (!F || !V || (Name && (!Name->Buffer || Name->Length % sizeof(WCHAR))))
++        return STATUS_INVALID_PARAMETER;
++    return RunDiskCall(&Call);
++}
++
++NTSTATUS FLTAPI
++FltDetachVolume(PFLT_FILTER F, PFLT_VOLUME V, PCUNICODE_STRING Name)
++{
++    DISK_CALL Call = {DetachCall, F, V, Name};
++    if (!F || !V || (Name && (!Name->Buffer || Name->Length % sizeof(WCHAR))))
++        return STATUS_INVALID_PARAMETER;
++    return RunDiskCall(&Call);
++}
++
++/* No borrowed PVPB survives release of the VPB lock (FastFAT can swap it). */
++static BOOLEAN
++IsMountedPair(PDEVICE_OBJECT Fs, PDEVICE_OBJECT Disk)
++{
++    KIRQL Irql;
++    BOOLEAN Mounted;
++    PVPB Vpb;
++    IoAcquireVpbSpinLock(&Irql);
++    Vpb = Disk->Vpb;
++    Mounted = Vpb && Vpb->RealDevice == Disk && Vpb->DeviceObject == Fs &&
++              (Vpb->Flags & (VPB_MOUNTED | VPB_REMOVE_PENDING | VPB_RAW_MOUNT)) == VPB_MOUNTED;
++    IoReleaseVpbSpinLock(Irql);
++    return Mounted;
++}
++
++static VOID
++FreeVolume(PFLT_VOLUME V)
++{
++    FltpFreeUnicodeString(&V->CDODeviceName);
++    FltpFreeUnicodeString(&V->CDODriverName);
++    FltpFreeUnicodeString(&V->DeviceName);
++    ObDereferenceObject(V->FileSystemDeviceObject);
++    ObDereferenceObject(V->DiskDeviceObject);
++    if (V->DeviceObject) ObDereferenceObject(V->DeviceObject);
++    ExDeleteResourceLite(&V->InstanceList.rLock);
++    ExFreePoolWithTag(V, TAG_VOLUME);
++}
++
++/* All failable allocations are made before a physical owner takes the edge.
++ * No root FILE_OBJECT or VPB is kept in the logical volume. */
++static NTSTATUS
++AllocateDiskVolume(PDEVICE_OBJECT FsControl, PDEVICE_OBJECT FsVolume,
++                   PDEVICE_OBJECT Disk, PFLT_VOLUME *Owner)
++{
++    PFLT_VOLUME V;
++    NTSTATUS Status;
++
++    PAGED_CODE();
++    *Owner = NULL;
++    if (!IsMountedPair(FsVolume, Disk)) return STATUS_VOLUME_DISMOUNTED;
++    V = ExAllocatePoolWithTag(NonPagedPool, sizeof(*V), TAG_VOLUME);
++    if (!V) return STATUS_INSUFFICIENT_RESOURCES;
++    RtlZeroMemory(V, sizeof(*V));
++    Status = ExInitializeResourceLite(&V->InstanceList.rLock);
++    if (!NT_SUCCESS(Status))
++    {
++        ExFreePoolWithTag(V, TAG_VOLUME);
++        return Status;
++    }
++    V->Frame = FltpDiskFrame();
++    V->FileSystemType = FLT_FSTYPE_FAT;
++    V->FileSystemDeviceObject = FsVolume;
++    V->DiskDeviceObject = Disk;
++    ObReferenceObject(FsVolume);
++    ObReferenceObject(Disk);
++    InitializeListHead(&V->DiskSlots);
++    InitializeListHead(&V->InstanceList.rList);
++    V->Base.Flags = FLT_OBFL_TYPE_VOLUME;
++    ExInitializeRundownProtection(&V->Base.RundownRef);
++    Status = FltpGetObjectName(Disk, &V->DeviceName);
++    if (NT_SUCCESS(Status)) Status = FltpGetObjectName(FsControl, &V->CDODeviceName);
++    if (NT_SUCCESS(Status)) Status = FltpGetObjectName(FsControl->DriverObject, &V->CDODriverName);
++    if (!NT_SUCCESS(Status))
++    {
++        FreeVolume(V);
++        return Status;
++    }
++    *Owner = V;
++    return STATUS_SUCCESS;
++}
++
++/* Physical owner and allocation must be established. No allocation, wait
++ * for client code, or callback between a successful physical attach and
++ * publishing this real volume. A concurrent departure wins admission. */
++static NTSTATUS
++CommitDiskVolume(PFLT_VOLUME V, PDEVICE_OBJECT Frame, PULONGLONG Cut)
++{
++    PFLT_RESOURCE_LIST_HEAD Volumes = &V->Frame->AttachedVolumes;
++    PLIST_ENTRY Link;
++    NTSTATUS Status = STATUS_SUCCESS;
++    LockLifecycle();
++    if (FlagOn(V->Base.Flags, FLT_OBFL_DRAINING) ||
++        ((PFLTMGR_DEVICE_EXTENSION)Frame->DeviceExtension)->Detaching ||
++        !IsMountedPair(V->FileSystemDeviceObject, V->DiskDeviceObject))
++        Status = STATUS_VOLUME_DISMOUNTED;
++    for (Link = Volumes->rList.Flink; NT_SUCCESS(Status) && Link != &Volumes->rList; Link = Link->Flink)
++        if (CONTAINING_RECORD(Link, FLT_VOLUME, Base.PrimaryLink)->FileSystemDeviceObject == V->FileSystemDeviceObject)
++            Status = STATUS_DEVICE_ALREADY_ATTACHED;
++    if (NT_SUCCESS(Status))
++    {
++        ObReferenceObject(Frame);
++        V->DeviceObject = Frame;
++        ExAcquireResourceExclusiveLite(&Volumes->rLock, TRUE);
++        InsertTailList(&Volumes->rList, &V->Base.PrimaryLink);
++        ++Volumes->rCount;
++        ExReleaseResourceLite(&Volumes->rLock);
++        *Cut = LastStartId;
++    }
++    UnlockLifecycle();
++    return Status;
++}
++
++/* The set of filters started by Cut cannot grow. Walk it in descending
++ * altitude even if the previous callback unregistered a different filter.
++ * Holding one cursor reference outside the list lock pins its altitude.
++ * Starts after Cut see the published volume from Start's volume snapshot. */
++static VOID
++OfferDiskVolume(PFLT_VOLUME V, ULONGLONG Cut, const ULONGLONG *MountId)
++{
++    PFLT_FILTER Previous = NULL, F;
++    PLIST_ENTRY Link;
++    FLT_INSTANCE_SETUP_FLAGS Flags;
++    for (;;)
++    {
++        F = NULL;
++        LockLifecycle();
++        if (!VolumeLeaving(V))
++        {
++            for (Link = FilterList.Flink; Link != &FilterList; Link = Link->Flink)
++            {
++                PFLT_FILTER Next = CONTAINING_RECORD(Link, FLT_FILTER, Base.PrimaryLink);
++                if (!Next->DiskStartId || Next->DiskStartId > Cut ||
++                    (Next->DiskInstanceFlags & FLTFL_INSTANCE_SETUP_AUTOMATIC_ATTACHMENT) ||
++                    (Previous && FltpCompareDiskAltitudes(Next, Previous) >= 0))
++                    continue;
++                if (NT_SUCCESS(FltObjectReference(Next))) { F = Next; break; }
++            }
++        }
++        UnlockLifecycle();
++        if (Previous) FltObjectDereference(Previous);
++        if (!F) break;
++        Flags = FLTFL_INSTANCE_SETUP_AUTOMATIC_ATTACHMENT;
++        if (MountId && F->DiskStartId <= *MountId) Flags |= FLTFL_INSTANCE_SETUP_NEWLY_MOUNTED_VOLUME;
++        AttachOne(F, V, NULL, Flags, NULL);
++        Previous = F;
++    }
++}
++
++static VOID
++RetireDiskVolume(PFLT_VOLUME V)
++{
++    PFLT_RESOURCE_LIST_HEAD Volumes = &V->Frame->AttachedVolumes;
++    PAGED_CODE();
++    FLT_ASSERT(KeGetCurrentIrql() == PASSIVE_LEVEL);
++    LockLifecycle();
++    ExAcquireResourceExclusiveLite(&Volumes->rLock, TRUE);
++    InterlockedOr((PLONG)&V->Base.Flags, FLT_OBFL_DRAINING);
++    if (V->DeviceObject)
++    {
++        RemoveEntryList(&V->Base.PrimaryLink);
++        --Volumes->rCount;
++    }
++    ExReleaseResourceLite(&Volumes->rLock);
++    UnlockLifecycle();
++    Drain(NULL, V);
++    ExWaitForRundownProtectionRelease(&V->Base.RundownRef);
++    ExRundownCompleted(&V->Base.RundownRef);
++    FLT_ASSERT(IsListEmpty(&V->DiskSlots) && IsListEmpty(&V->InstanceList.rList));
++    FreeVolume(V);
++}
++
++/* Prepare before exposing the frame DO to dispatch. An existing-volume
++ * producer supplies a referenced storage DO; on a successful lower FAT mount
++ * it supplies the *real* storage DO and the cut saved on lower success. At the
++ * latter boundary FastFAT has set VPB.DeviceObject but the I/O manager need
++ * not have committed VPB_MOUNTED yet. Never open a disk to force a mount. */
++enum { DiskIdle, DiskArmed, DiskPublishing, DiskPublished, DiskClosed };
++
++NTSTATUS
++FltpPrepareDiskBinding(PDEVICE_OBJECT Frame, PDEVICE_OBJECT Cdo, PDEVICE_OBJECT Disk,
++                       const ULONGLONG *MountCut, PDEVICE_OBJECT *FsVolume)
++{
++    UNICODE_STRING FastFat = RTL_CONSTANT_STRING(L"\\FileSystem\\Fastfat");
++    PFLTMGR_DEVICE_EXTENSION Ext;
++    PDEVICE_OBJECT Fs = NULL;
++    PVPB Vpb;
++    KIRQL Irql;
++
++    PAGED_CODE();
++    *FsVolume = NULL;
++    if (!Frame || !Cdo || !Disk || !Frame->DeviceExtension ||
++        Frame->DriverObject != DriverData.DriverObject ||
++        Frame->DeviceType != FILE_DEVICE_DISK_FILE_SYSTEM ||
++        Cdo->DeviceType != FILE_DEVICE_DISK_FILE_SYSTEM ||
++        (Disk->DeviceType != FILE_DEVICE_DISK && Disk->DeviceType != FILE_DEVICE_VIRTUAL_DISK) ||
++        !RtlEqualUnicodeString(&FastFat, &Cdo->DriverObject->DriverName, TRUE))
++        return STATUS_NOT_SUPPORTED;
++    Ext = Frame->DeviceExtension;
++    if (Ext->DiskState != DiskIdle) return STATUS_INVALID_DEVICE_STATE;
++    IoAcquireVpbSpinLock(&Irql);
++    Vpb = Disk->Vpb;
++    if (Vpb && Vpb->RealDevice == Disk && !(Vpb->Flags & (VPB_REMOVE_PENDING | VPB_RAW_MOUNT)) &&
++        (MountCut || (Vpb->Flags & VPB_MOUNTED)) && Vpb->DeviceObject != Cdo &&
++        Vpb->DeviceObject && Vpb->DeviceObject->DriverObject == Cdo->DriverObject &&
++        Vpb->DeviceObject->DeviceType == FILE_DEVICE_DISK_FILE_SYSTEM)
++    {
++        Fs = Vpb->DeviceObject;
++        ObReferenceObject(Fs);
++    }
++    IoReleaseVpbSpinLock(Irql);
++    if (!Fs) return STATUS_VOLUME_DISMOUNTED;
++
++    ExInitializeRundownProtection(&Ext->DiskAdmission);
++    ObReferenceObject(Cdo);
++    ObReferenceObject(Disk);
++    Ext->DiskFsControl = Cdo;
++    Ext->DiskFsVolume = Fs;
++    Ext->DiskStorage = Disk;
++    Ext->DiskSawMount = MountCut != NULL;
++    if (MountCut) Ext->DiskMountCut = *MountCut;
++    InterlockedExchange(&Ext->DiskState, DiskArmed);
++    *FsVolume = Fs; /* borrowed target, valid until the binding owner closes */
++    return STATUS_SUCCESS;
++}
++
++/* Existing volume: invoke after safe attach, outside attach lock. Newly
++ * mounted: the real volume CREATE path invokes this after VPB commit. Other
++ * and reentrant opens need not wait: no mini I/O callbacks are supported. */
++VOID
++FltpActivateDiskBinding(PDEVICE_OBJECT Frame)
++{
++    PFLTMGR_DEVICE_EXTENSION Ext = Frame->DeviceExtension;
++    PDEVICE_OBJECT Base;
++    PFLT_VOLUME V;
++    ULONGLONG Cut;
++    NTSTATUS Status;
++    if (!Ext->DiskMayOffer || Ext->Detaching || Ext->DiskState != DiskArmed || KeGetCurrentIrql() != PASSIVE_LEVEL ||
++        !ExAcquireRundownProtection(&Ext->DiskAdmission))
++        return;
++    if (InterlockedCompareExchange(&Ext->DiskState, DiskPublishing, DiskArmed) == DiskArmed)
++    {
++        Base = IoGetDeviceAttachmentBaseRef(Frame);
++        Status = Base != Ext->DiskFsVolume ? STATUS_VOLUME_DISMOUNTED :
++                 AllocateDiskVolume(Ext->DiskFsControl, Base, Ext->DiskStorage, &V);
++        ObDereferenceObject(Base);
++        if (NT_SUCCESS(Status))
++        {
++            Status = CommitDiskVolume(V, Frame, &Cut);
++            if (NT_SUCCESS(Status))
++            {
++                Ext->DiskOwner = V;
++                OfferDiskVolume(V, Cut, Ext->DiskSawMount ? &Ext->DiskMountCut : NULL);
++            }
++            else FreeVolume(V);
++        }
++        InterlockedCompareExchange(&Ext->DiskState, NT_SUCCESS(Status) ? DiskPublished : DiskArmed,
++                                   DiskPublishing);
++    }
++    ExReleaseRundownProtection(&Ext->DiskAdmission);
++}
++
++/* The single stack owner calls this on attach failure as well as ordered
++ * removal, before detaching/deleting Frame. DiskAdmission protects creation
++ * of the logical volume; it is NOT rundown of the physical I/O stack. */
++VOID
++FltpCloseDiskBinding(PDEVICE_OBJECT Frame)
++{
++    PFLTMGR_DEVICE_EXTENSION Ext = Frame->DeviceExtension;
++    LONG Old;
++    PAGED_CODE();
++    FLT_ASSERT(KeGetCurrentIrql() == PASSIVE_LEVEL);
++    Old = InterlockedExchange(&Ext->DiskState, DiskClosed);
++    if (Old == DiskIdle || Old == DiskClosed) return;
++    ExWaitForRundownProtectionRelease(&Ext->DiskAdmission);
++    ExRundownCompleted(&Ext->DiskAdmission);
++    if (Ext->DiskOwner) RetireDiskVolume(Ext->DiskOwner);
++    ObDereferenceObject(Ext->DiskFsVolume);
++    ObDereferenceObject(Ext->DiskStorage);
++    ObDereferenceObject(Ext->DiskFsControl);
++    Ext->DiskOwner = NULL;
++    Ext->DiskFsVolume = Ext->DiskStorage = Ext->DiskFsControl = NULL;
++}
+diff --git a/drivers/filters/fltmgr/DiskSource.c b/drivers/filters/fltmgr/DiskSource.c
+new file mode 100644
+index 0000000000000000000000000000000000000000..754b0dec8cac8089d179e36a64a31040f5cd1a55
+--- /dev/null
++++ b/drivers/filters/fltmgr/DiskSource.c
+@@ -0,0 +1,126 @@
++/*
++ * Discovery for the one-frame FastFAT lifecycle. This code does not own
++ * stack edges. Unqualified stacks never enter the attach path.
++ *
++ * Copyright (c) 2026 Kundows contributors
++ * SPDX-License-Identifier: MIT
++ *
++ * Permission is hereby granted, free of charge, to any person obtaining a copy
++ * of this software and associated documentation files (the "Software"), to deal
++ * in the Software without restriction, including without limitation the rights
++ * to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
++ * copies of the Software, and to permit persons to whom the Software is
++ * furnished to do so, subject to the following conditions:
++ *
++ * The above copyright notice and this permission notice shall be included in all
++ * copies or substantial portions of the Software.
++ *
++ * THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
++ * IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
++ * FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
++ * AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
++ * LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
++ * OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
++ * SOFTWARE.
++ */
++#include "fltmgr.h"
++#include "fltmgrint.h"
++#include <initguid.h>
++#include <ntddstor.h>
++
++extern DRIVER_DATA DriverData;
++
++static BOOLEAN
++IsFatControl(PDEVICE_OBJECT Cdo)
++{
++    UNICODE_STRING Name = RTL_CONSTANT_STRING(L"\\FileSystem\\Fastfat");
++    return Cdo->DeviceType == FILE_DEVICE_DISK_FILE_SYSTEM &&
++           RtlEqualUnicodeString(&Cdo->DriverObject->DriverName, &Name, TRUE);
++}
++
++/* An interface is a *candidate*, not a mounted volume. A direct attributes
++ * open of the storage device does not mount its filesystem. The binding
++ * helper validates the current VPB under the VPB lock; no copied FS-private
++ * extension, DOS drive-letter scan or dependency on FsVolume->Vpb. */
++VOID
++FltpReplayMountedDisks(VOID)
++{
++    UNICODE_STRING Fat = RTL_CONSTANT_STRING(L"\\Fat");
++    PFILE_OBJECT ControlFile, StorageFile;
++    PDEVICE_OBJECT Cdo, Top;
++    PWCHAR Links, Link;
++
++    PAGED_CODE();
++    if (!DriverData.DiscoverDisk) return;
++    if (!NT_SUCCESS(IoGetDeviceObjectPointer(&Fat, FILE_READ_ATTRIBUTES, &ControlFile, &Top)))
++        return;
++    Cdo = IoGetBaseFileSystemDeviceObject(ControlFile);
++    if (IsFatControl(Cdo) && NT_SUCCESS(IoGetDeviceInterfaces(&GUID_DEVINTERFACE_VOLUME, NULL, 0, &Links)))
++    {
++        for (Link = Links; *Link; Link += wcslen(Link) + 1)
++        {
++            UNICODE_STRING Name;
++            RtlInitUnicodeString(&Name, Link);
++            if (NT_SUCCESS(IoGetDeviceObjectPointer(&Name, FILE_READ_ATTRIBUTES, &StorageFile, &Top)))
++            {
++                if (StorageFile->Flags & FO_DIRECT_DEVICE_OPEN)
++                    DriverData.DiscoverDisk(Cdo, IoGetBaseFileSystemDeviceObject(StorageFile), NULL);
++                ObDereferenceObject(StorageFile);
++            }
++        }
++        ExFreePool(Links);
++    }
++    ObDereferenceObject(ControlFile);
++}
++
++/* FALSE means no forwarding took place; the caller must pass the IRP down.
++ * On TRUE we complete once with the lower IOSB, including on a failed mount.
++ * No setup in a lower completion or while the VPB spin lock is held. */
++BOOLEAN
++FltpObserveDiskMount(PDEVICE_OBJECT Source, PIRP Irp, PNTSTATUS MountStatus)
++{
++    PIO_STACK_LOCATION Sp = IoGetCurrentIrpStackLocation(Irp);
++    PFLTMGR_DEVICE_EXTENSION Ext = Source->DeviceExtension;
++    PDEVICE_OBJECT Cdo, Disk = NULL;
++    PVPB Vpb;
++    KIRQL Irql;
++    ULONGLONG Cut;
++    BOOLEAN Forwarded;
++
++    if (Sp->MinorFunction != IRP_MN_MOUNT_VOLUME || !DriverData.DiscoverDisk ||
++        KeGetCurrentIrql() != PASSIVE_LEVEL)
++        return FALSE;
++    Cdo = IoGetDeviceAttachmentBaseRef(Source);
++    if (IsFatControl(Cdo))
++    {
++        IoAcquireVpbSpinLock(&Irql);
++        Vpb = Sp->Parameters.MountVolume.Vpb;
++        if (Vpb && Vpb->RealDevice && Vpb->RealDevice->Vpb == Vpb &&
++            (Vpb->RealDevice->DeviceType == FILE_DEVICE_DISK ||
++             Vpb->RealDevice->DeviceType == FILE_DEVICE_VIRTUAL_DISK))
++        {
++            Disk = Vpb->RealDevice;
++            ObReferenceObject(Disk);
++        }
++        IoReleaseVpbSpinLock(Irql);
++    }
++    if (!Disk)
++    {
++        ObDereferenceObject(Cdo);
++        return FALSE;
++    }
++    Forwarded = IoForwardIrpSynchronously(Ext->AttachedToDeviceObject, Irp);
++    if (Forwarded)
++    {
++        *MountStatus = Irp->IoStatus.Status;
++        if (NT_SUCCESS(*MountStatus))
++        {
++            Cut = FltpCaptureDiskMount();
++            DriverData.DiscoverDisk(Cdo, Disk, &Cut);
++        }
++    }
++    ObDereferenceObject(Disk);
++    ObDereferenceObject(Cdo);
++    if (Forwarded) IoCompleteRequest(Irp, IO_NO_INCREMENT);
++    return Forwarded;
++}
+diff --git a/drivers/filters/fltmgr/Filter.c b/drivers/filters/fltmgr/Filter.c
+index 25dbb364a26498b3ffdcb41d9c5db2454bed258e..10fb91a29f165fd3a2449e9b6d3ce4331834c2ff 100644
+--- a/drivers/filters/fltmgr/Filter.c
++++ b/drivers/filters/fltmgr/Filter.c
+@@ -93,6 +93,18 @@ CompareAltitude(_In_ PFLT_FILTER Left, _In_ PFLT_FILTER Right)
+ 
+ /* EXPORTED FUNCTIONS ******************************************************/
+ 
++PFLTP_FRAME
++FltpDiskFrame(VOID)
++{
++    return &FrameZero;
++}
++
++LONG
++FltpCompareDiskAltitudes(PFLT_FILTER Left, PFLT_FILTER Right)
++{
++    return CompareAltitude(Left, Right);
++}
++
+ NTSTATUS
+ NTAPI
+ FltRegisterFilter(_In_ PDRIVER_OBJECT DriverObject,
+@@ -114,6 +126,15 @@ FltRegisterFilter(_In_ PDRIVER_OBJECT DriverObject,
+     if (!FltpRegistrationReady())
+         return STATUS_FLT_NOT_INITIALIZED;
+ 
++    /* The WS03 SP1 build understands this callback prefix only. In
++     * particular, don't admit a newer trailing callback by ignoring it. */
++    if (Registration->Size < sizeof(*Registration))
++        return STATUS_INVALID_PARAMETER;
++    if (Registration->Size != sizeof(*Registration) ||
++        Registration->Version != FLT_REGISTRATION_VERSION ||
++        (Registration->Flags & ~FLTFL_REGISTRATION_DO_NOT_SUPPORT_SERVICE_STOP))
++        return STATUS_NOT_SUPPORTED;
++
+     /* Make sure we're targeting the correct major revision */
+     if ((Registration->Version & 0xFF00) != FLT_MAJOR_VERSION)
+     {
+@@ -297,6 +318,7 @@ Quit:
+             DPRINT1("Failed to load FS mini-filter %wZ : 0x%X\n", &DriverObject->DriverExtension->ServiceKeyName, Status);
+ 
+         FltpFreeUnicodeString(&Filter->DefaultAltitude);
++        FltpFreeUnicodeString(&Filter->DiskInstanceName);
+         if (Filter->SupportedContextsListHead)
+             ExFreePoolWithTag(Filter->SupportedContextsListHead, FM_TAG_CONTEXT_REGISTA);
+         ExDeleteResourceLite(&Filter->InstanceList.rLock);
+@@ -312,14 +334,14 @@ FltUnregisterFilter(_In_ PFLT_FILTER Filter)
+ {
+     if (!FltpUnlinkFilter(Filter)) return;
+ 
+-    /* No list lock while waiting for users (including enumeration results).
+-     * The pin has no instance publisher. A future publisher needs to drain
+-     * its setup/teardown and operations here before deleting the resource. */
++    FltpRetireFilterInstances(Filter);
++    /* An admitted setup or detach pins the parents; wait without list locks. */
+     ExWaitForRundownProtectionRelease(&Filter->Base.RundownRef);
+     ExRundownCompleted(&Filter->Base.RundownRef);
+     ASSERT(IsListEmpty(&Filter->InstanceList.rList));
+     ExDeleteResourceLite(&Filter->InstanceList.rLock);
+     FltpFreeUnicodeString(&Filter->DefaultAltitude);
++    FltpFreeUnicodeString(&Filter->DiskInstanceName);
+     if (Filter->SupportedContextsListHead)
+         ExFreePoolWithTag(Filter->SupportedContextsListHead, FM_TAG_CONTEXT_REGISTA);
+ 
+@@ -342,16 +364,7 @@ FltStartFiltering(_In_ PFLT_FILTER Filter)
+     Status = FltObjectReference(&Filter->Base);
+     if (NT_SUCCESS(Status))
+     {
+-        KeEnterCriticalRegion();
+-        ExAcquireResourceExclusiveLite(&FilterListLock, TRUE);
+-        if (FlagOn(Filter->Base.Flags, FLT_OBFL_DRAINING))
+-            Status = STATUS_FLT_DELETING_OBJECT;
+-        else if (FlagOn(Filter->Flags, FLTFL_FILTERING_INITIATED))
+-            Status = STATUS_INVALID_PARAMETER;
+-        else
+-            SetFlag(Filter->Flags, FLTFL_FILTERING_INITIATED);
+-        ExReleaseResourceLite(&FilterListLock);
+-        KeLeaveCriticalRegion();
++        Status = FltpStartDiskInstances(Filter);
+         FltObjectDereference(&Filter->Base);
+     }
+ 
+@@ -470,6 +483,24 @@ GetFilterAltitude(_In_ PFLT_FILTER Filter, _Out_ PUNICODE_STRING AltitudeString)
+         if (NT_SUCCESS(Status))
+         {
+             Status = ReadRegistryString(Child, &Altitude, AltitudeString);
++            if (NT_SUCCESS(Status))
++            {
++                UNICODE_STRING FlagsName = RTL_CONSTANT_STRING(L"Flags");
++                ULONG Flags, Bytes;
++
++                /* Optional disk lifecycle metadata, collected by the same
++                 * PASSIVE config reader as altitude, never by the publisher. */
++                if (ZwEnumerateKey(Parent, 1, KeyBasicInformation, NULL, 0, &Bytes)
++                        == STATUS_NO_MORE_ENTRIES &&
++                    NT_SUCCESS(FltpReadRegistryValue(Child, &FlagsName, REG_DWORD,
++                                                     &Flags, sizeof(Flags), &Bytes)) &&
++                    Bytes == sizeof(Flags) && !(Flags & ~3u))
++                {
++                    Filter->DiskInstanceFlags = Flags;
++                    Filter->DiskInstanceName = InstanceName;
++                    InstanceName.Buffer = NULL;
++                }
++            }
+             ZwClose(Child);
+         }
+         FltpFreeUnicodeString(&InstanceName);
+diff --git a/drivers/filters/fltmgr/Interface.c b/drivers/filters/fltmgr/Interface.c
+index 8bded636ca4b7ff465d30e18c152fb9cfee6648c..5b6389354b5d06580e84b06ed576ae698deb58b7 100644
+--- a/drivers/filters/fltmgr/Interface.c
++++ b/drivers/filters/fltmgr/Interface.c
+@@ -40,6 +40,8 @@ FltpDetachControlDevice(_In_ PDEVICE_OBJECT Source)
+     PFLTMGR_DEVICE_EXTENSION Extension = Source->DeviceExtension;
+     if (!InterlockedExchange(&Extension->Detaching, TRUE))
+     {
++        if (Extension->DiskState)
++            FltpCloseDiskBinding(Source);
+         IoDetachDevice(Extension->AttachedToDeviceObject);
+         IoDeleteDevice(Source);
+     }
+@@ -266,7 +268,8 @@ FltpDispatch(_In_ PDEVICE_OBJECT DeviceObject,
+         // handle shutdown request
+     }
+ 
+-    DPRINT1("Received %X from %wZ\n", StackPtr->MajorFunction, &DeviceExtension->DeviceName);
++    if (KeGetCurrentIrql() == PASSIVE_LEVEL)
++        DPRINT("Received %X from %wZ\n", StackPtr->MajorFunction, &DeviceExtension->DeviceName);
+ 
+     /* Just pass the IRP down the stack */
+     IoSkipCurrentIrpStackLocation(Irp);
+@@ -310,6 +313,9 @@ FltpCreate(_In_ PDEVICE_OBJECT DeviceObject,
+ 
+     DPRINT1("Received create from %wZ (%lu)\n", &DeviceExtension->DeviceName, PsGetCurrentProcessId());
+ 
++    if (DeviceExtension->DiskState && IoGetCurrentIrpStackLocation(Irp)->MajorFunction == IRP_MJ_CREATE)
++        FltpActivateDiskBinding(DeviceObject);
++
+     /* Just pass the IRP down the stack */
+     IoSkipCurrentIrpStackLocation(Irp);
+     return IoCallDriver(DeviceExtension->AttachedToDeviceObject, Irp);
+@@ -322,6 +328,7 @@ FltpFsControl(_In_ PDEVICE_OBJECT DeviceObject,
+               _Inout_ PIRP Irp)
+ {
+     PFLTMGR_DEVICE_EXTENSION DeviceExtension;
++    NTSTATUS Status;
+ 
+     PAGED_CODE();
+ 
+@@ -342,6 +349,10 @@ FltpFsControl(_In_ PDEVICE_OBJECT DeviceObject,
+     FLT_ASSERT(DeviceExtension &&
+                DeviceExtension->AttachedToDeviceObject);
+ 
++    if (DriverData.DiscoverDisk && !DeviceExtension->DiskState &&
++        FltpObserveDiskMount(DeviceObject, Irp, &Status))
++        return Status; /* Lower mount has completed; its status is unchanged. */
++
+     /* Just pass the IRP down the stack */
+     IoSkipCurrentIrpStackLocation(Irp);
+     return IoCallDriver(DeviceExtension->AttachedToDeviceObject, Irp);
+@@ -1566,6 +1577,9 @@ DriverEntry(_In_ PDRIVER_OBJECT DriverObject,
+ 
+     /* We're done, clear the initializing flag */
+     ClearFlag(DeviceObject->Flags, DO_DEVICE_INITIALIZING);
++    /* A registered caller may look up its system-volume FILE_OBJECT before
++     * starting. Existing-volume replay does not require a started filter. */
++    FltpReplayMountedDisks();
+     FltpEnableRegistration();
+     return STATUS_SUCCESS;
+ 
+diff --git a/drivers/filters/fltmgr/Misc.c b/drivers/filters/fltmgr/Misc.c
+index 2615a79b9f96c90df9263cafe792ccfe01e09ee8..e5fb6c526bedfbadd7688e05b5b4aae04b65bb7d 100644
+--- a/drivers/filters/fltmgr/Misc.c
++++ b/drivers/filters/fltmgr/Misc.c
+@@ -91,9 +91,14 @@ FltGetDiskDeviceObject(
+     _Outptr_ PDEVICE_OBJECT *DiskDeviceObject
+ )
+ {
+-    UNREFERENCED_PARAMETER(Volume);
+-    UNREFERENCED_PARAMETER(DiskDeviceObject);
+-    return 0;
++    if (!DiskDeviceObject) return STATUS_INVALID_PARAMETER;
++    *DiskDeviceObject = NULL;
++    if (!Volume) return STATUS_INVALID_PARAMETER;
++    if (!Volume->DiskDeviceObject) return STATUS_FLT_NO_DEVICE_OBJECT;
++    /* The caller's volume reference protects the manager's disk reference. */
++    ObReferenceObject(Volume->DiskDeviceObject);
++    *DiskDeviceObject = Volume->DiskDeviceObject;
++    return STATUS_SUCCESS;
+ }
+ 
+ NTSTATUS
+diff --git a/drivers/filters/fltmgr/Object.c b/drivers/filters/fltmgr/Object.c
+index 39f00101b846ceda4545005a8f74a3ace4bb6f2f..2aaca9649c028d1bad94de516f82d2786090a5ed 100644
+--- a/drivers/filters/fltmgr/Object.c
++++ b/drivers/filters/fltmgr/Object.c
+@@ -40,6 +40,19 @@ NTSTATUS
+ FLTAPI
+ FltObjectReference(_Inout_ PVOID Object)
+ {
++    PFLT_OBJECT Base = Object;
++    if (FlagOn(Base->Flags, FLT_OBFL_TYPE_INSTANCE))
++    {
++        /* Caller already owns a live pointer (or holds the membership lock).
++         * An external reference keeps storage, not callbacks, alive. */
++        FltpObjectPointerReference(Base);
++        if (FlagOn(Base->Flags, FLT_OBFL_DRAINING))
++        {
++            FltpReleaseDiskInstance(Object);
++            return STATUS_FLT_DELETING_OBJECT;
++        }
++        return STATUS_SUCCESS;
++    }
+     if (!FltpExAcquireRundownProtection(&((PFLT_OBJECT)Object)->RundownRef))
+     {
+         return STATUS_FLT_DELETING_OBJECT;
+@@ -57,6 +70,11 @@ VOID
+ FLTAPI
+ FltObjectDereference(_Inout_ PVOID Object)
+ {
++    if (FlagOn(((PFLT_OBJECT)Object)->Flags, FLT_OBFL_TYPE_INSTANCE))
++    {
++        FltpReleaseDiskInstance(Object);
++        return;
++    }
+     FltpExReleaseRundownProtection(&((PFLT_OBJECT)Object)->RundownRef);
+ }
+ 
+diff --git a/drivers/filters/fltmgr/Volume.c b/drivers/filters/fltmgr/Volume.c
+index 4457c59560bfa627bb50fbe918fd95dec0e04760..dd58baad381c45354ef67f7543742328d4accab1 100644
+--- a/drivers/filters/fltmgr/Volume.c
++++ b/drivers/filters/fltmgr/Volume.c
+@@ -35,6 +35,10 @@ FltGetVolumeProperties(
+     PCHAR Ptr;
+     NTSTATUS Status;
+ 
++    if (!LengthReturned) return STATUS_INVALID_PARAMETER;
++    *LengthReturned = 0;
++    if (!Volume || (VolumePropertiesLength && !VolumeProperties)) return STATUS_INVALID_PARAMETER;
++
+     /* Calculate the required buffer size */
+     BufferRequired = sizeof(FLT_VOLUME_PROPERTIES) +
+                      Volume->CDODriverName.Length +
+@@ -107,99 +111,172 @@ FltGetVolumeProperties(
+ }
+ 
+ 
+-NTSTATUS
+-FLTAPI
+-FltEnumerateVolumes(
+-    _In_ PFLT_FILTER Filter,
+-    _Out_writes_to_opt_(VolumeListSize,*NumberVolumesReturned) PFLT_VOLUME *VolumeList,
+-    _In_ ULONG VolumeListSize,
+-    _Out_ PULONG NumberVolumesReturned)
++/* Enumerate in pointer slots. A sizing/short call transfers no references;
++ * on any other failure unwind only pointers actually acquired. The owner
++ * must remove membership before initiating rundown. */
++static NTSTATUS
++EnumerateObjects(PFLT_RESOURCE_LIST_HEAD List, ULONG LinkOffset,
++                 PFLT_FILTER Match, PVOID *Objects, ULONG Capacity, PULONG Count)
+ {
+-    ULONG i;
+-    PFLTP_FRAME Frame;
+-    PFLT_VOLUME Volume;
+-    PLIST_ENTRY ListEntry;
+-    ULONG NumberOfVolumes = 0;
++    PLIST_ENTRY Link;
++    ULONG Found = 0, Taken = 0;
+     NTSTATUS Status = STATUS_SUCCESS;
+ 
+-    PAGED_CODE();
+-
+-    Frame = Filter->Frame;
+-
+-    /* Lock the attached volumes list */
+     KeEnterCriticalRegion();
+-    ExAcquireResourceSharedLite(&Frame->AttachedVolumes.rLock, TRUE);
+-
+-    /* If it's not empty */
+-    if (!IsListEmpty(&Frame->AttachedVolumes.rList))
++    ExAcquireResourceSharedLite(&List->rLock, TRUE);
++    for (Link = List->rList.Flink; Link != &List->rList; Link = Link->Flink)
+     {
+-        /* Browse every entry */
+-        for (ListEntry = Frame->AttachedVolumes.rList.Flink;
+-             ListEntry != &Frame->AttachedVolumes.rList;
+-             ListEntry = ListEntry->Flink)
++        PVOID Object = (PUCHAR)Link - LinkOffset;
++        if (Match && ((PFLT_INSTANCE)Object)->Filter != Match)
++            continue;
++        Found++;
++        if (Found <= Capacity)
+         {
+-            /* Get the volume */
+-            Volume = CONTAINING_RECORD(ListEntry, FLT_VOLUME, Base.PrimaryLink);
+-
+-            /* If there's still room in the output buffer */
+-            if (NumberOfVolumes < VolumeListSize)
+-            {
+-                /* Reference the volume and return it */
+-                FltObjectReference(Volume);
+-                VolumeList[NumberOfVolumes] = Volume;
+-            }
+-
+-            /* We returned one more volume */
+-            ++NumberOfVolumes;
++            Status = FltObjectReference(Object);
++            if (!NT_SUCCESS(Status)) break;
++            Objects[Taken++] = Object;
+         }
+     }
+-
+-    /* Release the list */
+-    ExReleaseResourceLite(&Frame->AttachedVolumes.rLock);
++    ExReleaseResourceLite(&List->rLock);
+     KeLeaveCriticalRegion();
+-
+-    /* If we want to return more volumes than we can */
+-    if (NumberOfVolumes > VolumeListSize)
++    if (NT_SUCCESS(Status))
+     {
+-        /* We will clear output */
+-        for (i = 0; i < VolumeListSize; ++i)
+-        {
+-            FltObjectDereference(VolumeList[i]);
+-            VolumeList[i] = NULL;
+-        }
+-
+-        /* And set failure status */
++        *Count = Found;
++        if (Taken == Found) return STATUS_SUCCESS;
+         Status = STATUS_BUFFER_TOO_SMALL;
+     }
++    while (Taken)
++    {
++        FltObjectDereference(Objects[--Taken]);
++        Objects[Taken] = NULL;
++    }
++    return Status;
++}
++
++NTSTATUS FLTAPI
++FltEnumerateVolumes(PFLT_FILTER Filter, PFLT_VOLUME *Volumes, ULONG Capacity, PULONG Count)
++{
++    PAGED_CODE();
++    if (!Count) return STATUS_INVALID_PARAMETER;
++    *Count = 0;
++    if (!Filter || (Capacity && !Volumes)) return STATUS_INVALID_PARAMETER;
++    return EnumerateObjects(&Filter->Frame->AttachedVolumes, FIELD_OFFSET(FLT_VOLUME, Base.PrimaryLink),
++                            NULL, (PVOID *)Volumes, Capacity, Count);
++}
+ 
+-    /* Always return the max amount of volumes we want to return */
+-    *NumberVolumesReturned = NumberOfVolumes;
++NTSTATUS FLTAPI
++FltEnumerateInstances(PFLT_VOLUME Volume, PFLT_FILTER Filter, PFLT_INSTANCE *Instances,
++                      ULONG Capacity, PULONG Count)
++{
++    PAGED_CODE();
++    if (!Count) return STATUS_INVALID_PARAMETER;
++    *Count = 0;
++    if ((!Volume && !Filter) || (Capacity && !Instances)) return STATUS_INVALID_PARAMETER;
++    if (Volume)
++        return EnumerateObjects(&Volume->InstanceList, FIELD_OFFSET(FLT_INSTANCE, Base.PrimaryLink),
++                                Filter, (PVOID *)Instances, Capacity, Count);
++    return EnumerateObjects(&Filter->InstanceList, FIELD_OFFSET(FLT_INSTANCE, FilterLink),
++                            NULL, (PVOID *)Instances, Capacity, Count);
++}
+ 
+-    /* Done */
++/* FILE_OBJECT is caller-owned. Look up its existing FS volume, not a DOS
++ * letter or the top device of a dynamically changing stack. Never initiate
++ * attachment (or return the old volume after a remount) just for a query. */
++NTSTATUS FLTAPI
++FltGetVolumeFromFileObject(PFLT_FILTER Filter, PFILE_OBJECT File, PFLT_VOLUME *Result)
++{
++    PFLT_RESOURCE_LIST_HEAD Volumes;
++    PLIST_ENTRY Link;
++    PDEVICE_OBJECT Fs;
++    NTSTATUS Status = STATUS_INVALID_PARAMETER;
++    PAGED_CODE();
++    if (!Result) return STATUS_INVALID_PARAMETER;
++    *Result = NULL;
++    if (!Filter || !File || (File->Flags & FO_DIRECT_DEVICE_OPEN)) return Status;
++    Fs = IoGetBaseFileSystemDeviceObject(File);
++    Volumes = &Filter->Frame->AttachedVolumes;
++    KeEnterCriticalRegion();
++    ExAcquireResourceSharedLite(&Volumes->rLock, TRUE);
++    for (Link = Volumes->rList.Flink; Link != &Volumes->rList; Link = Link->Flink)
++    {
++        PFLT_VOLUME V = CONTAINING_RECORD(Link, FLT_VOLUME, Base.PrimaryLink);
++        if (V->FileSystemDeviceObject == Fs)
++        {
++            Status = FltObjectReference(V);
++            if (NT_SUCCESS(Status)) *Result = V;
++            break;
++        }
++    }
++    ExReleaseResourceLite(&Volumes->rLock);
++    KeLeaveCriticalRegion();
+     return Status;
+ }
+ 
+-NTSTATUS
+-FLTAPI
+-FltDetachVolume(
+-    _Inout_ PFLT_FILTER Filter,
+-    _Inout_ PFLT_VOLUME Volume,
+-    _In_opt_ PCUNICODE_STRING InstanceName)
++NTSTATUS FLTAPI
++FltGetVolumeFromInstance(PFLT_INSTANCE Instance, PFLT_VOLUME *Result)
+ {
+-    UNIMPLEMENTED;
+-    return STATUS_NOT_IMPLEMENTED;
++    NTSTATUS Status;
++    if (!Result) return STATUS_INVALID_PARAMETER;
++    *Result = NULL;
++    if (!Instance) return STATUS_INVALID_PARAMETER;
++    Status = FltObjectReference(Instance->Volume);
++    if (NT_SUCCESS(Status)) *Result = Instance->Volume;
++    return Status;
+ }
+ 
+-NTSTATUS
+-FLTAPI
+-FltAttachVolume(
+-    _Inout_ PFLT_FILTER Filter,
+-    _Inout_ PFLT_VOLUME Volume,
+-    _In_opt_ PCUNICODE_STRING InstanceName,
+-    _Outptr_opt_result_maybenull_ PFLT_INSTANCE *RetInstance)
++/* WS03 single Full record. The counted strings are owned by the parents,
++ * both referenced for the lifetime of this instance. Stage the fixed header
++ * locally so a sizing error never leaves a partially formatted record. */
++NTSTATUS FLTAPI
++FltGetInstanceInformation(PFLT_INSTANCE Instance, INSTANCE_INFORMATION_CLASS Class,
++                          PVOID Buffer, ULONG Size, PULONG Bytes)
+ {
+-    UNIMPLEMENTED;
+-    return STATUS_NOT_IMPLEMENTED;
++    INSTANCE_FULL_INFORMATION Full = {0};
++    PCUNICODE_STRING Strings[4];
++    USHORT Offsets[4];
++    ULONG i, Used = sizeof(Full);
++    NTSTATUS Status;
++
++    PAGED_CODE();
++    if (!Bytes) return STATUS_INVALID_PARAMETER;
++    *Bytes = 0;
++    if (!Instance || (Size && !Buffer)) return STATUS_INVALID_PARAMETER;
++    if (Class != InstanceFullInformation) return STATUS_NOT_SUPPORTED;
++    Status = FltObjectReference(Instance);
++    if (!NT_SUCCESS(Status)) return Status;
++    Strings[0] = &Instance->Name;
++    Strings[1] = &Instance->Altitude;
++    Strings[2] = &Instance->Volume->DeviceName;
++    Strings[3] = &Instance->Filter->Name;
++    for (i = 0; i < RTL_NUMBER_OF(Strings); ++i)
++    {
++        if (Used > MAXUSHORT)
++        {
++            FltObjectDereference(Instance);
++            return STATUS_INTEGER_OVERFLOW;
++        }
++        Offsets[i] = (USHORT)Used;
++        Used += Strings[i]->Length;
++    }
++    *Bytes = Used;
++    if (Size < Used)
++        Status = STATUS_BUFFER_TOO_SMALL;
++    else
++    {
++        Full.InstanceNameLength = Strings[0]->Length;
++        Full.InstanceNameBufferOffset = Offsets[0];
++        Full.AltitudeLength = Strings[1]->Length;
++        Full.AltitudeBufferOffset = Offsets[1];
++        Full.VolumeNameLength = Strings[2]->Length;
++        Full.VolumeNameBufferOffset = Offsets[2];
++        Full.FilterNameLength = Strings[3]->Length;
++        Full.FilterNameBufferOffset = Offsets[3];
++        RtlCopyMemory(Buffer, &Full, sizeof(Full));
++        for (i = 0; i < RTL_NUMBER_OF(Strings); ++i)
++            RtlCopyMemory((PUCHAR)Buffer + Offsets[i], Strings[i]->Buffer, Strings[i]->Length);
++    }
++    FltObjectDereference(Instance);
++    return Status;
+ }
+ 
+ NTSTATUS
+@@ -211,6 +288,9 @@ FltGetVolumeName(
+ {
+     NTSTATUS Status;
+ 
++    if (!Volume || (VolumeName && VolumeName->MaximumLength && !VolumeName->Buffer))
++        return STATUS_INVALID_PARAMETER;
++
+     /* Check if caller just probes for size */
+     if (VolumeName == NULL)
+     {
+diff --git a/drivers/filters/fltmgr/fltmgr.h b/drivers/filters/fltmgr/fltmgr.h
+index cb72bf1151b72a95c18e85f152969d587d2c0dfd..6994ac78dfdb983e7ed1eccfad5484c16e504ca8 100644
+--- a/drivers/filters/fltmgr/fltmgr.h
++++ b/drivers/filters/fltmgr/fltmgr.h
+@@ -38,6 +38,9 @@ typedef struct _DRIVER_DATA
+     PFAST_IO_DISPATCH FastIoDispatch;
+ 
+     FAST_MUTEX FilterAttachLock;
++    /* Immutable before registration replay. A producer must own physical
++     * retirement. No generic attach-on-a-boolean escape hatch at this pin. */
++    VOID (*DiscoverDisk)(PDEVICE_OBJECT Cdo, PDEVICE_OBJECT Disk, const ULONGLONG *MountCut);
+ 
+ } DRIVER_DATA, *PDRIVER_DATA;
+ 
+@@ -55,6 +58,14 @@ typedef struct _FLTMGR_DEVICE_EXTENSION
+     * it's the name of the control device we're attached to */
+     UNICODE_STRING DeviceName;
+     WCHAR DeviceNameBuffer[MAX_DEVNAME_LENGTH];
++    /* Zero on control devices. The physical stack owner arms/closes once. */
++    volatile LONG DiskState;
++    volatile LONG DiskMayOffer; /* set by producer after releasing the root handle */
++    EX_RUNDOWN_REF DiskAdmission;
++    PDEVICE_OBJECT DiskFsControl, DiskFsVolume, DiskStorage;
++    PFLT_VOLUME DiskOwner;
++    ULONGLONG DiskMountCut;
++    BOOLEAN DiskSawMount;
+ 
+ } FLTMGR_DEVICE_EXTENSION, *PFLTMGR_DEVICE_EXTENSION;
+ 
+diff --git a/drivers/filters/fltmgr/fltmgr.spec b/drivers/filters/fltmgr/fltmgr.spec
+index 8d60fc5365db70df470a7437793c487943d3d0f5..bdb4ac110ecb234711620a8116f715a9a96522a4 100644
+--- a/drivers/filters/fltmgr/fltmgr.spec
++++ b/drivers/filters/fltmgr/fltmgr.spec
+@@ -32,6 +32,10 @@
+  @ stdcall FltEnumerateFilters(ptr long ptr)
+  @ stdcall FltGetFilterFromName(ptr ptr)
+  @ stdcall FltGetFilterInformation(ptr long ptr long ptr)
++ @ stdcall FltEnumerateInstances(ptr ptr ptr long ptr)
++ @ stdcall FltGetVolumeFromFileObject(ptr ptr ptr)
++ @ stdcall FltGetVolumeFromInstance(ptr ptr)
++ @ stdcall FltGetInstanceInformation(ptr long ptr long ptr)
+ 
+ 24 stdcall FltLoadFilter(ptr)
+ 25 stdcall FltUnloadFilter(ptr)
+diff --git a/drivers/filters/fltmgr/fltmgrint.h b/drivers/filters/fltmgr/fltmgrint.h
+index 094f04aa0a9d6ccfca8e8b3670ecfdd743940d71..819c7527856949fe6abf8314b969868ed65ad679 100644
+--- a/drivers/filters/fltmgr/fltmgrint.h
++++ b/drivers/filters/fltmgr/fltmgrint.h
+@@ -127,6 +127,9 @@ typedef struct _FLT_FILTER   // size = 0x120
+      * Protected by FilterListLock; never reused for another registration. */
+     ULONGLONG QueryId;
+ 
++    UNICODE_STRING DiskInstanceName;
++    ULONG DiskInstanceFlags;
++    ULONGLONG DiskStartId;
+ }  FLT_FILTER, *PFLT_FILTER;
+ 
+ typedef enum _FLT_INSTANCE_FLAGS
+@@ -143,12 +146,14 @@ typedef struct _FLT_INSTANCE   // size = 0x144 (324)
+ {
+     FLT_OBJECT Base;
+     ULONG OperationRundownRef;
+-    PVOID Volume; //PFLT_VOLUME
++    PFLT_VOLUME Volume;
+     PFLT_FILTER Filter;
+     FLT_INSTANCE_FLAGS Flags;
+     UNICODE_STRING Altitude;
+     UNICODE_STRING Name;
+     LIST_ENTRY FilterLink;
++    LIST_ENTRY DiskSlot;
++    BOOLEAN Querying;
+     ERESOURCE ContextLock;
+     PVOID Context; //PCONTEXT_NODE
+     PVOID TrackCompletionNodes; //PRACK_COMPLETION_NODES
+@@ -307,6 +312,7 @@ typedef struct _FLT_VOLUME
+     FLT_FILESYSTEM_TYPE FileSystemType;
+     PDEVICE_OBJECT DeviceObject;
+     PDEVICE_OBJECT DiskDeviceObject;
++    PDEVICE_OBJECT FileSystemDeviceObject;
+     PFLT_VOLUME FrameZeroVolume;
+     PFLT_VOLUME VolumeInNextFrame;
+     PFLTP_FRAME Frame;
+@@ -315,6 +321,7 @@ typedef struct _FLT_VOLUME
+     UNICODE_STRING CDODeviceName;
+     UNICODE_STRING CDODriverName;
+     FLT_RESOURCE_LIST_HEAD InstanceList;
++    LIST_ENTRY DiskSlots; /* reservations, active instances and teardowns */
+     CALLBACK_CTRL Callbacks;
+     EX_PUSH_LOCK ContextLock;
+     CONTEXT_LIST_CTRL VolumeContexts;
+@@ -328,6 +335,20 @@ typedef struct _FLT_VOLUME
+ 
+ } FLT_VOLUME, *PFLT_VOLUME;
+ 
++/* Private producer contract; not DDI exports. Only a physical stack owner
++ * with ordered removal can arm a binding. Close must be called exactly once. */
++PFLTP_FRAME FltpDiskFrame(VOID);
++ULONGLONG FltpCaptureDiskMount(VOID);
++VOID FltpReplayMountedDisks(VOID);
++BOOLEAN FltpObserveDiskMount(PDEVICE_OBJECT Source, PIRP Irp, PNTSTATUS MountStatus);
++NTSTATUS FltpPrepareDiskBinding(PDEVICE_OBJECT Frame, PDEVICE_OBJECT Cdo, PDEVICE_OBJECT Disk,
++                               const ULONGLONG *MountCut, PDEVICE_OBJECT *FsVolume);
++VOID FltpActivateDiskBinding(PDEVICE_OBJECT Frame);
++VOID FltpCloseDiskBinding(PDEVICE_OBJECT Frame);
++NTSTATUS FltpStartDiskInstances(PFLT_FILTER Filter);
++VOID FltpRetireFilterInstances(PFLT_FILTER Filter);
++LONG FltpCompareDiskAltitudes(PFLT_FILTER Left, PFLT_FILTER Right);
++VOID FltpReleaseDiskInstance(PFLT_INSTANCE Instance);
+ 
+ typedef struct _MANAGER_CCB
+ {

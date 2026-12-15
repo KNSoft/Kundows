@@ -1,0 +1,139 @@
+diff --git a/drivers/filters/fltmgr/DiskLifecycle.c b/drivers/filters/fltmgr/DiskLifecycle.c
+index 374aef3c44763f3a0040559dccef9f8fdc276301..088df53c388415e9509aaf6ec70d433af2e4d9a0 100644
+--- a/drivers/filters/fltmgr/DiskLifecycle.c
++++ b/drivers/filters/fltmgr/DiskLifecycle.c
+@@ -428,7 +428,8 @@ AttachInstance(PFLT_FILTER F, PFLT_VOLUME V, PCUNICODE_STRING Name,
+     }
+     if (NT_SUCCESS(Status))
+     {
+-        SIZE_T Extra = Altitude ? SelectedName->Length + Altitude->Length : 0;
++        SIZE_T Extra = Altitude ? SelectedName->Length + Altitude->Length :
++                                  Integer.Length + Fraction.Length;
+         I = ExAllocatePoolWithTag(NonPagedPool, sizeof(*I) + Extra, TAG_INSTANCE);
+         if (!I)
+             Status = STATUS_INSUFFICIENT_RESOURCES;
+@@ -477,6 +478,18 @@ AttachInstance(PFLT_FILTER F, PFLT_VOLUME V, PCUNICODE_STRING Name,
+                     I->AltitudeInteger.Buffer = I->Altitude.Buffer + (Integer.Buffer - Altitude->Buffer);
+                     I->AltitudeFraction.Buffer = I->Altitude.Buffer + (Fraction.Buffer - Altitude->Buffer);
+                 }
++                else
++                {
++                    /* DefaultAltitude is paged. Keep its original spelling for
++                     * information queries, but own the significant digits in
++                     * the nonpaged instance just as for an override. */
++                    I->AltitudeInteger.Buffer = (PWCHAR)(I + 1);
++                    I->AltitudeFraction.Buffer = I->AltitudeInteger.Buffer + Integer.Length / sizeof(WCHAR);
++                    if (Integer.Length)
++                        RtlCopyMemory(I->AltitudeInteger.Buffer, Integer.Buffer, Integer.Length);
++                    if (Fraction.Length)
++                        RtlCopyMemory(I->AltitudeFraction.Buffer, Fraction.Buffer, Fraction.Length);
++                }
+                 InsertTailList(&V->DiskSlots, &I->DiskSlot);
+                 InsertTailList(&DiskNameSlots, &I->DiskNameLink);
+             }
+@@ -825,6 +838,90 @@ FltDetachVolume(PFLT_FILTER F, PFLT_VOLUME V, PCUNICODE_STRING Name)
+     return RunDiskCall(&Call);
+ }
+ 
++_IRQL_requires_max_(DISPATCH_LEVEL)
++LONG FLTAPI
++FltCompareInstanceAltitudes(_In_ PFLT_INSTANCE Instance1, _In_ PFLT_INSTANCE Instance2)
++{
++    /* Both immutable digit views live as long as the caller's instances. */
++    return CompareInstanceAltitude(&Instance1->AltitudeInteger, &Instance1->AltitudeFraction, Instance2);
++}
++
++/* ChangeMembership orders the public volume list high to low. From the
++ * sentinel, forward/backward gives top/bottom; from a member, lower/upper. */
++_IRQL_requires_max_(APC_LEVEL)
++static NTSTATUS
++GetStackInstance(_In_opt_ PFLT_VOLUME Volume, _In_opt_ PFLT_INSTANCE Current,
++                 _In_ BOOLEAN Forward, _Outptr_ PFLT_INSTANCE *Result)
++{
++    PLIST_ENTRY Head, From, Link;
++    PFLT_INSTANCE Instance;
++    NTSTATUS Status = STATUS_NO_MORE_ENTRIES;
++
++    PAGED_CODE();
++    if (!Result) return STATUS_INVALID_PARAMETER;
++    *Result = NULL;
++    if (Current) Volume = Current->Volume;
++    if (!Volume) return STATUS_INVALID_PARAMETER;
++
++    KeEnterCriticalRegion();
++    ExAcquireResourceSharedLite(&FilterListLock, TRUE);
++    if (VolumeLeaving(Volume) ||
++        (Current && FlagOn(Current->Base.Flags | Current->Filter->Base.Flags, FLT_OBFL_DRAINING)))
++    {
++        Status = STATUS_FLT_DELETING_OBJECT;
++        goto Done;
++    }
++
++    /* Under the writer's lock, INITING has no public link and DRAINING
++     * precedes unlink. A storage reference alone does not pin membership. */
++    if (Current && FlagOn(Current->Flags, INSFL_INITING)) goto Done;
++    Head = &Volume->InstanceList.rList;
++    From = Current ? &Current->Base.PrimaryLink : Head;
++    Link = Forward ? From->Flink : From->Blink;
++    if (Link == Head) goto Done;
++
++    Instance = CONTAINING_RECORD(Link, FLT_INSTANCE, Base.PrimaryLink);
++    if (FlagOn(Instance->Filter->Base.Flags, FLT_OBFL_DRAINING))
++        Status = STATUS_FLT_DELETING_OBJECT;
++    else
++    {
++        Status = FltObjectReference(Instance);
++        if (NT_SUCCESS(Status)) *Result = Instance;
++    }
++Done:
++    ExReleaseResourceLite(&FilterListLock);
++    KeLeaveCriticalRegion();
++    return Status;
++}
++
++_IRQL_requires_max_(APC_LEVEL)
++NTSTATUS FLTAPI
++FltGetTopInstance(_In_ PFLT_VOLUME Volume, _Outptr_ PFLT_INSTANCE *Instance)
++{
++    return GetStackInstance(Volume, NULL, TRUE, Instance);
++}
++
++_IRQL_requires_max_(APC_LEVEL)
++NTSTATUS FLTAPI
++FltGetBottomInstance(_In_ PFLT_VOLUME Volume, _Outptr_ PFLT_INSTANCE *Instance)
++{
++    return GetStackInstance(Volume, NULL, FALSE, Instance);
++}
++
++_IRQL_requires_max_(APC_LEVEL)
++NTSTATUS FLTAPI
++FltGetUpperInstance(_In_ PFLT_INSTANCE CurrentInstance, _Outptr_ PFLT_INSTANCE *UpperInstance)
++{
++    return GetStackInstance(NULL, CurrentInstance, FALSE, UpperInstance);
++}
++
++_IRQL_requires_max_(APC_LEVEL)
++NTSTATUS FLTAPI
++FltGetLowerInstance(_In_ PFLT_INSTANCE CurrentInstance, _Outptr_ PFLT_INSTANCE *LowerInstance)
++{
++    return GetStackInstance(NULL, CurrentInstance, TRUE, LowerInstance);
++}
++
+ _IRQL_requires_max_(APC_LEVEL)
+ NTSTATUS FLTAPI
+ FltGetFilterFromInstance(_In_ PFLT_INSTANCE Instance, _Outptr_ PFLT_FILTER *RetFilter)
+diff --git a/drivers/filters/fltmgr/fltmgr.spec b/drivers/filters/fltmgr/fltmgr.spec
+index 7ee14e9d23353198f50b0ed3816014f56c58f967..813bb86935c4d10a2f132ac6d61618aaa08bc348 100644
+--- a/drivers/filters/fltmgr/fltmgr.spec
++++ b/drivers/filters/fltmgr/fltmgr.spec
+@@ -87,3 +87,10 @@
+ # Public diagnostic name. Operation-status requests are not implemented.
+  144 stdcall FltGetIrpName(long)
+  145 stdcall FltRequestOperationStatusCallback(ptr ptr ptr)
++
++# Public instance stack queries.
++ 172 stdcall FltGetTopInstance(ptr ptr)
++ 173 stdcall FltGetBottomInstance(ptr ptr)
++ 174 stdcall FltGetUpperInstance(ptr ptr)
++ 175 stdcall FltGetLowerInstance(ptr ptr)
++ 176 stdcall FltCompareInstanceAltitudes(ptr ptr)

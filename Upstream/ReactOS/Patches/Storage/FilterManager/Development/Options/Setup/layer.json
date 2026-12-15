@@ -1,0 +1,10 @@
+{
+  "origin": "SetupCleanupR4.patch",
+  "before_tree": "a625574ba4f6af25b437f12b0eedde3b9d7286fa",
+  "after_tree": "e4d4f72df9cb344990c57b9cc2b687afe6691d11",
+  "sha256": "d2ee2fcab31bbf6b925c6121479079c2b9830be3e1ee5fbe0636bbacba5df784",
+  "credit": "ReactOS setupapi install.c, Copyright 2002 Alexandre Julliard for CodeWeavers, 2005-2006 Hervé Poussineau; modified by Kundows contributors on 2026-12-15; LGPL-2.1-or-later (ReactOS COPYING.LIB)",
+  "scope": "SetupAPI AddService: release current-row fields on early exit, clear the freed output on GetStringField reread failure and preserve the error across cleanup. Field 1 or 3 failures retain the previous BOOL (line lookup or field 2): missing field 3 at display.inf:48 still stops with TRUE/87; bad flags followed by missing field 3 give FALSE/87. No batch rollback.",
+  "review": "SetupCleanupR4.md",
+  "review_sha256": "410b82988ac61778721902ae70bdc53a52cc76e8fd573769e70725034dc253c6"
+}

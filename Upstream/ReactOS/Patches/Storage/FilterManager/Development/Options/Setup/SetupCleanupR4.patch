@@ -1,0 +1,84 @@
+diff --git a/dll/win32/setupapi/install.c b/dll/win32/setupapi/install.c
+index d158f20587377818e4315e3d5692676907a94b9f..a8ea19aeb0914629d875258fa635f1ec873e729b 100644
+--- a/dll/win32/setupapi/install.c
++++ b/dll/win32/setupapi/install.c
+@@ -23,6 +23,8 @@
+  * Modified by Kundows contributors on 2026-12-15 (LGPL-2.1-or-later):
+  * Read INF AddService Dependencies as separate fields and build a
+  * double-NUL-terminated MULTI_SZ instead of a comma-separated string.
++ * Release the current AddService fields on early exit and preserve
++ * the original error across cleanup.
+  */
+ 
+ #include "setupapi_private.h"
+@@ -1771,7 +1773,12 @@ BOOL GetStringField( PINFCONTEXT context, DWORD index, PWSTR *value)
+         index,
+         *value, RequiredSize, NULL);
+     if (!ret)
++    {
++        DWORD error = GetLastError();
+         MyFree(*value);
++        *value = NULL;
++        SetLastError(error);
++    }
+ 
+     return ret;
+ }
+@@ -1882,6 +1889,7 @@ static BOOL InstallOneService(
+     PSECURITY_DESCRIPTOR sd = NULL;
+     INT ServiceType, StartType, ErrorControl;
+     DWORD dwRegType;
++    DWORD error;
+     DWORD tagId = (DWORD)-1;
+     BOOL useTag;
+ 
+@@ -2133,6 +2141,7 @@ static BOOL InstallOneService(
+     RegCloseKey(hServiceKey);
+ 
+ cleanup:
++    error = GetLastError();
+     if (hSCManager != NULL)
+         CloseServiceHandle(hSCManager);
+     if (hService != NULL)
+@@ -2152,6 +2161,8 @@ cleanup:
+     MyFree(StartName);
+ 
+     TRACE("Returning %d\n", ret);
++    if (!ret)
++        SetLastError(error);
+     return ret;
+ }
+ 
+@@ -2171,6 +2182,9 @@ SetupInstallServicesFromInfSectionExW(
+     _Reserved_ PVOID Reserved2)
+ {
+     struct DeviceInfoSet *list;
++    LPWSTR ServiceName = NULL;
++    LPWSTR ServiceSection = NULL;
++    DWORD error;
+     BOOL ret = FALSE;
+ 
+     /* FIXME: SPSVCINST_ASSOCSERVICE is not fully supported */
+@@ -2217,8 +2231,6 @@ SetupInstallServicesFromInfSectionExW(
+     else
+     {
+         struct needs_callback_info needs_info;
+-        LPWSTR ServiceName = NULL;
+-        LPWSTR ServiceSection = NULL;
+         INT ServiceFlags;
+         INFCONTEXT ContextService;
+         BOOL bNeedReboot = FALSE;
+@@ -2301,7 +2313,13 @@ SetupInstallServicesFromInfSectionExW(
+         ret = TRUE;
+     }
+ done:
++    error = GetLastError();
++    if (ServiceName != NULL)
++        HeapFree(GetProcessHeap(), 0, ServiceName);
++    if (ServiceSection != NULL)
++        HeapFree(GetProcessHeap(), 0, ServiceSection);
+     TRACE("Returning %d\n", ret);
++    SetLastError(error);
+     return ret;
+ }
+ 

@@ -1,0 +1,224 @@
+diff --git a/dll/win32/fltlib/fltlib.c b/dll/win32/fltlib/fltlib.c
+index cbec289889b..22703090260 100644
+--- a/dll/win32/fltlib/fltlib.c
++++ b/dll/win32/fltlib/fltlib.c
+@@ -1,10 +1,10 @@
+ /*
+-* PROJECT:         Filesystem Filter Manager library
+-* LICENSE:         GPL - See COPYING in the top level directory
+-* FILE:            dll/win32/fltlib/fltlib.c
+-* PURPOSE:
+-* PROGRAMMERS:     Ged Murphy (ged.murphy@reactos.org)
+-*/
++ * PROJECT:     Filesystem Filter Manager library
++ * LICENSE:     GPL-2.0-or-later (see COPYING in the top level directory)
++ * PURPOSE:     Implementing Filter Manager interfaces in user-mode
++ * COPYRIGHT:   Ged Murphy <ged.murphy@reactos.org>
++ *              Copyright 2023 Ratin Gao <ratin@knsoft.org>
++ */
+ 
+ #include <stdarg.h>
+ 
+@@ -17,7 +17,9 @@
+ #include <ndk/iofuncs.h>
+ #include <ndk/obfuncs.h>
+ #include <ndk/rtlfuncs.h>
++#include <fltuser.h>
+ #include <fltmgr_shared.h>
++#include "fltlib.h"
+ 
+ /* DATA ****************************************************************************/
+ 
+@@ -27,7 +29,7 @@ FilterLoadUnload(_In_z_ LPCWSTR lpFilterName,
+                  _In_ BOOL Load);
+ 
+ static
+-DWORD
++NTSTATUS
+ SendIoctl(_In_ HANDLE Handle,
+           _In_ ULONG IoControlCode,
+           _In_reads_bytes_opt_(BufferSize) LPVOID lpInBuffer,
+@@ -55,6 +57,68 @@ FilterUnload(_In_ LPCWSTR lpFilterName)
+ 
+ /* PRIVATE FUNCTIONS ****************************************************************/
+ 
++/*
++ * Status mapping and synchronous completion adapted from Ratin Gao's
++ * ReactOS PR #5100 (a585448721ff23f3c92060b15d821b5483c5c402).
++ */
++static HRESULT
++FilterpManagementResult(_In_ NTSTATUS Status)
++{
++    ULONG Facility = ((ULONG)Status >> 16) & 0xfff;
++    DWORD Error;
++
++    if (Facility == FACILITY_FILTER_MANAGER)
++    {
++        if (Status == STATUS_FLT_BUFFER_TOO_SMALL)
++            return HRESULT_FROM_WIN32(ERROR_INSUFFICIENT_BUFFER);
++        return MAKE_HRESULT(Status < 0, FACILITY_USERMODE_FILTER_MANAGER, (USHORT)Status);
++    }
++    if (Facility != 0)
++        return E_FAIL;
++    if (Status == STATUS_TIMEOUT)
++        return HRESULT_FROM_WIN32(WAIT_TIMEOUT);
++    if (Status == STATUS_SUCCESS)
++        return S_OK;
++
++    Error = RtlNtStatusToDosError(Status);
++    return HRESULT_FROM_WIN32(Error);
++}
++
++HRESULT
++FilterpManagementControl(_In_ HANDLE Handle,
++                         _In_ ULONG Code,
++                         _In_reads_bytes_(InputSize) PVOID Input,
++                         _In_ DWORD InputSize,
++                         _Out_writes_bytes_opt_(OutputSize) PVOID Output,
++                         _In_ DWORD OutputSize,
++                         _Out_ LPDWORD BytesReturned)
++{
++    IO_STATUS_BLOCK IoStatus = {0};
++    HANDLE Event;
++    NTSTATUS Status;
++
++    *BytesReturned = 0;
++    /* A named HFILTER may be shared, and was opened for overlapped I/O.
++     * If pending, wait for THIS request rather than any I/O on the file. */
++    Event = CreateEventW(NULL, FALSE, FALSE, NULL);
++    if (Event == NULL)
++        return HRESULT_FROM_WIN32(GetLastError());
++
++    Status = NtDeviceIoControlFile(Handle, Event, NULL, NULL, &IoStatus,
++                                   Code, Input, InputSize, Output, OutputSize);
++    if (Status == STATUS_PENDING)
++    {
++        Status = NtWaitForSingleObject(Event, FALSE, NULL);
++        if (NT_SUCCESS(Status))
++            Status = IoStatus.Status;
++    }
++    CloseHandle(Event);
++
++    /* On a sizing warning this is the required capacity, not data copied. */
++    *BytesReturned = (DWORD)IoStatus.Information;
++    return FilterpManagementResult(Status);
++}
++
+ HRESULT
+ NtStatusToHResult(_In_ NTSTATUS Status)
+ {
+@@ -74,9 +138,11 @@ FilterLoadUnload(_In_z_ LPCWSTR lpFilterName,
+ {
+     PFILTER_NAME FilterName;
+     HANDLE hFltMgr;
+-    SIZE_T StringLength;
+-    SIZE_T BufferLength;
++    SIZE_T Chars;
++    USHORT NameBytes;
++    DWORD BufferLength;
+     DWORD dwError;
++    NTSTATUS Status;
+ 
+     /* Get a handle to the filter manager */
+     hFltMgr = CreateFileW(L"\\\\.\\fltmgr",
+@@ -85,16 +151,22 @@ FilterLoadUnload(_In_z_ LPCWSTR lpFilterName,
+                           NULL,
+                           OPEN_EXISTING,
+                           FILE_ATTRIBUTE_NORMAL,
+-                          &hFltMgr);
++                          NULL);
+     if (hFltMgr == INVALID_HANDLE_VALUE)
+     {
+         dwError = GetLastError();
+         return HRESULT_FROM_WIN32(dwError);
+     }
+ 
+-    /* Calc and allocate a buffer to hold our filter name */
+-    StringLength = wcslen(lpFilterName) * sizeof(WCHAR);
+-    BufferLength = StringLength + sizeof(FILTER_NAME);
++    /* The packet contains a USHORT length and exactly that many name bytes. */
++    Chars = wcslen(lpFilterName);
++    if (Chars > FILTER_NAME_MAX_CHARS)
++    {
++        CloseHandle(hFltMgr);
++        return E_INVALIDARG;
++    }
++    NameBytes = (USHORT)(Chars * sizeof(WCHAR));
++    BufferLength = FIELD_OFFSET(FILTER_NAME, FilterName) + NameBytes;
+     FilterName = RtlAllocateHeap(GetProcessHeap(),
+                                  0,
+                                  BufferLength);
+@@ -105,30 +177,29 @@ FilterLoadUnload(_In_z_ LPCWSTR lpFilterName,
+     }
+ 
+     /* Build up the filter name */
+-    FilterName->Length = StringLength;
+-    CopyMemory(FilterName->FilterName, lpFilterName, StringLength);
++    FilterName->Length = NameBytes;
++    CopyMemory(FilterName->FilterName, lpFilterName, NameBytes);
+ 
+-    /* Tell the filter manager to load the filter for us */
+-    dwError = SendIoctl(hFltMgr,
+-                        Load ? IOCTL_FILTER_LOAD : IOCTL_FILTER_UNLOAD,
+-                        FilterName,
+-                        BufferLength);
++    Status = SendIoctl(hFltMgr,
++                       Load ? IOCTL_FILTER_LOAD : IOCTL_FILTER_UNLOAD,
++                       FilterName,
++                       BufferLength);
+ 
+     /* Cleanup and bail*/
+     RtlFreeHeap(GetProcessHeap(), 0, FilterName);
+     CloseHandle(hFltMgr);
+ 
+-    return HRESULT_FROM_WIN32(dwError);
++    return FilterpManagementResult(Status);
+ }
+ 
+ static
+-DWORD
++NTSTATUS
+ SendIoctl(_In_ HANDLE Handle,
+           _In_ ULONG IoControlCode,
+           _In_reads_bytes_opt_(BufferSize) LPVOID lpInBuffer,
+           _In_ DWORD BufferSize)
+ {
+-    IO_STATUS_BLOCK IoStatusBlock;
++    IO_STATUS_BLOCK IoStatusBlock = {0};
+     NTSTATUS Status;
+ 
+     Status = NtDeviceIoControlFile(Handle,
+@@ -141,6 +212,7 @@ SendIoctl(_In_ HANDLE Handle,
+                                    BufferSize,
+                                    NULL,
+                                    0);
++    /* Load/unload own this synchronous file for a single request. */
+     if (Status == STATUS_PENDING)
+     {
+         Status = NtWaitForSingleObject(Handle, FALSE, NULL);
+@@ -150,7 +222,7 @@ SendIoctl(_In_ HANDLE Handle,
+         }
+     }
+ 
+-    return RtlNtStatusToDosError(Status);
++    return Status;
+ }
+ 
+ BOOL
+diff --git a/dll/win32/fltlib/fltlib.h b/dll/win32/fltlib/fltlib.h
+index 34c84599cc5..4fb886053f2 100644
+--- a/dll/win32/fltlib/fltlib.h
++++ b/dll/win32/fltlib/fltlib.h
+@@ -4,3 +4,12 @@ HRESULT
+ NtStatusToHResult(
+     _In_ NTSTATUS Status
+ );
++
++HRESULT
++FilterpManagementControl(_In_ HANDLE Handle,
++                         _In_ ULONG Code,
++                         _In_reads_bytes_(InputSize) PVOID Input,
++                         _In_ DWORD InputSize,
++                         _Out_writes_bytes_opt_(OutputSize) PVOID Output,
++                         _In_ DWORD OutputSize,
++                         _Out_ LPDWORD BytesReturned);

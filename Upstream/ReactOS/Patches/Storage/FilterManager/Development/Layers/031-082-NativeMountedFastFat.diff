@@ -1,0 +1,1138 @@
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+index 3cab38ca9ebd18f69b3637a76f27901c5f4ea2a4..44d532995b98ed02229376ae89eeac1f34b9f61f 100644
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -65,6 +65,14 @@ include(sdk/include/reactos/version.cmake)
+ # Compile options
+ include(sdk/cmake/config.cmake)
+ 
++option(FLTMGR_NATIVE_FAT_VOLUME "Enable the ReactOS mounted FastFAT volume provider" OFF)
++if(FLTMGR_NATIVE_FAT_VOLUME)
++    if(FLTMGR_WATCHED_FAT_QA)
++        message(FATAL_ERROR "Do not combine the native FastFAT and watched QA producers")
++    endif()
++    add_compile_definitions(FLTMGR_NATIVE_FAT_VOLUME)
++endif()
++
+ # Compiler flags handling
+ include(sdk/cmake/compilerflags.cmake)
+ 
+diff --git a/drivers/filesystems/fastfat/fatdata.c b/drivers/filesystems/fastfat/fatdata.c
+index 513c1d2652b8a554ee399f272e50b06c04ef4626..c22d96e442360ab0297f285b2192406b74ae83d6 100644
+--- a/drivers/filesystems/fastfat/fatdata.c
++++ b/drivers/filesystems/fastfat/fatdata.c
+@@ -14,6 +14,9 @@ Abstract:
+ --*/
+ 
+ #include "fatprocs.h"
++#ifdef FLTMGR_NATIVE_FAT_VOLUME
++#include <reactos/drivers/nativefat.h>
++#endif
+ 
+ //
+ //  The Bug check file id for this module
+@@ -453,6 +456,20 @@ Return Value:
+ 
+     Irp->IoStatus.Status = ExceptionCode;
+ 
++#ifdef FLTMGR_NATIVE_FAT_VOLUME
++    /* Admission I/O must fail closed, even when verify becomes required
++     * after the I/O manager validates the VPB. Never verify, remount,
++     * hard-error or mark the media dirty on behalf of the root probe. */
++    IrpSp = IoGetCurrentIrpStackLocation(Irp);
++    if ((IrpSp->MajorFunction == IRP_MJ_CREATE || IrpSp->MajorFunction == IRP_MJ_QUERY_INFORMATION ||
++         IrpSp->MajorFunction == IRP_MJ_CLEANUP || IrpSp->MajorFunction == IRP_MJ_CLOSE) &&
++        IrpSp->FileObject && FlagOn(IrpSp->FileObject->Flags, ROS_FO_MOUNTED_FAT_ROOT))
++    {
++        FatCompleteRequest(IrpContext, Irp, ExceptionCode);
++        return ExceptionCode;
++    }
++#endif
++
+ 
+     //
+     //  If this request is not a "top-level" irp, just complete it.
+diff --git a/drivers/filters/fltmgr/CMakeLists.txt b/drivers/filters/fltmgr/CMakeLists.txt
+index 8283f4ced3e1cbfb72e77944ff8fd497e320025d..b4fe87ec54ea5fa7cebebd380ef1b282f0250772 100644
+--- a/drivers/filters/fltmgr/CMakeLists.txt
++++ b/drivers/filters/fltmgr/CMakeLists.txt
+@@ -32,5 +32,8 @@ target_link_libraries(fltmgr ${PSEH_LIB})
+ add_importlibs(fltmgr ntoskrnl hal)
+ target_compile_definitions(fltmgr PRIVATE NTDDI_VERSION=NTDDI_WS03SP1)
+ target_sources(fltmgr PRIVATE DiskLifecycle.c DiskSource.c)
++if(FLTMGR_NATIVE_FAT_VOLUME)
++    target_sources(fltmgr PRIVATE NativeVolume.c)
++endif()
+ add_pch(fltmgr fltmgr.h SOURCE)
+ add_cd_file(TARGET fltmgr DESTINATION reactos/system32/drivers NO_CAB FOR all)
+diff --git a/drivers/filters/fltmgr/DiskLifecycle.c b/drivers/filters/fltmgr/DiskLifecycle.c
+index 0617bd024a7bb8c8f7dc341c12cd0e72b79cfb04..a28ab56f43562d749643c650a0e952bf69999c15 100644
+--- a/drivers/filters/fltmgr/DiskLifecycle.c
++++ b/drivers/filters/fltmgr/DiskLifecycle.c
+@@ -306,7 +306,7 @@ Start(PFLT_FILTER F)
+     if (FlagOn(F->Base.Flags, FLT_OBFL_DRAINING)) Status = STATUS_FLT_DELETING_OBJECT;
+     else if (F->Flags & FLTFL_FILTERING_INITIATED) Status = STATUS_INVALID_PARAMETER;
+     else if (!LifecycleOnly(F)) Status = STATUS_NOT_SUPPORTED;
+-    else if (!DriverData.DiscoverDisk && (F->InstanceSetup || F->InstanceQueryTeardown ||
++    else if (!FltpDiskSourceAvailable() && (F->InstanceSetup || F->InstanceQueryTeardown ||
+              F->InstanceTeardownStart || F->InstanceTeardownComplete))
+         Status = STATUS_NOT_SUPPORTED;
+     else if (LastStartId == (ULONGLONG)-1) Status = STATUS_INSUFFICIENT_RESOURCES;
+diff --git a/drivers/filters/fltmgr/DiskSource.c b/drivers/filters/fltmgr/DiskSource.c
+index 754b0dec8cac8089d179e36a64a31040f5cd1a55..22d8eeae235d0807eaf5d88e24b9f04375b23163 100644
+--- a/drivers/filters/fltmgr/DiskSource.c
++++ b/drivers/filters/fltmgr/DiskSource.c
+@@ -38,6 +38,16 @@ IsFatControl(PDEVICE_OBJECT Cdo)
+            RtlEqualUnicodeString(&Cdo->DriverObject->DriverName, &Name, TRUE);
+ }
+ 
++BOOLEAN
++FltpDiskSourceAvailable(VOID)
++{
++#ifdef FLTMGR_NATIVE_FAT_VOLUME
++    return TRUE; /* existing-volume replay, not the lower mount observer */
++#else
++    return DriverData.DiscoverDisk != NULL;
++#endif
++}
++
+ /* An interface is a *candidate*, not a mounted volume. A direct attributes
+  * open of the storage device does not mount its filesystem. The binding
+  * helper validates the current VPB under the VPB lock; no copied FS-private
+@@ -45,6 +55,9 @@ IsFatControl(PDEVICE_OBJECT Cdo)
+ VOID
+ FltpReplayMountedDisks(VOID)
+ {
++#ifdef FLTMGR_NATIVE_FAT_VOLUME
++    FltpReplayNativeFatVolumes();
++#else
+     UNICODE_STRING Fat = RTL_CONSTANT_STRING(L"\\Fat");
+     PFILE_OBJECT ControlFile, StorageFile;
+     PDEVICE_OBJECT Cdo, Top;
+@@ -71,6 +84,7 @@ FltpReplayMountedDisks(VOID)
+         ExFreePool(Links);
+     }
+     ObDereferenceObject(ControlFile);
++#endif
+ }
+ 
+ /* FALSE means no forwarding took place; the caller must pass the IRP down.
+diff --git a/drivers/filters/fltmgr/Interface.c b/drivers/filters/fltmgr/Interface.c
+index 5b6389354b5d06580e84b06ed576ae698deb58b7..b437756a49b92a28202ee9326a7d1ec02882bad4 100644
+--- a/drivers/filters/fltmgr/Interface.c
++++ b/drivers/filters/fltmgr/Interface.c
+@@ -1383,6 +1383,9 @@ FltpFsNotification(_In_ PDEVICE_OBJECT DeviceObject,
+ 
+     PAGED_CODE();
+ 
++#ifdef FLTMGR_NATIVE_FAT_VOLUME
++    FltpRecordNativeFatControl(DeviceObject, FsActive);
++#endif
+     if (!FsActive)
+     {
+         FltpDetachFromFileSystemDevice(DeviceObject);
+@@ -1498,6 +1501,9 @@ DriverEntry(_In_ PDRIVER_OBJECT DriverObject,
+     RtlZeroMemory(&DriverData, sizeof(DRIVER_DATA));
+     DriverData.DriverObject = DriverObject;
+     FltpInitializeVolumeDetach();
++#ifdef FLTMGR_NATIVE_FAT_VOLUME
++    FltpInitializeNativeFat();
++#endif
+ 
+     /* Save the registry key for this driver */
+     DriverData.ServiceKey.Length = RegistryPath->Length;
+diff --git a/drivers/filters/fltmgr/NativeVolume.c b/drivers/filters/fltmgr/NativeVolume.c
+new file mode 100644
+index 0000000000000000000000000000000000000000..5328ea202e95548422a030071d9c673211ccba8f
+--- /dev/null
++++ b/drivers/filters/fltmgr/NativeVolume.c
+@@ -0,0 +1,132 @@
++/*
++ * PROJECT:     ReactOS Filter Manager
++ * PURPOSE:     Replay already-mounted local fixed FastFAT volumes
++ * SPDX-License-Identifier: MIT
++ * COPYRIGHT:   Copyright 2026 Kundows contributors
++ */
++
++#include "fltmgr.h"
++#include "fltmgrint.h"
++#include <reactos/drivers/nativefat.h>
++
++#define TAG_NATIVE_FAT_LIST 'nfMF'
++#define NATIVE_FAT_DEVICE_LIMIT 1024
++
++static FAST_MUTEX ControlLock;
++static PDEVICE_OBJECT RegisteredControl; /* one reference; one disk CDO at this pin */
++static volatile LONG ScanActive;
++
++VOID
++FltpInitializeNativeFat(VOID)
++{
++    ExInitializeFastMutex(&ControlLock);
++}
++
++/* Called under the I/O manager's FS-registration resource. Record identity
++ * only: no root I/O, enumeration, or mini callback here. */
++VOID
++FltpRecordNativeFatControl(PDEVICE_OBJECT Cdo, BOOLEAN Active)
++{
++    const UNICODE_STRING Fat = RTL_CONSTANT_STRING(L"\\FileSystem\\Fastfat");
++    PDEVICE_OBJECT Drop = NULL;
++
++    if (Cdo->DeviceType != FILE_DEVICE_DISK_FILE_SYSTEM ||
++        !RtlEqualUnicodeString(&Cdo->DriverObject->DriverName, &Fat, TRUE))
++        return;
++
++    ExAcquireFastMutex(&ControlLock);
++    if (Active && !RegisteredControl)
++    {
++        ObReferenceObject(Cdo);
++        RegisteredControl = Cdo;
++    }
++    else if (!Active && RegisteredControl == Cdo)
++    {
++        Drop = RegisteredControl;
++        RegisteredControl = NULL;
++    }
++    ExReleaseFastMutex(&ControlLock);
++    if (Drop) ObDereferenceObject(Drop);
++}
++
++static VOID
++ReplayVolume(PDEVICE_OBJECT Cdo, PDEVICE_OBJECT Fs)
++{
++    PDEVICE_OBJECT Disk, Frame = NULL, SavedVerify;
++    PETHREAD Thread;
++    HANDLE Root;
++    NTSTATUS Status;
++    BOOLEAN Active;
++
++    if (Fs == Cdo || Fs->DriverObject != Cdo->DriverObject ||
++        Fs->DeviceType != FILE_DEVICE_DISK_FILE_SYSTEM)
++        return;
++
++    Thread = PsGetCurrentThread();
++    SavedVerify = IoGetDeviceToVerify(Thread);
++    Status = IoRosOpenMountedFatRoot(Fs, &Disk, &Root);
++    if (NT_SUCCESS(Status))
++    {
++        ExAcquireFastMutex(&ControlLock);
++        Active = RegisteredControl == Cdo;
++        ExReleaseFastMutex(&ControlLock);
++        Status = Active ? FltpAttachWatchedVolume(Root, Cdo, Fs, Disk, NULL,
++                                                  FltpPrepareDiskBinding, FltpCloseDiskBinding, &Frame)
++                        : STATUS_VOLUME_DISMOUNTED;
++        IoRosCloseMountedFatRoot(Fs, Root);
++        ObDereferenceObject(Disk);
++    }
++    IoSetDeviceToVerify(Thread, SavedVerify);
++    if (NT_SUCCESS(Status))
++    {
++        PFLTMGR_DEVICE_EXTENSION Ext = Frame->DeviceExtension;
++        InterlockedExchange(&Ext->DiskMayOffer, TRUE);
++        FltpActivateDiskBinding(Frame);
++        ObDereferenceObject(Frame);
++    }
++}
++
++/* DriverEntry and automatic-start replay only. One snapshot attempt per
++ * invocation, no worker/poller. The exclusive 070 edge and 080's referenced
++ * VDO key deduplicate the same root generation across later snapshots. */
++VOID
++FltpReplayNativeFatVolumes(VOID)
++{
++    PDEVICE_OBJECT Cdo, *List;
++    ULONG Count, Bytes, i;
++    NTSTATUS Status;
++
++    PAGED_CODE();
++    if (KeGetCurrentIrql() != PASSIVE_LEVEL || KeAreAllApcsDisabled() ||
++        IoGetTopLevelIrp() || InterlockedCompareExchange(&ScanActive, TRUE, FALSE))
++        return;
++
++    ExAcquireFastMutex(&ControlLock);
++    Cdo = RegisteredControl;
++    if (Cdo) ObReferenceObject(Cdo);
++    ExReleaseFastMutex(&ControlLock);
++    if (!Cdo) goto Done;
++
++    Status = IoEnumerateDeviceObjectList(Cdo->DriverObject, NULL, 0, &Count);
++    if (Status != STATUS_BUFFER_TOO_SMALL || !Count || Count > NATIVE_FAT_DEVICE_LIMIT)
++        goto DropControl;
++    Bytes = Count * sizeof(*List);
++    List = ExAllocatePoolWithTag(NonPagedPool, Bytes, TAG_NATIVE_FAT_LIST);
++    if (!List) goto DropControl;
++
++    Status = IoEnumerateDeviceObjectList(Cdo->DriverObject, List, Bytes, &Count);
++    if (NT_SUCCESS(Status))
++    {
++        for (i = 0; i < Count; ++i)
++        {
++            ReplayVolume(Cdo, List[i]);
++            ObDereferenceObject(List[i]);
++        }
++    }
++    /* This pin takes zero references on STATUS_BUFFER_TOO_SMALL. */
++    ExFreePoolWithTag(List, TAG_NATIVE_FAT_LIST);
++DropControl:
++    ObDereferenceObject(Cdo);
++Done:
++    InterlockedExchange(&ScanActive, FALSE);
++}
+diff --git a/drivers/filters/fltmgr/VolumeDetach.c b/drivers/filters/fltmgr/VolumeDetach.c
+index a31ffded0663d71ea2fdf41f283b2bdbed9c3f1e..b161be267b23ceeaff765e7dc9d4f599a6835a9b 100644
+--- a/drivers/filters/fltmgr/VolumeDetach.c
++++ b/drivers/filters/fltmgr/VolumeDetach.c
+@@ -22,6 +22,9 @@
+  * SOFTWARE.
+  */
+ #include "fltmgr.h"
++#ifdef FLTMGR_NATIVE_FAT_VOLUME
++#include <reactos/drivers/nativefat.h>
++#endif
+ 
+ /* IoDetachDevice requires PASSIVE. An FSRTL free callback can arrive at
+  * APC, with FAT resources held. Reserve ONE short-operation thread across
+@@ -275,7 +278,11 @@ FltpAttachWatchedVolume(HANDLE RootHandle, PDEVICE_OBJECT FsControl,
+         Status = STATUS_VOLUME_DISMOUNTED;
+     else
+     {
++#ifdef FLTMGR_NATIVE_FAT_VOLUME
++        Status = IoRosAttachNativeFatVolume(Source, FsVolume, &V->Base.AttachedToDeviceObject);
++#else
+         Status = IoAttachDeviceToDeviceStackSafe(Source, FsVolume, &V->Base.AttachedToDeviceObject);
++#endif
+         if (NT_SUCCESS(Status))
+         {
+             if (V->Base.AttachedToDeviceObject != FsVolume)
+diff --git a/drivers/filters/fltmgr/fltmgrint.h b/drivers/filters/fltmgr/fltmgrint.h
+index 18b02471800f96bc1d7c7ffacead988e8f0adea2..a19475b9ef5f0ca67164154fbc745581463f6c0a 100644
+--- a/drivers/filters/fltmgr/fltmgrint.h
++++ b/drivers/filters/fltmgr/fltmgrint.h
+@@ -338,7 +338,13 @@ typedef struct _FLT_VOLUME
+  * with ordered removal can arm a binding. Close must be called exactly once. */
+ PFLTP_FRAME FltpDiskFrame(VOID);
+ ULONGLONG FltpCaptureDiskMount(VOID);
++BOOLEAN FltpDiskSourceAvailable(VOID);
+ VOID FltpReplayMountedDisks(VOID);
++#ifdef FLTMGR_NATIVE_FAT_VOLUME
++VOID FltpInitializeNativeFat(VOID);
++VOID FltpRecordNativeFatControl(PDEVICE_OBJECT Cdo, BOOLEAN Active);
++VOID FltpReplayNativeFatVolumes(VOID);
++#endif
+ BOOLEAN FltpObserveDiskMount(PDEVICE_OBJECT Source, PIRP Irp, PNTSTATUS MountStatus);
+ NTSTATUS FltpPrepareDiskBinding(PDEVICE_OBJECT Frame, PDEVICE_OBJECT Cdo, PDEVICE_OBJECT Disk,
+                                const ULONGLONG *MountCut, PDEVICE_OBJECT *FsVolume);
+diff --git a/ntoskrnl/include/internal/io.h b/ntoskrnl/include/internal/io.h
+index f4e96886243ba08b54e3a170af09db2488318bfe..396a9b118df18e56d61a08aa3a54b20f6f29b464 100644
+--- a/ntoskrnl/include/internal/io.h
++++ b/ntoskrnl/include/internal/io.h
+@@ -95,6 +95,14 @@
+ //
+ #define IOP_USE_TOP_LEVEL_DEVICE_HINT       0x01
+ #define IOP_CREATE_FILE_OBJECT_EXTENSION    0x02
++#ifdef FLTMGR_NATIVE_FAT_VOLUME
++#define IOP_OPEN_MOUNTED_FAT_ROOT           0x04
++
++PDEVICE_OBJECT IopReferenceNativeFatDisk(PDEVICE_OBJECT FsVolume);
++BOOLEAN IopCheckNativeFatMount(PDEVICE_OBJECT Disk, PDEVICE_OBJECT FsVolume, PVPB *VpbRef OPTIONAL);
++BOOLEAN IopReserveNativeFatRoot(PDEVICE_OBJECT FsVolume);
++VOID IopReleaseNativeFatRoot(PDEVICE_OBJECT FsVolume);
++#endif
+ 
+ 
+ typedef struct _FILE_OBJECT_EXTENSION
+diff --git a/ntoskrnl/io/iomgr/device.c b/ntoskrnl/io/iomgr/device.c
+index 4081caa175ecb40e6dcd3850c93a0c1fe7a1609d..04fccc11957670fa8181686d1a6c2cbae5afdb02 100644
+--- a/ntoskrnl/io/iomgr/device.c
++++ b/ntoskrnl/io/iomgr/device.c
+@@ -12,6 +12,7 @@
+ /* INCLUDES *******************************************************************/
+ 
+ #include <ntoskrnl.h>
++#include <reactos/drivers/nativefat.h>
+ #define NDEBUG
+ #include <debug.h>
+ 
+@@ -61,17 +62,61 @@ IopDeleteDevice(IN PVOID ObjectBody)
+ 
+     PiPropReleaseDevice(DeviceObject);
+ 
++#ifdef FLTMGR_NATIVE_FAT_VOLUME
++    /* The immutable backlink can outlive FastFAT's VPB and VCB. This
++     * destructor is after the last enumerator/owner reference to the DO. */
++    if (IoGetDevObjExtension(DeviceObject)->NativeFatDisk)
++        ObDereferenceObject(IoGetDevObjExtension(DeviceObject)->NativeFatDisk);
++#endif
++
+     /* Dereference the driver object, referenced in IoCreateDevice */
+     if (DeviceObject->DriverObject)
+         ObDereferenceObject(DeviceObject->DriverObject);
+ }
+ 
++#ifdef FLTMGR_NATIVE_FAT_VOLUME
++/* All callers have already referenced the VDO. Do not hold the database
++ * lock across a create, query, close, or any FSRTL call. */
++BOOLEAN
++IopReserveNativeFatRoot(PDEVICE_OBJECT FsVolume)
++{
++    PEXTENDED_DEVOBJ_EXTENSION Ext = IoGetDevObjExtension(FsVolume);
++    KIRQL Irql;
++    BOOLEAN Reserved = FALSE;
++
++    Irql = KeAcquireQueuedSpinLock(LockQueueIoDatabaseLock);
++    if (!Ext->NativeFatRootOpen && !Ext->NativeFatExclusive &&
++        !Ext->AttachedTo && !FsVolume->AttachedDevice &&
++        !(FsVolume->Flags & DO_DEVICE_INITIALIZING) &&
++        !(Ext->ExtensionFlags & (DOE_UNLOAD_PENDING | DOE_DELETE_PENDING |
++                                 DOE_REMOVE_PENDING | DOE_REMOVE_PROCESSED)))
++    {
++        Ext->NativeFatRootOpen = TRUE;
++        Reserved = TRUE;
++    }
++    KeReleaseQueuedSpinLock(LockQueueIoDatabaseLock, Irql);
++    return Reserved;
++}
++
++VOID
++IopReleaseNativeFatRoot(PDEVICE_OBJECT FsVolume)
++{
++    PEXTENDED_DEVOBJ_EXTENSION Ext = IoGetDevObjExtension(FsVolume);
++    KIRQL Irql = KeAcquireQueuedSpinLock(LockQueueIoDatabaseLock);
++
++    ASSERT(Ext->NativeFatRootOpen);
++    Ext->NativeFatRootOpen = FALSE;
++    KeReleaseQueuedSpinLock(LockQueueIoDatabaseLock, Irql);
++}
++#endif
++
+ static PDEVICE_OBJECT
+ NTAPI
+ IopAttachDeviceToDeviceStackSafe(
+     _In_ PDEVICE_OBJECT SourceDevice,
+     _In_ PDEVICE_OBJECT TargetDevice,
+-    _Out_opt_ PDEVICE_OBJECT* AttachedToDeviceObject)
++    _Out_opt_ PDEVICE_OBJECT* AttachedToDeviceObject,
++    _In_ BOOLEAN NativeFat)
+ {
+     PDEVICE_OBJECT AttachedDevice;
+     PEXTENDED_DEVOBJ_EXTENSION SourceDeviceExtension;
+@@ -79,10 +124,30 @@ IopAttachDeviceToDeviceStackSafe(
+ 
+     /* Lock the device list while attaching the device */
+     OldIrql = KeAcquireQueuedSpinLock(LockQueueIoDatabaseLock);
++    SourceDeviceExtension = IoGetDevObjExtension(SourceDevice);
++
++#ifdef FLTMGR_NATIVE_FAT_VOLUME
++    {
++        PEXTENDED_DEVOBJ_EXTENSION Ext = IoGetDevObjExtension(TargetDevice);
++
++        /* Root acquisition and the 070 attach share the same reservation.
++         * Check either endpoint before following any stack pointer. The
++         * exclusive bit lasts through native retirement on both objects. */
++        if (SourceDeviceExtension->NativeFatExclusive || SourceDeviceExtension->NativeFatRootOpen ||
++            Ext->NativeFatExclusive || Ext->NativeFatRootOpen != NativeFat ||
++            (NativeFat && (TargetDevice->AttachedDevice || Ext->AttachedTo ||
++                           SourceDevice->AttachedDevice)))
++        {
++            AttachedDevice = NULL;
++            goto Return;
++        }
++    }
++#else
++    UNREFERENCED_PARAMETER(NativeFat);
++#endif
+ 
+     /* Get the attached device and source extension */
+     AttachedDevice = IoGetAttachedDevice(TargetDevice);
+-    SourceDeviceExtension = IoGetDevObjExtension(SourceDevice);
+     ASSERT(SourceDeviceExtension->AttachedTo == NULL);
+ 
+     /* Make sure that it's in a correct state */
+@@ -111,8 +176,19 @@ IopAttachDeviceToDeviceStackSafe(
+ 
+         /* Set the attachment in the device extension */
+         SourceDeviceExtension->AttachedTo = AttachedDevice;
++#ifdef FLTMGR_NATIVE_FAT_VOLUME
++        if (NativeFat)
++        {
++            ASSERT(AttachedDevice == TargetDevice);
++            IoGetDevObjExtension(AttachedDevice)->NativeFatExclusive = TRUE;
++            SourceDeviceExtension->NativeFatExclusive = TRUE;
++        }
++#endif
+     }
+ 
++#ifdef FLTMGR_NATIVE_FAT_VOLUME
++Return:
++#endif
+     /* Return the attached device (under the lock) */
+     if (AttachedToDeviceObject)
+         *AttachedToDeviceObject = AttachedDevice;
+@@ -976,7 +1052,8 @@ IoAttachDeviceToDeviceStack(IN PDEVICE_OBJECT SourceDevice,
+     /* Attach it safely */
+     return IopAttachDeviceToDeviceStackSafe(SourceDevice,
+                                             TargetDevice,
+-                                            NULL);
++                                            NULL,
++                                            FALSE);
+ }
+ 
+ /*
+@@ -991,7 +1068,8 @@ IoAttachDeviceToDeviceStackSafe(IN PDEVICE_OBJECT SourceDevice,
+     /* Call the internal function */
+     if (!IopAttachDeviceToDeviceStackSafe(SourceDevice,
+                                           TargetDevice,
+-                                          AttachedToDeviceObject))
++                                          AttachedToDeviceObject,
++                                          FALSE))
+     {
+         /* Nothing found */
+         return STATUS_NO_SUCH_DEVICE;
+@@ -1001,6 +1079,21 @@ IoAttachDeviceToDeviceStackSafe(IN PDEVICE_OBJECT SourceDevice,
+     return STATUS_SUCCESS;
+ }
+ 
++NTSTATUS
++NTAPI
++IoRosAttachNativeFatVolume(PDEVICE_OBJECT Source, PDEVICE_OBJECT FsVolume, PDEVICE_OBJECT *Lower)
++{
++    *Lower = NULL;
++#ifdef FLTMGR_NATIVE_FAT_VOLUME
++    return IopAttachDeviceToDeviceStackSafe(Source, FsVolume, Lower, TRUE) ?
++           STATUS_SUCCESS : STATUS_NO_SUCH_DEVICE;
++#else
++    UNREFERENCED_PARAMETER(Source);
++    UNREFERENCED_PARAMETER(FsVolume);
++    return STATUS_NOT_SUPPORTED;
++#endif
++}
++
+ /*
+  * IoCreateDevice
+  *
+@@ -1306,6 +1399,9 @@ NTAPI
+ IoDetachDevice(IN PDEVICE_OBJECT TargetDevice)
+ {
+     PEXTENDED_DEVOBJ_EXTENSION DeviceExtension;
++#ifdef FLTMGR_NATIVE_FAT_VOLUME
++    KIRQL OldIrql = KeAcquireQueuedSpinLock(LockQueueIoDatabaseLock);
++#endif
+ 
+     /* Sanity check */
+     DeviceExtension = IoGetDevObjExtension(TargetDevice->AttachedDevice);
+@@ -1314,6 +1410,11 @@ IoDetachDevice(IN PDEVICE_OBJECT TargetDevice)
+     /* Remove the attachment */
+     DeviceExtension->AttachedTo = NULL;
+     TargetDevice->AttachedDevice = NULL;
++#ifdef FLTMGR_NATIVE_FAT_VOLUME
++    /* Keep the native generation sealed. Reference-taking stack walks use
++     * this lock; do not call deletion or the FSD while holding it. */
++    KeReleaseQueuedSpinLock(LockQueueIoDatabaseLock, OldIrql);
++#endif
+ 
+     /* Check if it's ok to delete this device */
+     if ((IoGetDevObjExtension(TargetDevice)->ExtensionFlags & DOE_DELETE_PENDING) &&
+@@ -1334,15 +1435,17 @@ IoEnumerateDeviceObjectList(IN  PDRIVER_OBJECT DriverObject,
+                             IN  ULONG DeviceObjectListSize,
+                             OUT PULONG ActualNumberDeviceObjects)
+ {
+-    ULONG ActualDevices = 1;
+-    PDEVICE_OBJECT CurrentDevice = DriverObject->DeviceObject;
++    ULONG ActualDevices = 0;
++    PDEVICE_OBJECT CurrentDevice;
+     KIRQL OldIrql;
+ 
+     /* Lock the device list while we enumerate it */
+     OldIrql = KeAcquireQueuedSpinLock(LockQueueIoDatabaseLock);
+ 
+-    /* Find out how many devices we'll enumerate */
+-    while ((CurrentDevice = CurrentDevice->NextDevice)) ActualDevices++;
++    /* Capture even the head under the lock: the leading VDO may just
++     * have been deleted, and a referenced driver can have an empty list. */
++    for (CurrentDevice = DriverObject->DeviceObject; CurrentDevice; CurrentDevice = CurrentDevice->NextDevice)
++        ++ActualDevices;
+ 
+     /* Go back to the first */
+     CurrentDevice = DriverObject->DeviceObject;
+@@ -1351,7 +1454,7 @@ IoEnumerateDeviceObjectList(IN  PDRIVER_OBJECT DriverObject,
+     *ActualNumberDeviceObjects = ActualDevices;
+ 
+     /* Check if we can support so many */
+-    if ((ActualDevices * sizeof(PDEVICE_OBJECT)) > DeviceObjectListSize)
++    if (ActualDevices > DeviceObjectListSize / sizeof(PDEVICE_OBJECT))
+     {
+         /* Fail because the buffer was too small */
+         KeReleaseQueuedSpinLock(LockQueueIoDatabaseLock, OldIrql);
+diff --git a/ntoskrnl/io/iomgr/file.c b/ntoskrnl/io/iomgr/file.c
+index e3b98eb4d7573f115cbc49bc288d07a4d385e616..4fe6de888fc5a5a3cb3ab417f1382bffec314db3 100644
+--- a/ntoskrnl/io/iomgr/file.c
++++ b/ntoskrnl/io/iomgr/file.c
+@@ -13,6 +13,12 @@
+ /* INCLUDES *****************************************************************/
+ 
+ #include <ntoskrnl.h>
++#include <reactos/drivers/nativefat.h>
++#ifdef FLTMGR_NATIVE_FAT_VOLUME
++#include <ntdddisk.h>
++#include <ntddstor.h>
++#include <scsi.h>
++#endif
+ #define NDEBUG
+ #include <debug.h>
+ 
+@@ -363,6 +369,22 @@ IopParseDevice(IN PVOID ParseObject,
+         /* Validate the open packet */
+         if (!IopValidateOpenPacket(OpenPacket)) return STATUS_OBJECT_TYPE_MISMATCH;
+ 
++#ifdef FLTMGR_NATIVE_FAT_VOLUME
++        if (OpenPacket->InternalFlags & IOP_OPEN_MOUNTED_FAT_ROOT)
++        {
++            /* RootDirectory is a kernel handle to the *device object*, not
++             * an existing FILE_OBJECT and not a namespace path. OB parses
++             * an empty name relative to it; only this private create supplies
++             * the root component. No DOS name, link lookup, or relative FO. */
++            const UNICODE_STRING Root = RTL_CONSTANT_STRING(L"\\");
++
++            if (Attempt || OpenPacket->RelatedFileObject || RemainingName->Length ||
++                OriginalDeviceObject->DeviceType != FILE_DEVICE_DISK)
++                return STATUS_INVALID_PARAMETER;
++            *RemainingName = Root;
++        }
++#endif
++
+         /* Valide reparse point in case we traversed a mountpoint */
+         if (OpenPacket->TraversedMountPoint)
+         {
+@@ -600,6 +622,20 @@ IopParseDevice(IN PVOID ParseObject,
+         }
+ 
+         /* Check if we have a related FO that wasn't a direct open */
++#ifdef FLTMGR_NATIVE_FAT_VOLUME
++        if (OpenPacket->InternalFlags & IOP_OPEN_MOUNTED_FAT_ROOT)
++        {
++            /* Exactly the normal create's VPB pin, without the mount fallback.
++             * The reserved VDO cannot gain a foreign layer before close. */
++            if (!IopCheckNativeFatMount(OriginalDeviceObject, OpenPacket->TopDeviceObjectHint, &Vpb))
++            {
++                IopDereferenceDeviceObject(OriginalDeviceObject, FALSE);
++                return STATUS_VOLUME_DISMOUNTED;
++            }
++            DeviceObject = OpenPacket->TopDeviceObjectHint;
++        }
++        else
++#endif
+         if ((OpenPacket->RelatedFileObject) &&
+             !(OpenPacket->RelatedFileObject->Flags & FO_DIRECT_DEVICE_OPEN))
+         {
+@@ -856,6 +892,11 @@ IopParseDevice(IN PVOID ParseObject,
+             /* Clear the file object */
+             RtlZeroMemory(FileObject, ObjectSize);
+ 
++#ifdef FLTMGR_NATIVE_FAT_VOLUME
++            if (OpenPacket->InternalFlags & IOP_OPEN_MOUNTED_FAT_ROOT)
++                FileObject->Flags |= ROS_FO_MOUNTED_FAT_ROOT;
++#endif
++
+             /* Check if this is Synch I/O */
+             if (OpenPacket->CreateOptions &
+                 (FILE_SYNCHRONOUS_IO_ALERT | FILE_SYNCHRONOUS_IO_NONALERT))
+@@ -1014,6 +1055,15 @@ IopParseDevice(IN PVOID ParseObject,
+             /* Handle name change if required */
+             if (Status == STATUS_REPARSE)
+             {
++#ifdef FLTMGR_NATIVE_FAT_VOLUME
++                if (OpenPacket->InternalFlags & IOP_OPEN_MOUNTED_FAT_ROOT)
++                {
++                    if (Irp->Tail.Overlay.AuxiliaryBuffer)
++                        ExFreePool(Irp->Tail.Overlay.AuxiliaryBuffer);
++                    Irp->IoStatus.Status = STATUS_REPARSE_POINT_NOT_RESOLVED;
++                }
++                else
++#endif
+                 /* Check this is a mount point */
+                 if (Irp->IoStatus.Information == IO_REPARSE_TAG_MOUNT_POINT)
+                 {
+@@ -1057,6 +1107,14 @@ IopParseDevice(IN PVOID ParseObject,
+             KeLowerIrql(OldIrql);
+         }
+ 
++#ifdef FLTMGR_NATIVE_FAT_VOLUME
++        /* Also handle a posted create. Never give OB a reparse from this
++         * operation. Use the usual failed-create FO/device/VPB releases. */
++        if ((OpenPacket->InternalFlags & IOP_OPEN_MOUNTED_FAT_ROOT) &&
++            (Status == STATUS_REPARSE || Status == STATUS_REPARSE_OBJECT))
++            Status = IoStatusBlock.Status = STATUS_REPARSE_POINT_NOT_RESOLVED;
++#endif
++
+         /* Copy the I/O Status */
+         OpenPacket->Information = IoStatusBlock.Information;
+ 
+@@ -3091,6 +3149,182 @@ IoCreateFileSpecifyDeviceObjectHint(OUT PHANDLE FileHandle,
+                          DeviceObject);
+ }
+ 
++#ifdef FLTMGR_NATIVE_FAT_VOLUME
++static NTSTATUS NTAPI
++IopCompleteNativeFatStorage(PDEVICE_OBJECT DeviceObject, PIRP Irp, PVOID Context)
++{
++    UNREFERENCED_PARAMETER(DeviceObject);
++    UNREFERENCED_PARAMETER(Irp);
++    KeSetEvent((PKEVENT)Context, IO_NO_INCREMENT, FALSE);
++    return STATUS_MORE_PROCESSING_REQUIRED;
++}
++
++static BOOLEAN
++IopQueryNativeFatStorage(PDEVICE_OBJECT Top,
++                        ULONG Code,
++                        PVOID Input,
++                        ULONG InputSize,
++                        PVOID Output,
++                        ULONG OutputSize,
++                        PULONG_PTR Bytes)
++{
++    IO_STATUS_BLOCK Iosb = {0};
++    KEVENT Event;
++    PIRP Irp;
++    KIRQL Irql;
++    BOOLEAN Good;
++
++    /* These three read-only requests are METHOD_BUFFERED. Retain the IRP
++     * at completion so neither an inline nor a pending completion uses
++     * the generic IOSB/copy APC against our stack. Check size before copy. */
++    ASSERT(IO_METHOD_FROM_CTL_CODE(Code) == METHOD_BUFFERED && OutputSize);
++
++    KeInitializeEvent(&Event, NotificationEvent, FALSE);
++    Irp = IoBuildDeviceIoControlRequest(Code, Top, Input, InputSize, Output,
++                                        OutputSize, FALSE, &Event, &Iosb);
++    if (!Irp) return FALSE;
++    IoSetCompletionRoutine(Irp, IopCompleteNativeFatStorage, &Event, TRUE, TRUE, TRUE);
++    (VOID)IoCallDriver(Top, Irp);
++    KeWaitForSingleObject(&Event, Executive, KernelMode, FALSE, NULL);
++
++    *Bytes = Irp->IoStatus.Information;
++    Good = NT_SUCCESS(Irp->IoStatus.Status) && *Bytes <= OutputSize;
++    if (Good) RtlCopyMemory(Output, Irp->AssociatedIrp.SystemBuffer, *Bytes);
++
++    KeRaiseIrql(APC_LEVEL, &Irql);
++    IopUnQueueIrpFromThread(Irp);
++    KeLowerIrql(Irql);
++    ExFreePool(Irp->AssociatedIrp.SystemBuffer);
++    IoFreeIrp(Irp);
++    return Good;
++}
++
++/* A disk DO and missing REMOVABLE flag alone are not positive evidence:
++ * the in-tree ramdisk also creates FILE_DEVICE_DISK with characteristics 0.
++ * Require a real partition and a fixed direct-access local disk descriptor.
++ * Ask the storage stack only, with bounded buffers and no device file open. */
++static BOOLEAN
++IopNativeFatLocalPartition(PDEVICE_OBJECT Disk)
++{
++    PDEVICE_OBJECT Top = IoGetAttachedDeviceReference(Disk);
++    STORAGE_PROPERTY_QUERY Query = {StorageDeviceProperty, PropertyStandardQuery};
++    PARTITION_INFORMATION_EX Part = {0};
++    STORAGE_HOTPLUG_INFO Hotplug = {0};
++    union
++    {
++        STORAGE_DEVICE_DESCRIPTOR Device;
++        UCHAR Bytes[512];
++    } Desc = {0};
++    ULONG_PTR Bytes;
++    BOOLEAN Local = FALSE;
++
++    if (Top->DeviceType == FILE_DEVICE_DISK &&
++        IopQueryNativeFatStorage(Top, IOCTL_DISK_GET_PARTITION_INFO_EX, NULL, 0,
++                                 &Part, sizeof(Part), &Bytes) &&
++        Bytes >= sizeof(Part) && Part.PartitionNumber && Part.PartitionLength.QuadPart > 0 &&
++        (Part.PartitionStyle == PARTITION_STYLE_MBR || Part.PartitionStyle == PARTITION_STYLE_GPT) &&
++        IopQueryNativeFatStorage(Top, IOCTL_STORAGE_QUERY_PROPERTY, &Query, sizeof(Query),
++                                 &Desc, sizeof(Desc), &Bytes) &&
++        Bytes >= sizeof(Desc.Device) && Desc.Device.Version >= sizeof(Desc.Device) &&
++        Desc.Device.Size >= sizeof(Desc.Device) && Desc.Device.Size <= Bytes &&
++        Desc.Device.DeviceType == DIRECT_ACCESS_DEVICE && !Desc.Device.RemovableMedia &&
++        IopQueryNativeFatStorage(Top, IOCTL_STORAGE_GET_HOTPLUG_INFO, NULL, 0,
++                                 &Hotplug, sizeof(Hotplug), &Bytes) &&
++        Bytes == sizeof(Hotplug) && Hotplug.Size == sizeof(Hotplug) &&
++        !Hotplug.MediaRemovable && !Hotplug.MediaHotplug && !Hotplug.DeviceHotplug)
++    {
++        switch (Desc.Device.BusType)
++        {
++            case BusTypeScsi:
++            case BusTypeAta:
++            case BusTypeSas:
++            case BusTypeSata:
++                Local = TRUE;
++                break;
++            default:
++                break;
++        }
++    }
++    ObDereferenceObject(Top);
++    return Local;
++}
++#endif
++
++NTSTATUS
++NTAPI
++IoRosOpenMountedFatRoot(PDEVICE_OBJECT FsVolume, PDEVICE_OBJECT *DiskRef, PHANDLE RootHandle)
++{
++    *DiskRef = NULL;
++    *RootHandle = NULL;
++#ifdef FLTMGR_NATIVE_FAT_VOLUME
++    {
++        UNICODE_STRING Empty = {0};
++        OBJECT_ATTRIBUTES Attributes;
++        IO_STATUS_BLOCK Iosb;
++        HANDLE DiskHandle;
++        PDEVICE_OBJECT Disk;
++        NTSTATUS Status;
++
++        PAGED_CODE();
++        if (KeGetCurrentIrql() != PASSIVE_LEVEL || KeAreAllApcsDisabled() || IoGetTopLevelIrp())
++            return STATUS_INVALID_DEVICE_STATE;
++        Disk = IopReferenceNativeFatDisk(FsVolume);
++        if (!Disk) return STATUS_VOLUME_DISMOUNTED;
++        Status = STATUS_DEVICE_ALREADY_ATTACHED;
++        if (!IopReserveNativeFatRoot(FsVolume)) goto DropDisk;
++
++        Status = STATUS_VOLUME_DISMOUNTED;
++        if (!IopCheckNativeFatMount(Disk, FsVolume, NULL)) goto DropReservation;
++        Status = STATUS_NOT_SUPPORTED;
++        if (!IopNativeFatLocalPartition(Disk)) goto DropReservation;
++
++        Status = ObOpenObjectByPointer(Disk, OBJ_KERNEL_HANDLE, NULL, 0,
++                                       IoDeviceObjectType, KernelMode, &DiskHandle);
++        if (NT_SUCCESS(Status))
++        {
++            InitializeObjectAttributes(&Attributes, &Empty, OBJ_KERNEL_HANDLE | OBJ_CASE_INSENSITIVE,
++                                       DiskHandle, NULL);
++            Status = IopCreateFile(RootHandle, FILE_READ_ATTRIBUTES | SYNCHRONIZE,
++                                   &Attributes, &Iosb, NULL, 0,
++                                   FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, FILE_OPEN,
++                                   FILE_DIRECTORY_FILE | FILE_SYNCHRONOUS_IO_NONALERT,
++                                   NULL, 0, CreateFileTypeNone, NULL,
++                                   IO_FORCE_ACCESS_CHECK | IO_NO_PARAMETER_CHECKING,
++                                   IOP_OPEN_MOUNTED_FAT_ROOT | IOP_CREATE_FILE_OBJECT_EXTENSION |
++                                   IOP_USE_TOP_LEVEL_DEVICE_HINT, FsVolume);
++            ZwClose(DiskHandle);
++            if (NT_SUCCESS(Status))
++            {
++                *DiskRef = Disk;
++                return Status;
++            }
++        }
++DropReservation:
++        IopReleaseNativeFatRoot(FsVolume);
++DropDisk:
++        ObDereferenceObject(Disk);
++        return Status;
++    }
++#else
++    UNREFERENCED_PARAMETER(FsVolume);
++    return STATUS_NOT_SUPPORTED;
++#endif
++}
++
++VOID
++NTAPI
++IoRosCloseMountedFatRoot(PDEVICE_OBJECT FsVolume, HANDLE RootHandle)
++{
++#ifdef FLTMGR_NATIVE_FAT_VOLUME
++    PAGED_CODE();
++    ZwClose(RootHandle);
++    IopReleaseNativeFatRoot(FsVolume);
++#else
++    UNREFERENCED_PARAMETER(FsVolume);
++    UNREFERENCED_PARAMETER(RootHandle);
++#endif
++}
++
+ /*
+  * @implemented
+  */
+diff --git a/ntoskrnl/io/iomgr/volume.c b/ntoskrnl/io/iomgr/volume.c
+index 8998bced27cb9b25a1e831319568834efc59375b..782db3984f5ec4c5af592d2dfa9d51a309bd21b5 100644
+--- a/ntoskrnl/io/iomgr/volume.c
++++ b/ntoskrnl/io/iomgr/volume.c
+@@ -4,7 +4,7 @@
+  * FILE:            ntoskrnl/io/iomgr/volume.c
+  * PURPOSE:         Volume and File System I/O Support
+  * PROGRAMMERS:     Alex Ionescu (alex.ionescu@reactos.org)
+- *                  Hervé Poussineau (hpoussin@reactos.org)
++ *                  Hervï¿½ Poussineau (hpoussin@reactos.org)
+  *                  Eric Kohl
+  *                  Pierre Schweitzer (pierre.schweitzer@reactos.org)
+  */
+@@ -142,7 +142,7 @@ IopCheckVpbMounted(IN POPEN_PACKET OpenPacket,
+     else
+     {
+         /* Success! Reference the VPB */
+-        Vpb->ReferenceCount++;
++        InterlockedIncrement((PLONG)&Vpb->ReferenceCount);
+     }
+ 
+     /* Release the lock and return the VPB */
+@@ -189,7 +189,7 @@ IopDereferenceVpbAndFree(IN PVPB Vpb)
+ 
+     /* Lock the VPBs and decrease references */
+     IoAcquireVpbSpinLock(&OldIrql);
+-    Vpb->ReferenceCount--;
++    InterlockedDecrement((PLONG)&Vpb->ReferenceCount);
+ 
+     /* Check if we're out of references */
+     if (!Vpb->ReferenceCount && Vpb->RealDevice->Vpb != Vpb &&
+@@ -235,7 +235,7 @@ IopReferenceVerifyVpb(IN PDEVICE_OBJECT DeviceObject,
+         *FileSystemObject = LocalVpb->DeviceObject;
+ 
+         /* Reference it */
+-        LocalVpb->ReferenceCount++;
++        InterlockedIncrement((PLONG)&LocalVpb->ReferenceCount);
+         Result = TRUE;
+     }
+ 
+@@ -244,11 +244,87 @@ IopReferenceVerifyVpb(IN PDEVICE_OBJECT DeviceObject,
+     return Result;
+ }
+ 
++#ifdef FLTMGR_NATIVE_FAT_VOLUME
++static BOOLEAN
++IopIsNativeFixedDisk(PDEVICE_OBJECT Disk)
++{
++    return Disk->DeviceType == FILE_DEVICE_DISK &&
++           !(Disk->Characteristics & (FILE_REMOVABLE_MEDIA | FILE_FLOPPY_DISKETTE |
++                                      FILE_REMOTE_DEVICE | FILE_VIRTUAL_VOLUME |
++                                      FILE_CHARACTERISTIC_TS_DEVICE |
++                                      FILE_CHARACTERISTIC_WEBDAV_DEVICE | FILE_PORTABLE_DEVICE));
++}
++
++/* VPB lock held. A VDO reference does not pin a reverse VPB pointer:
++ * FastFAT can free that old VPB before deleting the VDO. Start from the
++ * referenced storage object and check its *current* generation instead. */
++static PVPB
++IopCurrentNativeFatVpb(PDEVICE_OBJECT Disk, PDEVICE_OBJECT FsVolume)
++{
++    PVPB Vpb = Disk->Vpb;
++
++    if (Vpb && Vpb->RealDevice == Disk && Vpb->DeviceObject == FsVolume &&
++        (Vpb->Flags & (VPB_MOUNTED | VPB_LOCKED | VPB_REMOVE_PENDING |
++                       VPB_RAW_MOUNT | VPB_DIRECT_WRITES_ALLOWED)) == VPB_MOUNTED &&
++        Vpb->ReferenceCount && IopIsNativeFixedDisk(Disk) &&
++        !(Disk->Flags & (DO_VERIFY_VOLUME | DO_DEVICE_INITIALIZING | DO_EXCLUSIVE)) &&
++        !(FsVolume->Flags & DO_DEVICE_INITIALIZING))
++        return Vpb;
++    return NULL;
++}
++
++PDEVICE_OBJECT
++IopReferenceNativeFatDisk(PDEVICE_OBJECT FsVolume)
++{
++    PDEVICE_OBJECT Disk;
++    KIRQL Irql;
++
++    IoAcquireVpbSpinLock(&Irql);
++    Disk = IoGetDevObjExtension(FsVolume)->NativeFatDisk;
++    if (Disk) ObReferenceObject(Disk);
++    IoReleaseVpbSpinLock(Irql);
++    return Disk;
++}
++
++BOOLEAN
++IopCheckNativeFatMount(PDEVICE_OBJECT Disk, PDEVICE_OBJECT FsVolume, PVPB *VpbRef)
++{
++    PVPB Vpb = NULL;
++    KIRQL Irql;
++    LARGE_INTEGER NoWait = {0};
++    BOOLEAN Current = FALSE;
++
++    if (VpbRef) *VpbRef = NULL;
++    /* Reject a concurrent IopMountVolume/IoVerifyVolume, including the
++     * interval where a same-media remount has restored an old VPB but
++     * has not executed the I/O manager commit yet. Do not hold DeviceLock
++     * while sending the create or touching FastFAT resources. */
++    if (KeWaitForSingleObject(&Disk->DeviceLock, Executive, KernelMode,
++                             FALSE, &NoWait) != STATUS_SUCCESS)
++        return FALSE;
++    IoAcquireVpbSpinLock(&Irql);
++    if (IoGetDevObjExtension(FsVolume)->NativeFatDisk == Disk)
++    {
++        Vpb = IopCurrentNativeFatVpb(Disk, FsVolume);
++        Current = Vpb != NULL;
++        if (Vpb && VpbRef)
++        {
++            InterlockedIncrement((PLONG)&Vpb->ReferenceCount); /* normal create's reference */
++            *VpbRef = Vpb;
++        }
++    }
++    IoReleaseVpbSpinLock(Irql);
++    KeSetEvent(&Disk->DeviceLock, IO_NO_INCREMENT, FALSE);
++    return Current;
++}
++#endif
++
+ PVPB
+ NTAPI
+ IopMountInitializeVpb(IN PDEVICE_OBJECT DeviceObject,
+                       IN PDEVICE_OBJECT AttachedDeviceObject,
+-                      IN BOOLEAN Raw)
++                      IN BOOLEAN Raw,
++                      IN PDRIVER_OBJECT NativeFatDriver OPTIONAL)
+ {
+     KIRQL OldIrql;
+     PVPB Vpb;
+@@ -270,7 +346,27 @@ IopMountInitializeVpb(IN PDEVICE_OBJECT DeviceObject,
+     IoGetDevObjExtension(Vpb->DeviceObject)->Vpb = Vpb;
+ 
+     /* Reference it */
+-    Vpb->ReferenceCount++;
++    InterlockedIncrement((PLONG)&Vpb->ReferenceCount);
++
++#ifdef FLTMGR_NATIVE_FAT_VOLUME
++    if (NativeFatDriver && !Raw && Vpb->RealDevice == DeviceObject &&
++        IopIsNativeFixedDisk(DeviceObject) && IopIsNativeFixedDisk(AttachedDeviceObject) &&
++        Vpb->DeviceObject->DriverObject == NativeFatDriver &&
++        Vpb->DeviceObject->DeviceType == FILE_DEVICE_DISK_FILE_SYSTEM)
++    {
++        PEXTENDED_DEVOBJ_EXTENSION Ext = IoGetDevObjExtension(Vpb->DeviceObject);
++
++        /* The normal FastFAT generation owns one stable Disk association.
++         * A same-VDO verify remount of the same disk must not take it twice. */
++        if (!Ext->NativeFatDisk)
++        {
++            ObReferenceObject(DeviceObject);
++            Ext->NativeFatDisk = DeviceObject;
++        }
++    }
++#else
++    UNREFERENCED_PARAMETER(NativeFatDriver);
++#endif
+ 
+     /* Release the VPB lock and return it */
+     IoReleaseVpbSpinLock(OldIrql);
+@@ -475,6 +571,9 @@ IopMountVolume(IN PDEVICE_OBJECT DeviceObject,
+     PDEVICE_OBJECT AttachedDeviceObject = DeviceObject;
+     PDEVICE_OBJECT FileSystemDeviceObject, ParentFsDeviceObject;
+     ULONG FsStackOverhead, RegistrationOps;
++#ifdef FLTMGR_NATIVE_FAT_VOLUME
++    const UNICODE_STRING FastFat = RTL_CONSTANT_STRING(L"\\FileSystem\\Fastfat");
++#endif
+     PAGED_CODE();
+ 
+     /* Check if the device isn't already locked */
+@@ -537,6 +636,7 @@ IopMountVolume(IN PDEVICE_OBJECT DeviceObject,
+         ListEntry = FsList->Flink;
+         while ((ListEntry != FsList) && !(NT_SUCCESS(Status)))
+         {
++            PDRIVER_OBJECT NativeFatDriver = NULL;
+             /*
+              * If we're not allowed to mount this volume and this is our last
+              * (but not only) chance to mount it...
+@@ -614,6 +714,17 @@ IopMountVolume(IN PDEVICE_OBJECT DeviceObject,
+             /* Save registration operations */
+             RegistrationOps = IopFsRegistrationOps;
+ 
++#ifdef FLTMGR_NATIVE_FAT_VOLUME
++            /* Pin the FSD identity before releasing the registration list.
++             * All paths below the lower call release this temporary ref. */
++            if (ParentFsDeviceObject->DeviceType == FILE_DEVICE_DISK_FILE_SYSTEM &&
++                RtlEqualUnicodeString(&ParentFsDeviceObject->DriverObject->DriverName, &FastFat, TRUE))
++            {
++                NativeFatDriver = ParentFsDeviceObject->DriverObject;
++                ObReferenceObject(NativeFatDriver);
++            }
++#endif
++
+             /* Release locks */
+             IopInterlockedIncrementUlong(LockQueueIoDatabaseLock, (PULONG)&DeviceObject->ReferenceCount);
+             ExReleaseResourceLite(&IopDatabaseResource);
+@@ -639,12 +750,15 @@ IopMountVolume(IN PDEVICE_OBJECT DeviceObject,
+             {
+                 /* Mount the VPB */
+                 *Vpb = IopMountInitializeVpb(DeviceObject,
+-                                             AttachedDeviceObject,
+-                                             (DeviceObject->Vpb->Flags &
+-                                              VPB_RAW_MOUNT));
++                                              AttachedDeviceObject,
++                                              (DeviceObject->Vpb->Flags &
++                                               VPB_RAW_MOUNT),
++                                              NativeFatDriver);
++                if (NativeFatDriver) ObDereferenceObject(NativeFatDriver);
+             }
+             else
+             {
++                if (NativeFatDriver) ObDereferenceObject(NativeFatDriver);
+                 /* Check if we failed because of the user */
+                 if ((IoIsErrorUserInduced(Status)) &&
+                     (IoStatusBlock.Information == 1))
+diff --git a/ntoskrnl/ntoskrnl.spec b/ntoskrnl/ntoskrnl.spec
+index 00b0a3c08d3beca2e5608c92e6bbd0bb33622bbc..1eac447582079f0bc6732a150811b1ac98f839fb 100644
+--- a/ntoskrnl/ntoskrnl.spec
++++ b/ntoskrnl/ntoskrnl.spec
+@@ -1670,3 +1670,8 @@
+ 
+ # Private ReactOS FltMgr/I/O manager handshake; append after existing exports.
+ @ stdcall IopUnloadDemandFsDriver(ptr ptr ptr)
++
++# Private mounted FastFAT replay; no public FltMgr ABI additions.
++@ stdcall IoRosOpenMountedFatRoot(ptr ptr ptr)
++@ stdcall IoRosCloseMountedFatRoot(ptr ptr)
++@ stdcall IoRosAttachNativeFatVolume(ptr ptr ptr)
+diff --git a/sdk/include/ndk/iotypes.h b/sdk/include/ndk/iotypes.h
+index 10c57452c2c27db4512cfb74c31b4217ba83dd00..e42bb114d24ab8e19dd6cc8205ab8e11e1776024 100644
+--- a/sdk/include/ndk/iotypes.h
++++ b/sdk/include/ndk/iotypes.h
+@@ -1108,6 +1108,13 @@ typedef struct _EXTENDED_DEVOBJ_EXTENSION
+     LIST_ENTRY DependentList;
+     LIST_ENTRY ProviderList;
+ #endif
++#ifdef FLTMGR_NATIVE_FAT_VOLUME
++    /* A committed fixed FastFAT VDO holds one storage Ob reference, not
++     * a VPB reference. Its attachment state uses LockQueueIoDatabaseLock. */
++    PDEVICE_OBJECT NativeFatDisk;
++    BOOLEAN NativeFatRootOpen;
++    BOOLEAN NativeFatExclusive;
++#endif
+ } EXTENDED_DEVOBJ_EXTENSION, *PEXTENDED_DEVOBJ_EXTENSION;
+ 
+ //
+diff --git a/sdk/include/reactos/drivers/nativefat.h b/sdk/include/reactos/drivers/nativefat.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..0a3ff2eeda271d33e0752ccdaba2f1dabef0b699
+--- /dev/null
++++ b/sdk/include/reactos/drivers/nativefat.h
+@@ -0,0 +1,35 @@
++/*
++ * PROJECT:     ReactOS
++ * PURPOSE:     Private I/O manager/FastFAT/FltMgr mounted-root contract
++ * SPDX-License-Identifier: MIT
++ * COPYRIGHT:   Copyright 2026 Kundows contributors
++ */
++
++#pragma once
++
++/* Used only on the kernel-generated read-only root FILE_OBJECT. FastFAT
++ * reports verification errors on this open instead of verifying/remounting. */
++#define ROS_FO_MOUNTED_FAT_ROOT 0x10000000
++
++/* Keep the caller's referenced VDO across all three calls. Open success
++ * hands back a disk Ob reference and a kernel-only root handle, guarded
++ * against other FS attachments until Close. No raw PVPB is exported. */
++NTSTATUS NTAPI
++IoRosOpenMountedFatRoot(
++    _In_ PDEVICE_OBJECT FsVolume,
++    _Out_ PDEVICE_OBJECT *DiskRef,
++    _Out_ PHANDLE RootHandle);
++
++VOID NTAPI
++IoRosCloseMountedFatRoot(
++    _In_ PDEVICE_OBJECT FsVolume,
++    _In_ HANDLE RootHandle);
++
++/* 070 owns the edge. The caller holds the guarded root open; the ordinary
++ * safe-attach machinery either links directly to this VDO or links nothing.
++ * A successful native frame never takes another FS filter above it. */
++NTSTATUS NTAPI
++IoRosAttachNativeFatVolume(
++    _In_ PDEVICE_OBJECT Source,
++    _In_ PDEVICE_OBJECT FsVolume,
++    _Out_ PDEVICE_OBJECT *Lower);

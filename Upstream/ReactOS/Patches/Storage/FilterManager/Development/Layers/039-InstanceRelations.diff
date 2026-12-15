@@ -1,0 +1,120 @@
+diff --git a/drivers/filters/fltmgr/DiskLifecycle.c b/drivers/filters/fltmgr/DiskLifecycle.c
+index 9d706960b3fdb1bbba198bcb691498621eae876b..8de3b543821e3d73947edc89f6bc72080c896ef1 100644
+--- a/drivers/filters/fltmgr/DiskLifecycle.c
++++ b/drivers/filters/fltmgr/DiskLifecycle.c
+@@ -511,6 +511,102 @@
+     return RunDiskCall(&Call);
+ }
+ 
++_IRQL_requires_max_(APC_LEVEL)
++NTSTATUS FLTAPI
++FltGetFilterFromInstance(_In_ PFLT_INSTANCE Instance, _Outptr_ PFLT_FILTER *RetFilter)
++{
++    PFLT_FILTER Filter;
++    NTSTATUS Status;
++
++    PAGED_CODE();
++    if (!RetFilter) return STATUS_INVALID_PARAMETER;
++    *RetFilter = NULL;
++    if (!Instance) return STATUS_INVALID_PARAMETER;
++
++    /* A live instance pins this immutable parent, but its reference is not
++     * the caller's. Acquire a separate filter rundown reference. */
++    Filter = Instance->Filter;
++    Status = FltObjectReference(Filter);
++    if (NT_SUCCESS(Status)) *RetFilter = Filter;
++    return Status;
++}
++
++static BOOLEAN
++MatchesInstance(PFLT_INSTANCE Instance, PFLT_FILTER Filter, PCUNICODE_STRING Name)
++{
++    ULONG i;
++
++    if (Filter && Instance->Filter != Filter) return FALSE;
++    if (!Name) return TRUE;
++    if (Name->Length != Instance->Name.Length) return FALSE;
++
++    /* Counted, case-insensitive equality, also at APC_LEVEL.
++     * RtlEqualUnicodeString requires PASSIVE_LEVEL. */
++    for (i = 0; i < Name->Length / sizeof(WCHAR); ++i)
++        if (RtlUpcaseUnicodeChar(Name->Buffer[i]) != RtlUpcaseUnicodeChar(Instance->Name.Buffer[i]))
++            return FALSE;
++    return TRUE;
++}
++
++_IRQL_requires_max_(APC_LEVEL)
++NTSTATUS FLTAPI
++FltGetVolumeInstanceFromName(_In_opt_ PFLT_FILTER Filter, _In_ PFLT_VOLUME Volume,
++                            _In_opt_ PCUNICODE_STRING InstanceName,
++                            _Outptr_ PFLT_INSTANCE *RetInstance)
++{
++    PLIST_ENTRY Head, Link;
++    PFLT_INSTANCE Instance;
++    NTSTATUS Status = STATUS_FLT_INSTANCE_NOT_FOUND;
++
++    PAGED_CODE();
++    if (!RetInstance) return STATUS_INVALID_PARAMETER;
++    *RetInstance = NULL;
++    if (!Volume || (InstanceName && ((InstanceName->Length % sizeof(WCHAR)) ||
++                                     (InstanceName->Length && !InstanceName->Buffer))))
++        return STATUS_INVALID_PARAMETER;
++
++    /* 080 changes both lists under FilterListLock. ChangeMembership inserts
++     * into the public volume list in decreasing, normalized altitude order.
++     * Hold the first lock in that order through selection and reference. */
++    KeEnterCriticalRegion();
++    ExAcquireResourceSharedLite(&FilterListLock, TRUE);
++    Head = &Volume->InstanceList.rList;
++    for (Link = Head->Flink; Link != Head; Link = Link->Flink)
++    {
++        Instance = CONTAINING_RECORD(Link, FLT_INSTANCE, Base.PrimaryLink);
++        if (!MatchesInstance(Instance, Filter, InstanceName)) continue;
++
++        if (FlagOn(Instance->Filter->Base.Flags, FLT_OBFL_DRAINING) || VolumeLeaving(Volume))
++            Status = STATUS_FLT_DELETING_OBJECT;
++        else
++        {
++            /* The public 080 instance reference pins storage and both
++             * parents, not the internal callback rundown. */
++            Status = FltObjectReference(Instance);
++            if (NT_SUCCESS(Status)) *RetInstance = Instance;
++        }
++        goto Done;
++    }
++
++    /* Do not let an unlinked teardown hide a published match. An init-only
++     * reservation is not a match at all; FinishTeardown removes the slot. */
++    Head = &Volume->DiskSlots;
++    for (Link = Head->Flink; Link != Head; Link = Link->Flink)
++    {
++        Instance = CONTAINING_RECORD(Link, FLT_INSTANCE, DiskSlot);
++        if (FlagOn(Instance->Flags, INSFL_DELETING) && MatchesInstance(Instance, Filter, InstanceName))
++        {
++            Status = STATUS_FLT_DELETING_OBJECT;
++            break;
++        }
++    }
++
++Done:
++    ExReleaseResourceLite(&FilterListLock);
++    KeLeaveCriticalRegion();
++    return Status;
++}
++
+ /* No borrowed PVPB survives release of the VPB lock (FastFAT can swap it). */
+ static BOOLEAN
+ IsMountedPair(PDEVICE_OBJECT Fs, PDEVICE_OBJECT Disk)
+diff --git a/drivers/filters/fltmgr/fltmgr.spec b/drivers/filters/fltmgr/fltmgr.spec
+index ba84edec027c711eb25d13d7a4e29d94de573920..842e585a821b020017f9b0e378a5c7b6a3b63194 100644
+--- a/drivers/filters/fltmgr/fltmgr.spec
++++ b/drivers/filters/fltmgr/fltmgr.spec
+@@ -47,5 +47,8 @@
+ 
+  136 stdcall FltEnumerateVolumeInformation(ptr long long ptr long ptr)
+ 
++ 146 stdcall FltGetFilterFromInstance(ptr ptr)
++ 147 stdcall FltGetVolumeInstanceFromName(ptr ptr ptr ptr)
++
+  148 stdcall FltEnumerateInstanceInformationByFilter(ptr long long ptr long ptr)
+  149 stdcall FltEnumerateInstanceInformationByVolume(ptr long long ptr long ptr)

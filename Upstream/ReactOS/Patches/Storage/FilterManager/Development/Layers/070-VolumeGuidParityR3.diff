@@ -1,0 +1,119 @@
+diff --git a/drivers/filters/fltmgr/VolumeName.c b/drivers/filters/fltmgr/VolumeName.c
+index cc8eb19943dcf53bbd9a9150f97c2693501b2874..e899a77d54260c7d6faba519bb58a877ef22f314 100644
+--- a/drivers/filters/fltmgr/VolumeName.c
++++ b/drivers/filters/fltmgr/VolumeName.c
+@@ -279,7 +279,7 @@ static NTSTATUS
+ FltpFindVolumeGuid(
+     _In_ PMOUNTMGR_MOUNT_POINTS Points,
+     _In_ PCUNICODE_STRING DeviceName,
+-    _Out_writes_(VOLUME_GUID_CHARS) PWCHAR Result)
++    _Inout_ PUNICODE_STRING Result)
+ {
+     const ULONG Header = FIELD_OFFSET(MOUNTMGR_MOUNT_POINTS, MountPoints);
+     const ULONG Prefix = RTL_NUMBER_OF(L"\\??\\Volume") - 1;
+@@ -321,7 +321,11 @@ FltpFindVolumeGuid(
+         Text.Length = Text.MaximumLength = (USHORT)((VOLUME_GUID_CHARS - Prefix) * sizeof(WCHAR));
+         if (NT_SUCCESS(RtlGUIDFromString(&Text, &Guid)))
+         {
+-            RtlCopyMemory(Result, Link.Buffer, VOLUME_GUID_CHARS * sizeof(WCHAR));
++            /* Keep the optional trailing backslash in the counted name. */
++            if (Link.Length > Result->MaximumLength)
++                return STATUS_BUFFER_TOO_SMALL;
++            RtlCopyMemory(Result->Buffer, Link.Buffer, Link.Length);
++            Result->Length = Link.Length;
+             return STATUS_SUCCESS;
+         }
+     }
+@@ -334,7 +338,7 @@ static NTSTATUS
+ FltpQueryVolumeGuid(
+     _In_ PDEVICE_OBJECT MountMgr,
+     _In_ PCUNICODE_STRING DeviceName,
+-    _Out_writes_(VOLUME_GUID_CHARS) PWCHAR Result)
++    _Inout_ PUNICODE_STRING Result)
+ {
+     MOUNTMGR_MOUNT_POINT Input = {0};
+     PMOUNTMGR_MOUNT_POINTS Points;
+@@ -386,29 +390,16 @@ FltpQueryVolumeGuid(
+     return STATUS_RETRY;
+ }
+ 
+-/* NT 5.2: ordinary PASSIVE calls only. The caller must not be in a mount
+- * callback or InstanceSetup; MountMgr can already hold its device lock. */
+-_Must_inspect_result_
+-_IRQL_requires_max_(PASSIVE_LEVEL)
+-CODE_SEG("PAGE")
+-NTSTATUS
+-FLTAPI
+-FltGetVolumeGuidName(
++static NTSTATUS
++FltpReadVolumeGuid(
+     _In_ PFLT_VOLUME Volume,
+-    _Inout_opt_ PUNICODE_STRING VolumeGuidName,
+-    _Out_opt_ PULONG BufferSizeNeeded)
++    _Inout_ PUNICODE_STRING Name)
+ {
+     UNICODE_STRING Manager = RTL_CONSTANT_STRING(MOUNTMGR_DEVICE_NAME);
+-    WCHAR Name[VOLUME_GUID_CHARS];
+     PFILE_OBJECT File;
+     PDEVICE_OBJECT MountMgr, Disk;
+     NTSTATUS Status;
+ 
+-    PAGED_CODE();
+-    if (BufferSizeNeeded) *BufferSizeNeeded = 0;
+-    if (VolumeGuidName) VolumeGuidName->Length = 0;
+-    if (!Volume || (!VolumeGuidName && !BufferSizeNeeded))
+-        return STATUS_INVALID_PARAMETER;
+     if (KeGetCurrentIrql() != PASSIVE_LEVEL || KeAreAllApcsDisabled() || IoGetTopLevelIrp())
+         return STATUS_INVALID_DEVICE_STATE;
+     Disk = Volume->DiskDeviceObject;
+@@ -434,16 +425,43 @@ FltGetVolumeGuidName(
+     ObDereferenceObject(File);
+     if (!NT_SUCCESS(Status))
+         return Status;
+-    Status = FltpCheckGuidVolume(Volume);
++    return FltpCheckGuidVolume(Volume);
++}
++
++/* NT 5.2: ordinary PASSIVE calls only. The caller must not be in a mount
++ * callback or InstanceSetup; MountMgr can already hold its device lock. */
++_Must_inspect_result_
++_IRQL_requires_max_(PASSIVE_LEVEL)
++CODE_SEG("PAGE")
++NTSTATUS
++FLTAPI
++FltGetVolumeGuidName(
++    _In_ PFLT_VOLUME Volume,
++    _Inout_opt_ PUNICODE_STRING VolumeGuidName,
++    _Out_opt_ PULONG BufferSizeNeeded)
++{
++    DECLARE_UNICODE_STRING_SIZE(Name, VOLUME_GUID_CHARS + 1);
++    NTSTATUS Status;
++
++    PAGED_CODE();
++    if (!Volume || (!VolumeGuidName && !BufferSizeNeeded))
++        Status = STATUS_INVALID_PARAMETER;
++    else
++        Status = FltpReadVolumeGuid(Volume, &Name);
+     if (!NT_SUCCESS(Status))
++    {
++        if (BufferSizeNeeded) *BufferSizeNeeded = 0;
++        if (VolumeGuidName) VolumeGuidName->Length = 0;
+         return Status;
++    }
+ 
+-    if (BufferSizeNeeded) *BufferSizeNeeded = sizeof(Name);
+-    if (!VolumeGuidName || !VolumeGuidName->Buffer || VolumeGuidName->MaximumLength < sizeof(Name))
++    /* Honor the WDK output contract on success as well as on size probes. */
++    if (BufferSizeNeeded) *BufferSizeNeeded = Name.Length;
++    if (!VolumeGuidName || !VolumeGuidName->Buffer || VolumeGuidName->MaximumLength < Name.Length)
+         return STATUS_BUFFER_TOO_SMALL;
+-    RtlCopyMemory(VolumeGuidName->Buffer, Name, sizeof(Name));
+-    VolumeGuidName->Length = sizeof(Name);
+-    if (VolumeGuidName->MaximumLength >= sizeof(Name) + sizeof(WCHAR))
+-        VolumeGuidName->Buffer[VOLUME_GUID_CHARS] = UNICODE_NULL;
++    RtlCopyMemory(VolumeGuidName->Buffer, Name.Buffer, Name.Length);
++    VolumeGuidName->Length = Name.Length;
++    if (VolumeGuidName->MaximumLength >= Name.Length + sizeof(WCHAR))
++        VolumeGuidName->Buffer[Name.Length / sizeof(WCHAR)] = UNICODE_NULL;
+     return STATUS_SUCCESS;
+ }

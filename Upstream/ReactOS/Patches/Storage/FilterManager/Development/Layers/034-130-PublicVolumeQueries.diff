@@ -1,0 +1,196 @@
+diff --git a/drivers/filters/fltmgr/Volume.c b/drivers/filters/fltmgr/Volume.c
+index dd58baad381c45354ef67f7543742328d4accab1..a474c2dd9d004e59b99a90db58e71c8d3149bfd0 100644
+--- a/drivers/filters/fltmgr/Volume.c
++++ b/drivers/filters/fltmgr/Volume.c
+@@ -179,31 +179,90 @@ FltEnumerateInstances(PFLT_VOLUME Volume, PFLT_FILTER Filter, PFLT_INSTANCE *Ins
+                             NULL, (PVOID *)Instances, Capacity, Count);
+ }
+ 
+-/* FILE_OBJECT is caller-owned. Look up its existing FS volume, not a DOS
+- * letter or the top device of a dynamically changing stack. Never initiate
+- * attachment (or return the old volume after a remount) just for a query. */
+-NTSTATUS FLTAPI
+-FltGetVolumeFromFileObject(PFLT_FILTER Filter, PFILE_OBJECT File, PFLT_VOLUME *Result)
++/* Called at DISPATCH_LEVEL with the VPB spin lock held. The caller either
++ * holds AttachedVolumes.rLock or already owns a live volume reference. */
++static BOOLEAN
++FltpIsCurrentDiskVolume(_In_ PFLT_VOLUME Volume, _In_opt_ PVPB Vpb)
++{
++    PFLTMGR_DEVICE_EXTENSION Extension = Volume->DeviceObject->DeviceExtension;
++
++    return Vpb && Vpb->DeviceObject == Volume->FileSystemDeviceObject &&
++           Vpb->RealDevice == Volume->DiskDeviceObject &&
++           (Vpb->Flags & (VPB_MOUNTED | VPB_REMOVE_PENDING | VPB_RAW_MOUNT)) == VPB_MOUNTED &&
++           !ReadAcquire(&Extension->Detaching) &&
++           !FlagOn(ReadAcquire((volatile LONG *)&Volume->Base.Flags), FLT_OBFL_DRAINING);
++}
++
++/* The list pins the volume and all three of its DO references while we
++ * validate the live mount and take rundown. Never retain a VPB pointer. */
++static NTSTATUS
++FltpReferenceLiveDiskVolume(
++    _In_ PFLT_VOLUME Volume,
++    _In_opt_ PFILE_OBJECT FileObject)
++{
++    PVPB CurrentVpb, FileVpb;
++    KIRQL Irql;
++    NTSTATUS Status;
++
++    if (!Volume->DeviceObject)
++        return STATUS_INVALID_PARAMETER;
++
++    IoAcquireVpbSpinLock(&Irql);
++    CurrentVpb = Volume->DiskDeviceObject->Vpb;
++    FileVpb = FileObject ? FileObject->Vpb : NULL;
++    if (FileObject &&
++        (!FileVpb || FileVpb->DeviceObject != Volume->FileSystemDeviceObject ||
++         FileVpb->RealDevice != Volume->DiskDeviceObject))
++        Status = STATUS_INVALID_PARAMETER;
++    else if ((FileObject && FileVpb != CurrentVpb) || !FltpIsCurrentDiskVolume(Volume, CurrentVpb))
++        Status = STATUS_FLT_DELETING_OBJECT;
++    else
++        Status = FltObjectReference(Volume);
++    IoReleaseVpbSpinLock(Irql);
++    return Status;
++}
++
++_IRQL_requires_max_(APC_LEVEL)
++NTSTATUS
++FLTAPI
++FltGetVolumeFromFileObject(
++    _In_ PFLT_FILTER Filter,
++    _In_ PFILE_OBJECT FileObject,
++    _Outptr_ PFLT_VOLUME *RetVolume)
+ {
+     PFLT_RESOURCE_LIST_HEAD Volumes;
+     PLIST_ENTRY Link;
+-    PDEVICE_OBJECT Fs;
++    PDEVICE_OBJECT Fs, Disk;
++    PVPB Vpb;
++    KIRQL Irql;
+     NTSTATUS Status = STATUS_INVALID_PARAMETER;
++
+     PAGED_CODE();
+-    if (!Result) return STATUS_INVALID_PARAMETER;
+-    *Result = NULL;
+-    if (!Filter || !File || (File->Flags & FO_DIRECT_DEVICE_OPEN)) return Status;
+-    Fs = IoGetBaseFileSystemDeviceObject(File);
++    if (!RetVolume) return STATUS_INVALID_PARAMETER;
++    *RetVolume = NULL;
++    if (!Filter || !FileObject || FlagOn(FileObject->Flags, FO_DIRECT_DEVICE_OPEN))
++        return STATUS_INVALID_PARAMETER;
++
++    /* The caller keeps the file object valid. The supported FastFAT streams
++     * have their own VPB. Do not fall back to the storage DO's current VPB:
++     * it may describe a different mount and need not describe this stream. */
++    IoAcquireVpbSpinLock(&Irql);
++    Vpb = FileObject->Vpb;
++    Fs = Vpb ? Vpb->DeviceObject : NULL;
++    Disk = Vpb ? Vpb->RealDevice : NULL;
++    IoReleaseVpbSpinLock(Irql);
++    if (!Fs || !Disk) return STATUS_INVALID_PARAMETER;
++
+     Volumes = &Filter->Frame->AttachedVolumes;
+     KeEnterCriticalRegion();
+     ExAcquireResourceSharedLite(&Volumes->rLock, TRUE);
+     for (Link = Volumes->rList.Flink; Link != &Volumes->rList; Link = Link->Flink)
+     {
+-        PFLT_VOLUME V = CONTAINING_RECORD(Link, FLT_VOLUME, Base.PrimaryLink);
+-        if (V->FileSystemDeviceObject == Fs)
++        PFLT_VOLUME Volume = CONTAINING_RECORD(Link, FLT_VOLUME, Base.PrimaryLink);
++        if (Volume->FileSystemDeviceObject == Fs && Volume->DiskDeviceObject == Disk)
+         {
+-            Status = FltObjectReference(V);
+-            if (NT_SUCCESS(Status)) *Result = V;
++            Status = FltpReferenceLiveDiskVolume(Volume, FileObject);
++            if (NT_SUCCESS(Status)) *RetVolume = Volume;
+             break;
+         }
+     }
+@@ -212,6 +271,75 @@ FltGetVolumeFromFileObject(PFLT_FILTER Filter, PFILE_OBJECT File, PFLT_VOLUME *R
+     return Status;
+ }
+ 
++_IRQL_requires_max_(APC_LEVEL)
++NTSTATUS
++FLTAPI
++FltGetVolumeFromDeviceObject(
++    _In_ PFLT_FILTER Filter,
++    _In_ PDEVICE_OBJECT DeviceObject,
++    _Outptr_ PFLT_VOLUME *RetVolume)
++{
++    PFLT_RESOURCE_LIST_HEAD Volumes;
++    PLIST_ENTRY Link;
++    NTSTATUS Status = STATUS_INVALID_PARAMETER;
++
++    PAGED_CODE();
++    if (!RetVolume) return STATUS_INVALID_PARAMETER;
++    *RetVolume = NULL;
++    if (!Filter || !DeviceObject)
++        return STATUS_INVALID_PARAMETER;
++
++    /* Caller supplies a live DO. Only the owned filter and FSD VDOs of
++     * this frame's published bare FAT stack qualify, never a storage DO,
++     * a control DO, or a device that only happens to be of a disk type. */
++    Volumes = &Filter->Frame->AttachedVolumes;
++    KeEnterCriticalRegion();
++    ExAcquireResourceSharedLite(&Volumes->rLock, TRUE);
++    for (Link = Volumes->rList.Flink; Link != &Volumes->rList; Link = Link->Flink)
++    {
++        PFLT_VOLUME Volume = CONTAINING_RECORD(Link, FLT_VOLUME, Base.PrimaryLink);
++        if (DeviceObject == Volume->DeviceObject || DeviceObject == Volume->FileSystemDeviceObject)
++        {
++            Status = FltpReferenceLiveDiskVolume(Volume, NULL);
++            if (NT_SUCCESS(Status)) *RetVolume = Volume;
++            break;
++        }
++    }
++    ExReleaseResourceLite(&Volumes->rLock);
++    KeLeaveCriticalRegion();
++    return Status;
++}
++
++_IRQL_requires_max_(DISPATCH_LEVEL)
++NTSTATUS
++FLTAPI
++FltGetDeviceObject(
++    _In_ PFLT_VOLUME Volume,
++    _Outptr_ PDEVICE_OBJECT *DeviceObject)
++{
++    PDEVICE_OBJECT Frame;
++    KIRQL Irql;
++    NTSTATUS Status = STATUS_FLT_NO_DEVICE_OBJECT;
++
++    if (!DeviceObject) return STATUS_INVALID_PARAMETER;
++    *DeviceObject = NULL;
++    if (!Volume) return STATUS_INVALID_PARAMETER;
++
++    /* The caller's live volume pins its immutable frame DO reference. */
++    Frame = Volume->DeviceObject;
++    if (!Frame) return STATUS_FLT_NO_DEVICE_OBJECT;
++
++    IoAcquireVpbSpinLock(&Irql);
++    if (FltpIsCurrentDiskVolume(Volume, Volume->DiskDeviceObject->Vpb))
++    {
++        ObReferenceObject(Frame);
++        Status = STATUS_SUCCESS;
++    }
++    IoReleaseVpbSpinLock(Irql);
++    if (NT_SUCCESS(Status)) *DeviceObject = Frame;
++    return Status;
++}
++
+ NTSTATUS FLTAPI
+ FltGetVolumeFromInstance(PFLT_INSTANCE Instance, PFLT_VOLUME *Result)
+ {
+diff --git a/drivers/filters/fltmgr/fltmgr.spec b/drivers/filters/fltmgr/fltmgr.spec
+index bdb4ac110ecb234711620a8116f715a9a96522a4..40b704ce7afbaaece0e8321f5755a199c1418f05 100644
+--- a/drivers/filters/fltmgr/fltmgr.spec
++++ b/drivers/filters/fltmgr/fltmgr.spec
+@@ -34,3 +34,6 @@
+ 24 stdcall FltLoadFilter(ptr)
+ 25 stdcall FltUnloadFilter(ptr)
+ 26 stdcall FltObjectReference(ptr)
++
++72 stdcall FltGetVolumeFromDeviceObject(ptr ptr ptr)
++73 stdcall FltGetDeviceObject(ptr ptr)

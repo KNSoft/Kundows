@@ -1,0 +1,77 @@
+diff --git a/drivers/filters/fltmgr/Misc.c b/drivers/filters/fltmgr/Misc.c
+index e5fb6c526bedfbadd7688e05b5b4aae04b65bb7d..070f654bfcf6668188f528f6a47551ba3fc890ee 100644
+--- a/drivers/filters/fltmgr/Misc.c
++++ b/drivers/filters/fltmgr/Misc.c
+@@ -157,3 +157,61 @@ FltReleaseFileNameInformation(
+ {
+     UNREFERENCED_PARAMETER(FileNameInformation);
+ }
++
++/* Names only, not a supported-operation list. The code and its borrowed
++ * strings are resident; callers must not modify or free the strings. */
++PCHAR
++FLTAPI
++FltGetIrpName(_In_ UCHAR IrpMajorCode)
++{
++    switch (IrpMajorCode)
++    {
++#define IRP_NAME(Code) case Code: return #Code
++        IRP_NAME(IRP_MJ_CREATE);
++        IRP_NAME(IRP_MJ_CREATE_NAMED_PIPE);
++        IRP_NAME(IRP_MJ_CLOSE);
++        IRP_NAME(IRP_MJ_READ);
++        IRP_NAME(IRP_MJ_WRITE);
++        IRP_NAME(IRP_MJ_QUERY_INFORMATION);
++        IRP_NAME(IRP_MJ_SET_INFORMATION);
++        IRP_NAME(IRP_MJ_QUERY_EA);
++        IRP_NAME(IRP_MJ_SET_EA);
++        IRP_NAME(IRP_MJ_FLUSH_BUFFERS);
++        IRP_NAME(IRP_MJ_QUERY_VOLUME_INFORMATION);
++        IRP_NAME(IRP_MJ_SET_VOLUME_INFORMATION);
++        IRP_NAME(IRP_MJ_DIRECTORY_CONTROL);
++        IRP_NAME(IRP_MJ_FILE_SYSTEM_CONTROL);
++        IRP_NAME(IRP_MJ_DEVICE_CONTROL);
++        IRP_NAME(IRP_MJ_INTERNAL_DEVICE_CONTROL);
++        IRP_NAME(IRP_MJ_SHUTDOWN);
++        IRP_NAME(IRP_MJ_LOCK_CONTROL);
++        IRP_NAME(IRP_MJ_CLEANUP);
++        IRP_NAME(IRP_MJ_CREATE_MAILSLOT);
++        IRP_NAME(IRP_MJ_QUERY_SECURITY);
++        IRP_NAME(IRP_MJ_SET_SECURITY);
++        IRP_NAME(IRP_MJ_POWER);
++        IRP_NAME(IRP_MJ_SYSTEM_CONTROL);
++        IRP_NAME(IRP_MJ_DEVICE_CHANGE);
++        IRP_NAME(IRP_MJ_QUERY_QUOTA);
++        IRP_NAME(IRP_MJ_SET_QUOTA);
++        IRP_NAME(IRP_MJ_PNP);
++
++        /* The pin's named FLT_CALLBACK_DATA pseudo-majors; END is not one. */
++        IRP_NAME(IRP_MJ_ACQUIRE_FOR_SECTION_SYNCHRONIZATION);
++        IRP_NAME(IRP_MJ_RELEASE_FOR_SECTION_SYNCHRONIZATION);
++        IRP_NAME(IRP_MJ_ACQUIRE_FOR_MOD_WRITE);
++        IRP_NAME(IRP_MJ_RELEASE_FOR_MOD_WRITE);
++        IRP_NAME(IRP_MJ_ACQUIRE_FOR_CC_FLUSH);
++        IRP_NAME(IRP_MJ_RELEASE_FOR_CC_FLUSH);
++        IRP_NAME(IRP_MJ_FAST_IO_CHECK_IF_POSSIBLE);
++        IRP_NAME(IRP_MJ_NETWORK_QUERY_OPEN);
++        IRP_NAME(IRP_MJ_MDL_READ);
++        IRP_NAME(IRP_MJ_MDL_READ_COMPLETE);
++        IRP_NAME(IRP_MJ_PREPARE_MDL_WRITE);
++        IRP_NAME(IRP_MJ_MDL_WRITE_COMPLETE);
++        IRP_NAME(IRP_MJ_VOLUME_MOUNT);
++        IRP_NAME(IRP_MJ_VOLUME_DISMOUNT);
++#undef IRP_NAME
++        default: return "<Invalid IRP code>";
++    }
++}
+diff --git a/drivers/filters/fltmgr/fltmgr.spec b/drivers/filters/fltmgr/fltmgr.spec
+index eeb6067261d333e8a59361c95237e5e1a6ed9354..c9df31a8d8a601f70a0cb4e700a72b9f3716181f 100644
+--- a/drivers/filters/fltmgr/fltmgr.spec
++++ b/drivers/filters/fltmgr/fltmgr.spec
+@@ -83,3 +83,6 @@
+  169 stdcall FltGetRequestorProcessId(ptr)
+  170 stdcall FltIsOperationSynchronous(ptr)
+  171 stdcall FltIsDirectory(ptr ptr ptr)
++
++# Public diagnostic name only. Operation-status callback @145 remains reserved.
++ 144 stdcall FltGetIrpName(long)

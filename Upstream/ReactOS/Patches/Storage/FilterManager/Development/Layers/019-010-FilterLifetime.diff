@@ -1,0 +1,2100 @@
+Publish a registered minifilter once, admit one start and retire referenced registrations.
+
+ReactOS 4fbbefd614b218afd3f0cbf09aa32998ea3ad7a6. Product-file changes retain
+their upstream notices; new Kundows sources carry MIT notices. See Analysis/Lifecycle.md.
+
+diff --git a/drivers/filters/fltmgr/CMakeLists.txt b/drivers/filters/fltmgr/CMakeLists.txt
+index 3a07ff28215e3f29c9439010025efe1b8558b4b7..921624b0a13d5a2f490a10ef595e9a8bfabc37cb 100644
+--- a/drivers/filters/fltmgr/CMakeLists.txt
++++ b/drivers/filters/fltmgr/CMakeLists.txt
+@@ -17,4 +17,5 @@ list(APPEND SOURCE
+     Registry.c
++    Unload.c
+     Volume.c
+     fltmgr.h)
+ 
+diff --git a/drivers/filters/fltmgr/Context.c b/drivers/filters/fltmgr/Context.c
+index 7e6d03c62cff8c377194e29cabc55a55368a9107..e8d4c45a4d33fae10b634628ee0bf0de4d62456c 100644
+--- a/drivers/filters/fltmgr/Context.c
++++ b/drivers/filters/fltmgr/Context.c
+@@ -17,20 +17,6 @@
+ 
+ /* DATA *********************************************************************/
+ 
+-static
+-BOOLEAN
+-IsContextTypeValid(
+-    _In_ FLT_CONTEXT_TYPE ContextType
+-);
+-
+-static
+-NTSTATUS
+-SetupContextHeader(
+-    _In_ PFLT_FILTER Filter,
+-    _In_ PCFLT_CONTEXT_REGISTRATION ContextPtr,
+-    _Out_ PALLOCATE_CONTEXT_HEADER ContextHeader
+-);
+-
+ /* EXPORTED FUNCTIONS ******************************************************/
+ 
+ 
+@@ -43,130 +29,35 @@ NTSTATUS
+ FltpRegisterContexts(_In_ PFLT_FILTER Filter,
+                      _In_ const FLT_CONTEXT_REGISTRATION *Context)
+ {
+-    PCFLT_CONTEXT_REGISTRATION ContextPtr;
+-    PALLOCATE_CONTEXT_HEADER ContextHeader, Prev;
+-    PVOID Buffer;
+-    ULONG BufferSize = 0;
+-    USHORT i;
+-    NTSTATUS Status;
++    PALLOCATE_CONTEXT_HEADER Headers;
++    SIZE_T i, Count;
++    ULONG Slot;
+ 
+-    /* Loop through all entries in the context registration array */
+-    ContextPtr = Context;
+-    while (ContextPtr)
++    /* Register descriptions, not context objects. There is no instance,
++     * stream or handle to allocate a client context on at registration. */
++    for (Count = 0; Context[Count].ContextType != FLT_CONTEXT_END; Count++)
+     {
+-        /* Bail if we found the terminator */
+-        if (ContextPtr->ContextType == FLT_CONTEXT_END)
+-            break;
+-
+-        /* Make sure we have a valid context  */
+-        if (IsContextTypeValid(ContextPtr->ContextType))
+-        {
+-            /* Each context is backed by a crtl struct. Reserve space for it */
+-            BufferSize += sizeof(STREAM_LIST_CTRL);
+-        }
+-
+-        /* Move to the next entry */
+-        ContextPtr++;
++        FLT_CONTEXT_TYPE Type = Context[Count].ContextType;
++        if (!Type || (Type & (Type - 1)) || !(Type & FLT_ALL_CONTEXTS) ||
++            Context[Count].Reserved1 ||
++            (!Context[Count].ContextAllocateCallback && !Context[Count].PoolTag))
++            return STATUS_FLT_INVALID_CONTEXT_REGISTRATION;
++        if (Count >= MAXULONG_PTR / sizeof(*Headers)) return STATUS_INSUFFICIENT_RESOURCES;
+     }
++    if (!Count) return STATUS_SUCCESS;
+ 
+-    /* Bail if we found no valid registration requests */
+-    if (BufferSize == 0)
+-    {
+-        return STATUS_SUCCESS;
+-    }
+-
+-    /* Allocate the pool that'll hold the context crtl structs */
+-    Buffer = ExAllocatePoolWithTag(NonPagedPool, BufferSize, FM_TAG_CONTEXT_REGISTA);
+-    if (!Buffer) return STATUS_INSUFFICIENT_RESOURCES;
+-
+-    RtlZeroMemory(Buffer, BufferSize);
+-
+-    /* Setup our loop data */
+-    ContextHeader = Buffer;
+-    Prev = NULL;
+-    Status = STATUS_SUCCESS;
+-
+-    for (i = 0; i < MAX_CONTEXT_TYPES; i++)
++    Headers = ExAllocatePoolWithTag(NonPagedPool, Count * sizeof(*Headers), FM_TAG_CONTEXT_REGISTA);
++    if (!Headers) return STATUS_INSUFFICIENT_RESOURCES;
++    for (i = 0; i < Count; i++)
+     {
+-        ContextPtr = (PFLT_CONTEXT_REGISTRATION)Context;
+-        while (ContextPtr)
+-        {
+-            /* We don't support variable sized contents yet */
+-            FLT_ASSERT(ContextPtr->Size != FLT_VARIABLE_SIZED_CONTEXTS);
+-
+-            /* Bail if we found the terminator */
+-            if (ContextPtr->ContextType == FLT_CONTEXT_END)
+-                break;
+-
+-            /* Size and pooltag are only checked when ContextAllocateCallback is null */
+-            if (ContextPtr->ContextAllocateCallback == FALSE && ContextPtr->PoolTag == FALSE)
+-            {
+-                Status = STATUS_FLT_INVALID_CONTEXT_REGISTRATION;
+-                goto Quit;
+-            }
+-
+-            /* Make sure we have a valid context  */
+-            if (IsContextTypeValid(ContextPtr->ContextType))
+-            {
+-                Status = SetupContextHeader(Filter, ContextPtr, ContextHeader);
+-                if (NT_SUCCESS(Status))
+-                {
+-                    if (Prev)
+-                    {
+-                        Prev->Next = ContextHeader;
+-                    }
+-
+-                    Filter->SupportedContexts[i] = ContextHeader;
+-                }
+-            }
+-
+-            Prev = ContextHeader;
+-
+-            /* Move to the next entry */
+-            ContextPtr++;
+-        }
++        for (Slot = 0; (1u << Slot) != Context[i].ContextType; Slot++)
++            NOTHING;
++        ASSERT(Slot < MAX_CONTEXT_TYPES);
++        Headers[i].Filter = Filter;
++        Headers[i].Registration = Context[i];
++        Headers[i].Next = (i + 1 < Count) ? &Headers[i + 1] : NULL;
++        if (!Filter->SupportedContexts[Slot]) Filter->SupportedContexts[Slot] = &Headers[i];
+     }
+-
+-Quit:
+-    if (NT_SUCCESS(Status))
+-    {
+-        Filter->SupportedContextsListHead = Buffer;
+-    }
+-    else
+-    {
+-        ExFreePoolWithTag(Buffer, FM_TAG_CONTEXT_REGISTA);
+-        //FIXME: Cleanup anything that SetupContextHeader may have allocated
+-    }
+-
+-    return Status;
+-}
+-
+-
+-/* PRIVATE FUNCTIONS ******************************************************/
+-
+-static
+-BOOLEAN
+-IsContextTypeValid(_In_ FLT_CONTEXT_TYPE ContextType)
+-{
+-    switch (ContextType)
+-    {
+-    case FLT_VOLUME_CONTEXT:
+-    case FLT_INSTANCE_CONTEXT:
+-    case FLT_FILE_CONTEXT:
+-    case FLT_STREAM_CONTEXT:
+-    case FLT_STREAMHANDLE_CONTEXT:
+-    case FLT_TRANSACTION_CONTEXT:
+-        return TRUE;
+-    }
+-
+-    return FALSE;
+-}
+-
+-static
+-NTSTATUS
+-SetupContextHeader(_In_ PFLT_FILTER Filter,
+-                   _In_ PCFLT_CONTEXT_REGISTRATION ContextPtr,
+-                   _Out_ PALLOCATE_CONTEXT_HEADER ContextHeader)
+-{
+-    return 0;
++    Filter->SupportedContextsListHead = Headers;
++    return STATUS_SUCCESS;
+ }
+diff --git a/drivers/filters/fltmgr/Dispatch.c b/drivers/filters/fltmgr/Dispatch.c
+index b69bbe44b6817964816cc72bde5eeaac34d95d0d..7c4c57eaa30f9a6ecb332a01f6a51e4af5f43afc 100644
+--- a/drivers/filters/fltmgr/Dispatch.c
++++ b/drivers/filters/fltmgr/Dispatch.c
+@@ -133,12 +133,19 @@ HandleLoadUnloadIoctl(_In_ PDEVICE_OBJECT DeviceObject,
+ 
+     FLT_ASSERT(ControlCode == IOCTL_FILTER_LOAD || ControlCode == IOCTL_FILTER_UNLOAD);
+ 
++    /* The Zw calls in the worker run as kernel mode. Enforce the caller's
++     * privilege here, on the synchronous METHOD_BUFFERED request. */
++    if (!SeSinglePrivilegeCheck(RtlConvertLongToLuid(SE_LOAD_DRIVER_PRIVILEGE), Irp->RequestorMode))
++        return STATUS_PRIVILEGE_NOT_HELD;
++
+     /* Make sure the buffer is valid */
+     if (BufferLength < sizeof(FILTER_NAME))
+         return STATUS_INVALID_PARAMETER;
+ 
+     /* Convert the file name buffer into a string */
+     FilterName = (PFILTER_NAME)Irp->AssociatedIrp.SystemBuffer;
++    if (FilterName->Length > BufferLength - FIELD_OFFSET(FILTER_NAME, FilterName))
++        return STATUS_INVALID_PARAMETER;
+     Name.Length = FilterName->Length;
+     Name.MaximumLength = FilterName->Length;
+     Name.Buffer = (PWCH)((PCHAR)FilterName + FIELD_OFFSET(FILTER_NAME, FilterName[0]));
+diff --git a/drivers/filters/fltmgr/Interface.c b/drivers/filters/fltmgr/Interface.c
+index 1eec4521b5b608b63bbd39cb244f0ad5b979baf6..7e88b4dcc88cb972391ea3b9c0441332f1a50ad4 100644
+--- a/drivers/filters/fltmgr/Interface.c
++++ b/drivers/filters/fltmgr/Interface.c
+@@ -29,31 +29,19 @@
+       ((_devObj)->DeviceExtension != NULL))
+ 
+ extern PDEVICE_OBJECT CommsDeviceObject;
+-extern LIST_ENTRY FilterList;
+-extern ERESOURCE FilterListLock;
+-
+ DRIVER_DATA DriverData;
+ 
+-typedef struct _DETACH_DEVICE_WORK_ITEM
+-{
+-    WORK_QUEUE_ITEM WorkItem;
+-    PDEVICE_OBJECT SourceDevice;
+-    PDEVICE_OBJECT TargetDevice;
+-
+-} DETACH_DEVICE_WORK_ITEM, *PDETACH_DEVICE_WORK_ITEM;
+-
+ /* LOCAL FUNCTIONS ****************************************/
+ 
+ static
+ VOID
+-FltpCleanupDeviceObject(_In_ PDEVICE_OBJECT DeviceObject)
++FltpDetachControlDevice(_In_ PDEVICE_OBJECT Source)
+ {
+-    PFLTMGR_DEVICE_EXTENSION DeviceExtension;
+-
+-    DeviceExtension = DeviceObject->DeviceExtension;
+-    if (DeviceExtension)
++    PFLTMGR_DEVICE_EXTENSION Extension = Source->DeviceExtension;
++    if (!InterlockedExchange(&Extension->Detaching, TRUE))
+     {
+-        // cleanup device extension
++        IoDetachDevice(Extension->AttachedToDeviceObject);
++        IoDeleteDevice(Source);
+     }
+ }
+ 
+@@ -64,29 +52,15 @@ FltpAttachDeviceObject(_In_ PDEVICE_OBJECT SourceDevice,
+                        _In_ PDEVICE_OBJECT TargetDevice,
+                        _Out_ PDEVICE_OBJECT *AttachedToDeviceObject)
+ {
+-    NTSTATUS Status;
+-
+     PAGED_CODE();
+ 
+-    /* Before attaching, copy the flags from the device we're going to attach to */
+-    if (FlagOn(SourceDevice->Flags, DO_BUFFERED_IO))
+-    {
+-        SetFlag(TargetDevice->Flags, DO_BUFFERED_IO);
+-    }
+-    if (FlagOn(SourceDevice->Flags, DO_DIRECT_IO))
+-    {
+-        SetFlag(TargetDevice->Flags, DO_DIRECT_IO);
+-    }
+-    if (FlagOn(SourceDevice->Flags, DO_SYSTEM_BOOT_PARTITION))
+-    {
+-        SetFlag(TargetDevice->Characteristics, FILE_DEVICE_SECURE_OPEN);
+-    }
+-
+-    /* Attach this device to the top of the driver stack */
+-    Status = IoAttachDeviceToDeviceStackSafe(SourceDevice,
+-                                             TargetDevice,
+-                                             AttachedToDeviceObject);
+-
++    /* Propagate flags from the top of the target stack onto our DO. */
++    PDEVICE_OBJECT Top = IoGetAttachedDeviceReference(TargetDevice);
++    NTSTATUS Status;
++    SourceDevice->Flags |= Top->Flags & (DO_BUFFERED_IO | DO_DIRECT_IO);
++    SourceDevice->Characteristics |= Top->Characteristics & FILE_DEVICE_SECURE_OPEN;
++    Status = IoAttachDeviceToDeviceStackSafe(SourceDevice, Top, AttachedToDeviceObject);
++    ObDereferenceObject(Top);
+     return Status;
+ }
+ 
+@@ -94,7 +68,7 @@ CODE_SEG("PAGE")
+ static
+ BOOLEAN
+ FltpIsAttachedToDevice(_In_ PDEVICE_OBJECT DeviceObject,
+-                       _In_opt_ PDEVICE_OBJECT *AttachedDeviceObject)
++                       _Out_opt_ PDEVICE_OBJECT *AttachedDeviceObject)
+ {
+     PDEVICE_OBJECT CurrentDeviceObject;
+     PDEVICE_OBJECT NextDeviceObject;
+@@ -140,184 +114,6 @@ FltpIsAttachedToDevice(_In_ PDEVICE_OBJECT DeviceObject,
+     return FALSE;
+ }
+ 
+-CODE_SEG("PAGE")
+-static
+-NTSTATUS
+-FltpEnumerateFileSystemVolumes(_In_ PDEVICE_OBJECT DeviceObject)
+-{
+-    PFLTMGR_DEVICE_EXTENSION NewDeviceExtension;
+-    PDEVICE_OBJECT BaseDeviceObject;
+-    PDEVICE_OBJECT NewDeviceObject;
+-    PDEVICE_OBJECT *DeviceList;
+-    PDEVICE_OBJECT StorageStackDeviceObject;
+-    UNICODE_STRING DeviceName;
+-    ULONG NumDevices;
+-    ULONG i;
+-    NTSTATUS Status;
+-
+-    PAGED_CODE();
+-
+-    /* Get the base device */
+-    BaseDeviceObject = IoGetDeviceAttachmentBaseRef(DeviceObject);
+-
+-    /* get the number of device object linked to the base file system */
+-    Status = IoEnumerateDeviceObjectList(BaseDeviceObject->DriverObject,
+-                                         NULL,
+-                                         0,
+-                                         &NumDevices);
+-    if (Status != STATUS_BUFFER_TOO_SMALL) return Status;
+-
+-    /* Add a few more slots in case the size changed between calls and allocate some memory to hold the pointers */
+-    NumDevices += 4;
+-    DeviceList = ExAllocatePoolWithTag(NonPagedPool,
+-                                       (NumDevices * sizeof(PDEVICE_OBJECT)),
+-                                       FM_TAG_DEV_OBJ_PTRS);
+-    if (DeviceList == NULL) return STATUS_INSUFFICIENT_RESOURCES;
+-
+-    /* Now get all the device objects that this base driver has created */
+-    Status = IoEnumerateDeviceObjectList(BaseDeviceObject->DriverObject,
+-                                         DeviceList,
+-                                         (NumDevices * sizeof(PDEVICE_OBJECT)),
+-                                         &NumDevices);
+-    if (!NT_SUCCESS(Status))
+-    {
+-        ExFreePoolWithTag(DeviceList, FM_TAG_DEV_OBJ_PTRS);
+-        return Status;
+-    }
+-
+-    /* Loop through all the devices looking for ones to attach to */
+-    for (i = 0; i < NumDevices; i++)
+-    {
+-        RtlInitUnicodeString(&DeviceName, NULL);
+-        StorageStackDeviceObject = NULL;
+-        NewDeviceObject = NULL;
+-
+-        /* Ignore the device we passed in, and devices of the wrong type */
+-        if ((DeviceList[i] == BaseDeviceObject) ||
+-            (DeviceList[i]->DeviceType != BaseDeviceObject->DeviceType))
+-        {
+-            goto CleanupAndNext;
+-        }
+-
+-        /* Ignore this device if we're already attached to it */
+-        if (FltpIsAttachedToDevice(DeviceList[i], NULL) == FALSE)
+-        {
+-            goto CleanupAndNext;
+-        }
+-
+-
+-        /*
+-         * If the device has a name, it must be a control device.
+-         * This handles drivers with more then one control device (like FastFat)
+-         */
+-        FltpGetBaseDeviceObjectName(DeviceList[i], &DeviceName);
+-        if (NT_SUCCESS(Status) && DeviceName.Length > 0)
+-        {
+-            goto CleanupAndNext;
+-        }
+-
+-        /*
+-         * Try to get the storage stack (disk) device object associated with
+-         * this file system device object. Ignore the device if we don't have one
+-         */
+-        Status = IoGetDiskDeviceObject(DeviceList[i],
+-                                       &StorageStackDeviceObject);
+-        if (!NT_SUCCESS(Status))
+-        {
+-            goto CleanupAndNext;
+-        }
+-
+-
+-        /*
+-         * TODO: Don't attach to shadow copy volumes,
+-         * ros doesn't have any so it's not an issues yet
+-         */
+-
+-        /*
+-         * We're far enough to be ready to attach, create a device
+-         * object which we'll use to do so
+-         */
+-        Status = IoCreateDevice(DriverData.DriverObject,
+-                                sizeof(FLTMGR_DEVICE_EXTENSION),
+-                                NULL,
+-                                DeviceList[i]->DeviceType,
+-                                0,
+-                                FALSE,
+-                                &NewDeviceObject);
+-        if (!NT_SUCCESS(Status))
+-        {
+-            goto CleanupAndNext;
+-        }
+-
+-        /* Get the device extension for this new object and store our disk object there */
+-        NewDeviceExtension = NewDeviceObject->DeviceExtension;
+-        NewDeviceExtension->StorageStackDeviceObject = StorageStackDeviceObject;
+-
+-        /* Lookup and store the device name for the storage stack */
+-        RtlInitEmptyUnicodeString(&NewDeviceExtension->DeviceName,
+-                                  NewDeviceExtension->DeviceNameBuffer,
+-                                  sizeof(NewDeviceExtension->DeviceNameBuffer));
+-        FltpGetObjectName(StorageStackDeviceObject,
+-                          &NewDeviceExtension->DeviceName);
+-
+-
+-        /* Grab the attach lock before we attempt to attach */
+-        ExAcquireFastMutex(&DriverData.FilterAttachLock);
+-
+-        /* Check again that we aren't already attached. It may have changed since our last check */
+-        if (FltpIsAttachedToDevice(DeviceList[i], NULL) == FALSE)
+-        {
+-            FLT_ASSERT(NewDeviceObject->DriverObject == DriverData.DriverObject);
+-
+-            /* Finally, attach to the volume */
+-            Status = FltpAttachDeviceObject(DeviceList[i],
+-                                            NewDeviceObject,
+-                                            &NewDeviceExtension->AttachedToDeviceObject);
+-            if (NT_SUCCESS(Status))
+-            {
+-                /* Clean the initializing flag so other filters can attach to our device object */
+-                ClearFlag(NewDeviceObject->Flags, DO_DEVICE_INITIALIZING);
+-            }
+-        }
+-        else
+-        {
+-            /* We're already attached. Just cleanup */
+-            Status = STATUS_DEVICE_ALREADY_ATTACHED;
+-        }
+-
+-        ExReleaseFastMutex(&DriverData.FilterAttachLock);
+-
+-CleanupAndNext:
+-
+-        if (!NT_SUCCESS(Status))
+-        {
+-            if (NewDeviceObject)
+-            {
+-                FltpCleanupDeviceObject(NewDeviceObject);
+-                IoDeleteDevice(NewDeviceObject);
+-            }
+-        }
+-
+-        if (StorageStackDeviceObject)
+-        {
+-            /* A ref was added for us when we attached, so we can deref ours now */
+-            ObDereferenceObject(StorageStackDeviceObject);
+-        }
+-
+-        /* Remove the ref which was added by IoEnumerateDeviceObjectList */
+-        ObDereferenceObject(DeviceList[i]);
+-
+-        /* Free the buffer that FltpGetBaseDeviceObjectName added */
+-        FltpFreeUnicodeString(&DeviceName);
+-
+-    }
+-
+-    /* Free the memory we allocated for the list */
+-    ExFreePoolWithTag(DeviceList, FM_TAG_DEV_OBJ_PTRS);
+-
+-    return STATUS_SUCCESS;
+-}
+-
+ CODE_SEG("PAGE")
+ static
+ NTSTATUS
+@@ -326,9 +122,7 @@ FltpAttachToFileSystemDevice(_In_ PDEVICE_OBJECT DeviceObject,
+ {
+     PFLTMGR_DEVICE_EXTENSION DeviceExtension;
+     PDEVICE_OBJECT NewDeviceObject;
+-    WCHAR Buffer[MAX_DEVNAME_LENGTH];
+-    UNICODE_STRING FileSystemDeviceName;
+-    UNICODE_STRING FsRecDeviceName;
++    UNICODE_STRING FsRecDeviceName = RTL_CONSTANT_STRING(L"\\FileSystem\\Fs_Rec");
+     NTSTATUS Status;
+ 
+     PAGED_CODE();
+@@ -341,22 +135,7 @@ FltpAttachToFileSystemDevice(_In_ PDEVICE_OBJECT DeviceObject,
+         return STATUS_SUCCESS;
+     }
+ 
+-    /* Setup the buffer to hold the device name */
+-    RtlInitEmptyUnicodeString(&FileSystemDeviceName,
+-                              Buffer,
+-                              MAX_DEVNAME_LENGTH * sizeof(WCHAR));
+-
+-    /* Get the the name of the file system device */
+-    Status = FltpGetObjectName(DeviceObject->DriverObject, &FileSystemDeviceName);
+-    if (!NT_SUCCESS(Status)) return Status;
+-
+-    DPRINT("Found device %wZ, checking if we need to attach...\n", &FileSystemDeviceName);
+-
+-    /* Build up the name of the file system recognizer device */
+-    RtlInitUnicodeString(&FsRecDeviceName, L"\\FileSystem\\Fs_Rec");
+-
+-    /* We don't attach to recognizer devices, so bail if this is one */
+-    if (RtlCompareUnicodeString(&FileSystemDeviceName, &FsRecDeviceName, TRUE) == 0)
++    if (RtlEqualUnicodeString(&DeviceObject->DriverObject->DriverName, &FsRecDeviceName, TRUE))
+     {
+         return STATUS_SUCCESS;
+     }
+@@ -378,39 +157,23 @@ FltpAttachToFileSystemDevice(_In_ PDEVICE_OBJECT DeviceObject,
+     /* Cast the device extension to something we understand */
+     DeviceExtension = NewDeviceObject->DeviceExtension;
+ 
+-    /* Attach this device to the top of the driver stack and store the DO we attached to in the DE */
+-    Status = FltpAttachDeviceObject(NewDeviceObject,
+-                                    DeviceObject,
+-                                    &DeviceExtension->AttachedToDeviceObject);
+-    if (NT_SUCCESS(Status))
+-    {
+-        DPRINT("Attached to %wZ\n", &FileSystemDeviceName);
+-    }
+-    else
+-    {
+-        DPRINT1("Failed to attach to the driver stack : 0x%X\n", Status);
+-        goto Cleanup;
+-    }
+-
+     /* Setup the unicode string buffer and copy the device name to the device extension */
+     RtlInitEmptyUnicodeString(&DeviceExtension->DeviceName,
+                               DeviceExtension->DeviceNameBuffer,
+                               MAX_DEVNAME_LENGTH * sizeof(WCHAR));
+     RtlCopyUnicodeString(&DeviceExtension->DeviceName, DeviceName);
+ 
+-    /* We're done, remove the initializing flag */
+-    ClearFlag(NewDeviceObject->Flags, DO_DEVICE_INITIALIZING);
+-
+-    /* Look for existing mounted devices for this file system */
+-    Status = FltpEnumerateFileSystemVolumes(DeviceObject);
+-    if (!NT_SUCCESS(Status))
+-    {
+-        DPRINT1("Failed to enumerate file system volumes for this file system : 0x%X\n", Status);
+-        IoDetachDevice(DeviceExtension->AttachedToDeviceObject);
+-    }
+-
+-Cleanup:
+-
++    /* Registration notifications describe control devices, not mounted
++     * volumes. The raw-device replay can encounter an existing attachment. */
++    ExAcquireFastMutex(&DriverData.FilterAttachLock);
++    if (FltpIsAttachedToDevice(DeviceObject, NULL))
++        Status = STATUS_DEVICE_ALREADY_ATTACHED;
++    else
++        Status = FltpAttachDeviceObject(NewDeviceObject, DeviceObject,
++                                        &DeviceExtension->AttachedToDeviceObject);
++    if (NT_SUCCESS(Status))
++        ClearFlag(NewDeviceObject->Flags, DO_DEVICE_INITIALIZING);
++    ExReleaseFastMutex(&DriverData.FilterAttachLock);
+     if (!NT_SUCCESS(Status))
+     {
+         IoDeleteDevice(NewDeviceObject);
+@@ -421,51 +184,18 @@ Cleanup:
+ 
+ CODE_SEG("PAGE")
+ static
+-LONG_PTR
++VOID
+ FltpDetachFromFileSystemDevice(_In_ PDEVICE_OBJECT DeviceObject)
+ {
+-    PDEVICE_OBJECT AttachedDevice, NextDevice;
+-    PFLTMGR_DEVICE_EXTENSION DeviceExtension;
+-    LONG_PTR Count;
++    PDEVICE_OBJECT Source;
+ 
+     PAGED_CODE();
+ 
+-    /* Get the top device in the chain and increment the ref count on it */
+-    AttachedDevice = IoGetAttachedDeviceReference(DeviceObject);
+-
+-    /* Loop all attached devices looking for our file system driver */
+-    while (AttachedDevice->DriverObject != DriverData.DriverObject)
++    if (FltpIsAttachedToDevice(DeviceObject, &Source))
+     {
+-        FLT_ASSERT(AttachedDevice != NULL);
+-
+-        /* Get the next lower device object. This adds a ref on NextDevice */
+-        NextDevice = IoGetLowerDeviceObject(AttachedDevice);
+-
+-        /* Remove the reference we added */
+-        Count = ObDereferenceObject(AttachedDevice);
+-
+-        /* Bail if this is the last one */
+-        if (NextDevice == NULL) return Count;
+-
+-        /* Try the next one */
+-        AttachedDevice = NextDevice;
++        FltpDetachControlDevice(Source);
++        ObDereferenceObject(Source);
+     }
+-
+-
+-    DeviceExtension = AttachedDevice->DeviceExtension;
+-    if (DeviceExtension)
+-    {
+-        //
+-        // FIXME: Put any device extension cleanup code here
+-        //
+-    }
+-
+-    /* Detach the device from the chain and delete the object */
+-    IoDetachDevice(DeviceObject);
+-    IoDeleteDevice(AttachedDevice);
+-
+-    /* Remove the reference we added so the delete can complete */
+-    return ObDereferenceObject(AttachedDevice);
+ }
+ 
+ 
+@@ -477,8 +207,7 @@ FltpPreFsFilterOperation(_In_ PFS_FILTER_CALLBACK_DATA Data,
+                          _Out_ PVOID *CompletionContext)
+ {
+     UNREFERENCED_PARAMETER(Data);
+-    UNREFERENCED_PARAMETER(CompletionContext);
+-    __debugbreak();
++    *CompletionContext = NULL;
+     return STATUS_SUCCESS;
+ }
+ 
+@@ -491,7 +220,6 @@ FltpPostFsFilterOperation(_In_ PFS_FILTER_CALLBACK_DATA Data,
+     UNREFERENCED_PARAMETER(Data);
+     UNREFERENCED_PARAMETER(OperationStatus);
+     UNREFERENCED_PARAMETER(CompletionContext);
+-    __debugbreak();
+ }
+ 
+ NTSTATUS
+@@ -597,6 +325,8 @@ FltpFsControl(_In_ PDEVICE_OBJECT DeviceObject,
+ 
+     PAGED_CODE();
+ 
++    if (DeviceObject == CommsDeviceObject) return FltpMsgDispatch(DeviceObject, Irp);
++
+     /* Check if this is a request for us */
+     if (DeviceObject == DriverData.DeviceObject)
+     {
+@@ -625,6 +355,8 @@ FltpDeviceControl(_In_ PDEVICE_OBJECT DeviceObject,
+     PFLTMGR_DEVICE_EXTENSION DeviceExtension;
+     NTSTATUS Status;
+ 
++    if (DeviceObject == CommsDeviceObject) return FltpMsgDispatch(DeviceObject, Irp);
++
+     /* Check if the request was meant for us */
+     if (DeviceObject == DriverData.DeviceObject)
+     {
+@@ -653,6 +385,12 @@ FltpDeviceControl(_In_ PDEVICE_OBJECT DeviceObject,
+ 
+ /* FASTIO ROUTINES ************************************************/
+ 
++/* FALSE means "not handled", not a completed I/O. Ordinary reads, writes,
++ * control and file queries can be retried by the caller as IRPs. MDL and
++ * compressed paths do not promise that retry: do not originate a chain on
++ * a fast path without its matching completion, or consume an unknown MDL.
++ * Detach is a VOID lifecycle notification, not an optional boolean probe. */
++
+ CODE_SEG("PAGE")
+ BOOLEAN
+ NTAPI
+@@ -675,10 +413,7 @@ FltpFastIoCheckIfPossible(_In_ PFILE_OBJECT FileObject,
+     /* If it doesn't have a device extension, then it's not our device object */
+     if (DeviceObject->DeviceExtension == NULL)
+     {
+-        /* Fail the call */
+-        IoStatus->Status = STATUS_INVALID_DEVICE_REQUEST;
+-        IoStatus->Information = 0;
+-        return TRUE;
++        return FALSE;
+     }
+ 
+     DeviceExtension = DeviceObject->DeviceExtension;
+@@ -689,7 +424,7 @@ FltpFastIoCheckIfPossible(_In_ PFILE_OBJECT FileObject,
+     FastIoDispatch = AttachedDeviceObject->DriverObject->FastIoDispatch;
+ 
+     /* Make sure our FastIo table is valid */
+-    if (FastIoDispatch && FastIoDispatch->FastIoCheckIfPossible)
++    if (VALID_FAST_IO_DISPATCH_HANDLER(FastIoDispatch, FastIoCheckIfPossible))
+     {
+         /* Forward the call onto the device we attached to */
+         return FastIoDispatch->FastIoCheckIfPossible(FileObject,
+@@ -702,8 +437,6 @@ FltpFastIoCheckIfPossible(_In_ PFILE_OBJECT FileObject,
+                                                      AttachedDeviceObject);
+     }
+ 
+-    /* We failed to handle the request, send it down the slow path */
+-    FLT_ASSERT(FALSE);
+     return FALSE;
+ }
+ 
+@@ -742,7 +475,7 @@ FltpFastIoRead(_In_ PFILE_OBJECT FileObject,
+     FastIoDispatch = AttachedDeviceObject->DriverObject->FastIoDispatch;
+ 
+     /* Make sure our FastIo table is valid */
+-    if (FastIoDispatch && FastIoDispatch->FastIoRead)
++    if (VALID_FAST_IO_DISPATCH_HANDLER(FastIoDispatch, FastIoRead))
+     {
+         /* Forward the call onto the device we attached to */
+         return FastIoDispatch->FastIoRead(FileObject,
+@@ -755,8 +488,6 @@ FltpFastIoRead(_In_ PFILE_OBJECT FileObject,
+                                           AttachedDeviceObject);
+     }
+ 
+-    /* We failed to handle the request, send it down the slow path */
+-    FLT_ASSERT(FALSE);
+     return FALSE;
+ }
+ 
+@@ -795,7 +526,7 @@ FltpFastIoWrite(_In_ PFILE_OBJECT FileObject,
+     FastIoDispatch = AttachedDeviceObject->DriverObject->FastIoDispatch;
+ 
+     /* Make sure our FastIo table is valid */
+-    if (FastIoDispatch && FastIoDispatch->FastIoWrite)
++    if (VALID_FAST_IO_DISPATCH_HANDLER(FastIoDispatch, FastIoWrite))
+     {
+         /* Forward the call onto the device we attached to */
+         return FastIoDispatch->FastIoWrite(FileObject,
+@@ -808,8 +539,6 @@ FltpFastIoWrite(_In_ PFILE_OBJECT FileObject,
+                                            AttachedDeviceObject);
+     }
+ 
+-    /* We failed to handle the request, send it down the slow path */
+-    FLT_ASSERT(FALSE);
+     return FALSE;
+ }
+ 
+@@ -845,7 +574,7 @@ FltpFastIoQueryBasicInfo(_In_ PFILE_OBJECT FileObject,
+     FastIoDispatch = AttachedDeviceObject->DriverObject->FastIoDispatch;
+ 
+     /* Make sure our FastIo table is valid */
+-    if (FastIoDispatch && FastIoDispatch->FastIoQueryBasicInfo)
++    if (VALID_FAST_IO_DISPATCH_HANDLER(FastIoDispatch, FastIoQueryBasicInfo))
+     {
+         /* Forward the call onto the device we attached to */
+         return FastIoDispatch->FastIoQueryBasicInfo(FileObject,
+@@ -855,8 +584,6 @@ FltpFastIoQueryBasicInfo(_In_ PFILE_OBJECT FileObject,
+                                                     AttachedDeviceObject);
+     }
+ 
+-    /* We failed to handle the request, send it down the slow path */
+-    FLT_ASSERT(FALSE);
+     return FALSE;
+ }
+ 
+@@ -892,7 +619,7 @@ FltpFastIoQueryStandardInfo(_In_ PFILE_OBJECT FileObject,
+     FastIoDispatch = AttachedDeviceObject->DriverObject->FastIoDispatch;
+ 
+     /* Make sure our FastIo table is valid */
+-    if (FastIoDispatch && FastIoDispatch->FastIoQueryStandardInfo)
++    if (VALID_FAST_IO_DISPATCH_HANDLER(FastIoDispatch, FastIoQueryStandardInfo))
+     {
+         /* Forward the call onto the device we attached to */
+         return FastIoDispatch->FastIoQueryStandardInfo(FileObject,
+@@ -902,8 +629,6 @@ FltpFastIoQueryStandardInfo(_In_ PFILE_OBJECT FileObject,
+                                                        AttachedDeviceObject);
+     }
+ 
+-    /* We failed to handle the request, send it down the slow path */
+-    FLT_ASSERT(FALSE);
+     return FALSE;
+ }
+ 
+@@ -943,7 +668,7 @@ FltpFastIoLock(_In_ PFILE_OBJECT FileObject,
+     FastIoDispatch = AttachedDeviceObject->DriverObject->FastIoDispatch;
+ 
+     /* Make sure our FastIo table is valid */
+-    if (FastIoDispatch && FastIoDispatch->FastIoLock)
++    if (VALID_FAST_IO_DISPATCH_HANDLER(FastIoDispatch, FastIoLock))
+     {
+         /* Forward the call onto the device we attached to */
+         return FastIoDispatch->FastIoLock(FileObject,
+@@ -957,8 +682,6 @@ FltpFastIoLock(_In_ PFILE_OBJECT FileObject,
+                                           AttachedDeviceObject);
+     }
+ 
+-    /* We failed to handle the request, send it down the slow path */
+-    FLT_ASSERT(FALSE);
+     return FALSE;
+ }
+ 
+@@ -996,7 +719,7 @@ FltpFastIoUnlockSingle(_In_ PFILE_OBJECT FileObject,
+     FastIoDispatch = AttachedDeviceObject->DriverObject->FastIoDispatch;
+ 
+     /* Make sure our FastIo table is valid */
+-    if (FastIoDispatch && FastIoDispatch->FastIoUnlockSingle)
++    if (VALID_FAST_IO_DISPATCH_HANDLER(FastIoDispatch, FastIoUnlockSingle))
+     {
+         /* Forward the call onto the device we attached to */
+         return FastIoDispatch->FastIoUnlockSingle(FileObject,
+@@ -1008,8 +731,6 @@ FltpFastIoUnlockSingle(_In_ PFILE_OBJECT FileObject,
+                                                   AttachedDeviceObject);
+     }
+ 
+-    /* We failed to handle the request, send it down the slow path */
+-    FLT_ASSERT(FALSE);
+     return FALSE;
+ }
+ 
+@@ -1045,7 +766,7 @@ FltpFastIoUnlockAll(_In_ PFILE_OBJECT FileObject,
+     FastIoDispatch = AttachedDeviceObject->DriverObject->FastIoDispatch;
+ 
+     /* Make sure our FastIo table is valid */
+-    if (FastIoDispatch && FastIoDispatch->FastIoUnlockAll)
++    if (VALID_FAST_IO_DISPATCH_HANDLER(FastIoDispatch, FastIoUnlockAll))
+     {
+         /* Forward the call onto the device we attached to */
+         return FastIoDispatch->FastIoUnlockAll(FileObject,
+@@ -1054,8 +775,6 @@ FltpFastIoUnlockAll(_In_ PFILE_OBJECT FileObject,
+                                                AttachedDeviceObject);
+     }
+ 
+-    /* We failed to handle the request, send it down the slow path */
+-    FLT_ASSERT(FALSE);
+     return FALSE;
+ }
+ 
+@@ -1091,7 +810,7 @@ FltpFastIoUnlockAllByKey(_In_ PFILE_OBJECT FileObject,
+     FastIoDispatch = AttachedDeviceObject->DriverObject->FastIoDispatch;
+ 
+     /* Make sure our FastIo table is valid */
+-    if (FastIoDispatch && FastIoDispatch->FastIoUnlockAllByKey)
++    if (VALID_FAST_IO_DISPATCH_HANDLER(FastIoDispatch, FastIoUnlockAllByKey))
+     {
+         /* Forward the call onto the device we attached to */
+         return FastIoDispatch->FastIoUnlockAllByKey(FileObject,
+@@ -1101,8 +820,6 @@ FltpFastIoUnlockAllByKey(_In_ PFILE_OBJECT FileObject,
+                                                     AttachedDeviceObject);
+     }
+ 
+-    /* We failed to handle the request, send it down the slow path */
+-    FLT_ASSERT(FALSE);
+     return FALSE;
+ }
+ 
+@@ -1140,7 +857,7 @@ FltpFastIoDeviceControl(_In_ PFILE_OBJECT FileObject,
+     FastIoDispatch = AttachedDeviceObject->DriverObject->FastIoDispatch;
+ 
+     /* Make sure our FastIo table is valid */
+-    if (FastIoDispatch && FastIoDispatch->FastIoDeviceControl)
++    if (VALID_FAST_IO_DISPATCH_HANDLER(FastIoDispatch, FastIoDeviceControl))
+     {
+         /* Forward the call onto the device we attached to */
+         return FastIoDispatch->FastIoDeviceControl(FileObject,
+@@ -1154,69 +871,18 @@ FltpFastIoDeviceControl(_In_ PFILE_OBJECT FileObject,
+                                                    AttachedDeviceObject);
+     }
+ 
+-    /* We failed to handle the request, send it down the slow path */
+-    FLT_ASSERT(FALSE);
+     return FALSE;
+ }
+ 
+-VOID
+-NTAPI
+-FltpFastIoDetachDeviceWorker(_In_ PVOID Parameter)
+-{
+-    PDETACH_DEVICE_WORK_ITEM DetachDeviceWorkItem = Parameter;
+-
+-    /* Run any cleanup routines */
+-    FltpCleanupDeviceObject(DetachDeviceWorkItem->SourceDevice);
+-
+-    /* Detach from the target device */
+-    IoDetachDevice(DetachDeviceWorkItem->TargetDevice);
+-
+-    /* Delete the source */
+-    IoDeleteDevice(DetachDeviceWorkItem->SourceDevice);
+-
+-    /* Free the pool we allocated in FltpFastIoDetachDevice */
+-    ExFreePoolWithTag(DetachDeviceWorkItem, 0x1234);
+-}
+-
+ CODE_SEG("PAGE")
+ VOID
+ NTAPI
+ FltpFastIoDetachDevice(_In_ PDEVICE_OBJECT SourceDevice,
+                      _In_ PDEVICE_OBJECT TargetDevice)
+ {
+-    PDETACH_DEVICE_WORK_ITEM DetachDeviceWorkItem;
+-
+     PAGED_CODE();
+-
+-    /*
+-     * Detaching and deleting devices is a lot of work and takes too long
+-     * to be a worthwhile FastIo candidate, so we defer this call to speed
+-     * it up. There's no return value so we're okay to do this.
+-     */
+-
+-    /* Allocate the work item and it's corresponding data */
+-    DetachDeviceWorkItem = ExAllocatePoolWithTag(NonPagedPool,
+-                                                 sizeof(DETACH_DEVICE_WORK_ITEM),
+-                                                 0x1234);
+-    if (DetachDeviceWorkItem)
+-    {
+-        /* Initialize the work item */
+-        ExInitializeWorkItem(&DetachDeviceWorkItem->WorkItem,
+-                             FltpFastIoDetachDeviceWorker,
+-                             DetachDeviceWorkItem);
+-
+-        /* Queue the work item and return the call */
+-        ExQueueWorkItem(&DetachDeviceWorkItem->WorkItem,
+-                        DelayedWorkQueue);
+-    }
+-    else
+-    {
+-        /* We failed to defer, just cleanup here */
+-        FltpCleanupDeviceObject(SourceDevice);
+-        IoDetachDevice(TargetDevice);
+-        IoDeleteDevice(SourceDevice);
+-    }
+-
++    UNREFERENCED_PARAMETER(TargetDevice);
++    FltpDetachControlDevice(SourceDevice);
+ }
+ 
+ CODE_SEG("PAGE")
+@@ -1251,7 +917,7 @@ FltpFastIoQueryNetworkOpenInfo(_In_ PFILE_OBJECT FileObject,
+     FastIoDispatch = AttachedDeviceObject->DriverObject->FastIoDispatch;
+ 
+     /* Make sure our FastIo table is valid */
+-    if (FastIoDispatch && FastIoDispatch->FastIoQueryNetworkOpenInfo)
++    if (VALID_FAST_IO_DISPATCH_HANDLER(FastIoDispatch, FastIoQueryNetworkOpenInfo))
+     {
+         /* Forward the call onto the device we attached to */
+         return FastIoDispatch->FastIoQueryNetworkOpenInfo(FileObject,
+@@ -1261,8 +927,6 @@ FltpFastIoQueryNetworkOpenInfo(_In_ PFILE_OBJECT FileObject,
+                                                           AttachedDeviceObject);
+     }
+ 
+-    /* We failed to handle the request, send it down the slow path */
+-    FLT_ASSERT(FALSE);
+     return FALSE;
+ }
+ 
+@@ -1300,7 +964,8 @@ FltpFastIoMdlRead(_In_ PFILE_OBJECT FileObject,
+     FastIoDispatch = AttachedDeviceObject->DriverObject->FastIoDispatch;
+ 
+     /* Make sure our FastIo table is valid */
+-    if (FastIoDispatch && FastIoDispatch->MdlRead)
++    if (VALID_FAST_IO_DISPATCH_HANDLER(FastIoDispatch, MdlRead) &&
++        VALID_FAST_IO_DISPATCH_HANDLER(FastIoDispatch, MdlReadComplete))
+     {
+         /* Forward the call onto the device we attached to */
+         return FastIoDispatch->MdlRead(FileObject,
+@@ -1312,8 +977,6 @@ FltpFastIoMdlRead(_In_ PFILE_OBJECT FileObject,
+                                        AttachedDeviceObject);
+     }
+ 
+-    /* We failed to handle the request, send it down the slow path */
+-    FLT_ASSERT(FALSE);
+     return FALSE;
+ }
+ 
+@@ -1346,7 +1009,7 @@ FltpFastIoMdlReadComplete(_In_ PFILE_OBJECT FileObject,
+     FastIoDispatch = AttachedDeviceObject->DriverObject->FastIoDispatch;
+ 
+     /* Make sure our FastIo table is valid */
+-    if (FastIoDispatch && FastIoDispatch->MdlReadComplete)
++    if (VALID_FAST_IO_DISPATCH_HANDLER(FastIoDispatch, MdlReadComplete))
+     {
+         /* Forward the call onto the device we attached to */
+         return FastIoDispatch->MdlReadComplete(FileObject,
+@@ -1354,8 +1017,6 @@ FltpFastIoMdlReadComplete(_In_ PFILE_OBJECT FileObject,
+                                                AttachedDeviceObject);
+     }
+ 
+-    /* We failed to handle the request, send it down the slow path */
+-    FLT_ASSERT(FALSE);
+     return FALSE;
+ }
+ 
+@@ -1393,7 +1054,8 @@ FltpFastIoPrepareMdlWrite(_In_ PFILE_OBJECT FileObject,
+     FastIoDispatch = AttachedDeviceObject->DriverObject->FastIoDispatch;
+ 
+     /* Make sure our FastIo table is valid */
+-    if (FastIoDispatch && FastIoDispatch->PrepareMdlWrite)
++    if (VALID_FAST_IO_DISPATCH_HANDLER(FastIoDispatch, PrepareMdlWrite) &&
++        VALID_FAST_IO_DISPATCH_HANDLER(FastIoDispatch, MdlWriteComplete))
+     {
+         /* Forward the call onto the device we attached to */
+         return FastIoDispatch->PrepareMdlWrite(FileObject,
+@@ -1405,8 +1067,6 @@ FltpFastIoPrepareMdlWrite(_In_ PFILE_OBJECT FileObject,
+                                                AttachedDeviceObject);
+     }
+ 
+-    /* We failed to handle the request, send it down the slow path */
+-    FLT_ASSERT(FALSE);
+     return FALSE;
+ }
+ 
+@@ -1439,7 +1099,7 @@ FltpFastIoMdlWriteComplete(_In_ PFILE_OBJECT FileObject,
+     FastIoDispatch = AttachedDeviceObject->DriverObject->FastIoDispatch;
+ 
+     /* Make sure our FastIo table is valid */
+-    if (FastIoDispatch && FastIoDispatch->MdlWriteComplete)
++    if (VALID_FAST_IO_DISPATCH_HANDLER(FastIoDispatch, MdlWriteComplete))
+     {
+         /* Forward the call onto the device we attached to */
+         return FastIoDispatch->MdlWriteComplete(FileObject,
+@@ -1448,8 +1108,6 @@ FltpFastIoMdlWriteComplete(_In_ PFILE_OBJECT FileObject,
+                                                AttachedDeviceObject);
+     }
+ 
+-    /* We failed to handle the request, send it down the slow path */
+-    FLT_ASSERT(FALSE);
+     return FALSE;
+ }
+ 
+@@ -1488,7 +1146,8 @@ FltpFastIoReadCompressed(_In_ PFILE_OBJECT FileObject,
+     FastIoDispatch = AttachedDeviceObject->DriverObject->FastIoDispatch;
+ 
+     /* Make sure our FastIo table is valid */
+-    if (FastIoDispatch && FastIoDispatch->FastIoReadCompressed)
++    if (VALID_FAST_IO_DISPATCH_HANDLER(FastIoDispatch, FastIoReadCompressed) &&
++        VALID_FAST_IO_DISPATCH_HANDLER(FastIoDispatch, MdlReadCompleteCompressed))
+     {
+         /* Forward the call onto the device we attached to */
+         return FastIoDispatch->FastIoReadCompressed(FileObject,
+@@ -1503,8 +1162,6 @@ FltpFastIoReadCompressed(_In_ PFILE_OBJECT FileObject,
+                                                     AttachedDeviceObject);
+     }
+ 
+-    /* We failed to handle the request, send it down the slow path */
+-    FLT_ASSERT(FALSE);
+     return FALSE;
+ }
+ 
+@@ -1543,7 +1200,8 @@ FltpFastIoWriteCompressed(_In_ PFILE_OBJECT FileObject,
+     FastIoDispatch = AttachedDeviceObject->DriverObject->FastIoDispatch;
+ 
+     /* Make sure our FastIo table is valid */
+-    if (FastIoDispatch && FastIoDispatch->FastIoWriteCompressed)
++    if (VALID_FAST_IO_DISPATCH_HANDLER(FastIoDispatch, FastIoWriteCompressed) &&
++        VALID_FAST_IO_DISPATCH_HANDLER(FastIoDispatch, MdlWriteCompleteCompressed))
+     {
+         /* Forward the call onto the device we attached to */
+         return FastIoDispatch->FastIoWriteCompressed(FileObject,
+@@ -1558,8 +1216,6 @@ FltpFastIoWriteCompressed(_In_ PFILE_OBJECT FileObject,
+                                                      AttachedDeviceObject);
+     }
+ 
+-    /* We failed to handle the request, send it down the slow path */
+-    FLT_ASSERT(FALSE);
+     return FALSE;
+ }
+ 
+@@ -1590,7 +1246,7 @@ FltpFastIoMdlReadCompleteCompressed(_In_ PFILE_OBJECT FileObject,
+     FastIoDispatch = AttachedDeviceObject->DriverObject->FastIoDispatch;
+ 
+     /* Make sure our FastIo table is valid */
+-    if (FastIoDispatch && FastIoDispatch->MdlReadCompleteCompressed)
++    if (VALID_FAST_IO_DISPATCH_HANDLER(FastIoDispatch, MdlReadCompleteCompressed))
+     {
+         /* Forward the call onto the device we attached to */
+         return FastIoDispatch->MdlReadCompleteCompressed(FileObject,
+@@ -1598,8 +1254,6 @@ FltpFastIoMdlReadCompleteCompressed(_In_ PFILE_OBJECT FileObject,
+                                                          AttachedDeviceObject);
+     }
+ 
+-    /* We failed to handle the request, send it down the slow path */
+-    FLT_ASSERT(FALSE);
+     return FALSE;
+ }
+ 
+@@ -1631,7 +1285,7 @@ FltpFastIoMdlWriteCompleteCompressed(_In_ PFILE_OBJECT FileObject,
+     FastIoDispatch = AttachedDeviceObject->DriverObject->FastIoDispatch;
+ 
+     /* Make sure our FastIo table is valid */
+-    if (FastIoDispatch && FastIoDispatch->MdlWriteCompleteCompressed)
++    if (VALID_FAST_IO_DISPATCH_HANDLER(FastIoDispatch, MdlWriteCompleteCompressed))
+     {
+         /* Forward the call onto the device we attached to */
+         return FastIoDispatch->MdlWriteCompleteCompressed(FileObject,
+@@ -1640,8 +1294,6 @@ FltpFastIoMdlWriteCompleteCompressed(_In_ PFILE_OBJECT FileObject,
+                                                           AttachedDeviceObject);
+     }
+ 
+-    /* We failed to handle the request, send it down the slow path */
+-    FLT_ASSERT(FALSE);
+     return FALSE;
+ }
+ 
+@@ -1673,10 +1325,12 @@ FltpFastIoQueryOpen(_Inout_ PIRP Irp,
+     FastIoDispatch = AttachedDeviceObject->DriverObject->FastIoDispatch;
+ 
+     /* Make sure our FastIo table is valid */
+-    if (FastIoDispatch && FastIoDispatch->FastIoQueryOpen)
++    if (VALID_FAST_IO_DISPATCH_HANDLER(FastIoDispatch, FastIoQueryOpen))
+     {
+         PIO_STACK_LOCATION StackPtr = IoGetCurrentIrpStackLocation(Irp);
+ 
++        PDEVICE_OBJECT SavedDevice = StackPtr->DeviceObject;
++
+         /* Update the stack to contain the correct device for the next filter */
+         StackPtr->DeviceObject = AttachedDeviceObject;
+ 
+@@ -1686,12 +1340,10 @@ FltpFastIoQueryOpen(_Inout_ PIRP Irp,
+                                                   AttachedDeviceObject);
+ 
+         /* Restore the DeviceObject as we found it */
+-        StackPtr->DeviceObject = DeviceObject;
++        StackPtr->DeviceObject = SavedDevice;
+         return Success;
+     }
+ 
+-    /* We failed to handle the request, send it down the slow path */
+-    FLT_ASSERT(FALSE);
+     return FALSE;
+ }
+ 
+@@ -1709,24 +1361,19 @@ FltpFsNotification(_In_ PDEVICE_OBJECT DeviceObject,
+ 
+     PAGED_CODE();
+ 
+-    /* Set an empty string */
++    if (!FsActive)
++    {
++        FltpDetachFromFileSystemDevice(DeviceObject);
++        return;
++    }
++
+     RtlInitUnicodeString(&DeviceName, NULL);
+ 
+     /* Get the name of the lowest device object on the stack */
+     Status = FltpGetBaseDeviceObjectName(DeviceObject, &DeviceName);
+     if (NT_SUCCESS(Status))
+     {
+-        /* Check if it's attaching or detaching */
+-        if (FsActive)
+-        {
+-            /* Run the attach routine */
+-            FltpAttachToFileSystemDevice(DeviceObject, &DeviceName);
+-        }
+-        else
+-        {
+-            /* Run the detach routine */
+-            FltpDetachFromFileSystemDevice(DeviceObject);
+-        }
++        FltpAttachToFileSystemDevice(DeviceObject, &DeviceName);
+ 
+         /* Free the buffer which FltpGetBaseDeviceObjectName allocated */
+         FltpFreeUnicodeString(&DeviceName);
+@@ -1739,7 +1386,7 @@ NTSTATUS
+ SetupDispatchAndCallbacksTables(_In_ PDRIVER_OBJECT DriverObject)
+ {
+     PFAST_IO_DISPATCH FastIoDispatch;
+-    FS_FILTER_CALLBACKS Callbacks;
++    FS_FILTER_CALLBACKS Callbacks = {0};
+     ULONG i;
+ 
+     /* Plug all the IRPs */
+@@ -1817,10 +1464,12 @@ DriverEntry(_In_ PDRIVER_OBJECT DriverObject,
+ {
+     UNICODE_STRING DeviceName = RTL_CONSTANT_STRING(L"\\FileSystem\\Filters\\"DRIVER_NAME);
+     PDEVICE_OBJECT RawDeviceObject;
+-    PDEVICE_OBJECT DeviceObject;
++    PDEVICE_OBJECT DeviceObject = NULL;
+     PFILE_OBJECT RawFileObject;
+     UNICODE_STRING ObjectName;
+-    UNICODE_STRING SymLink;
++    UNICODE_STRING SymLink = RTL_CONSTANT_STRING(L"\\??\\"DRIVER_NAME);
++    BOOLEAN LinkCreated = FALSE;
++    BOOLEAN CommsCreated = FALSE;
+ 
+     NTSTATUS Status;
+ 
+@@ -1833,11 +1482,17 @@ DriverEntry(_In_ PDRIVER_OBJECT DriverObject,
+     DriverData.ServiceKey.Buffer = (PWCHAR)ExAllocatePoolWithTag(NonPagedPool,
+                                                                  RegistryPath->MaximumLength,
+                                                                  FM_TAG_REGISTRY_DATA);
+-    if (!DriverData.ServiceKey.Buffer) return STATUS_INSUFFICIENT_RESOURCES;
++    if (!DriverData.ServiceKey.Buffer)
++    {
++        Status = STATUS_INSUFFICIENT_RESOURCES;
++        goto ClearData;
++    }
+     RtlCopyUnicodeString(&DriverData.ServiceKey, RegistryPath);
+ 
+     /* Do some initialization */
+     ExInitializeFastMutex(&DriverData.FilterAttachLock);
++    Status = FltpInitializeFilterList();
++    if (!NT_SUCCESS(Status)) goto FreeServiceKey;
+ 
+     /* Create the main filter manager device object */
+     Status = IoCreateDevice(DriverObject,
+@@ -1857,9 +1512,9 @@ DriverEntry(_In_ PDRIVER_OBJECT DriverObject,
+     DriverData.DeviceObject = DeviceObject;
+ 
+     /* Generate the symbolic link name */
+-    RtlInitUnicodeString(&SymLink, L"\\??\\"DRIVER_NAME);
+     Status = IoCreateSymbolicLink(&SymLink, &DeviceName);
+     if (!NT_SUCCESS(Status)) goto Cleanup;
++    LinkCreated = TRUE;
+ 
+     /* Create the callbacks for the dispatch table, FastIo and FS callbacks */
+     Status = SetupDispatchAndCallbacksTables(DriverObject);
+@@ -1868,14 +1523,11 @@ DriverEntry(_In_ PDRIVER_OBJECT DriverObject,
+     /* Initialize the comms objects */
+     Status = FltpSetupCommunicationObjects(DriverObject);
+     if (!NT_SUCCESS(Status)) goto Cleanup;
++    CommsCreated = TRUE;
+ 
+     /* Register for notifications when a new file system is loaded. This also enumerates any existing file systems */
+     Status = IoRegisterFsRegistrationChange(DriverObject, FltpFsNotification);
+-    FLT_ASSERT(Status != STATUS_DEVICE_ALREADY_ATTACHED); // Windows checks for this, I'm not sure how it can happen. Needs investigation??
+-    if (!NT_SUCCESS(Status))  goto Cleanup;
+-
+-    InitializeListHead(&FilterList);
+-    ExInitializeResourceLite(&FilterListLock);
++    if (!NT_SUCCESS(Status)) goto Cleanup;
+ 
+     /* IoRegisterFsRegistrationChange isn't notified about the raw  file systems, so we attach to them manually */
+     RtlInitUnicodeString(&ObjectName, L"\\Device\\RawDisk");
+@@ -1902,26 +1554,22 @@ DriverEntry(_In_ PDRIVER_OBJECT DriverObject,
+ 
+     /* We're done, clear the initializing flag */
+     ClearFlag(DeviceObject->Flags, DO_DEVICE_INITIALIZING);
+-    Status = STATUS_SUCCESS;
++    FltpEnableRegistration();
++    return STATUS_SUCCESS;
+ 
+ Cleanup:
+-
+-    if (!NT_SUCCESS(Status))
+-    {
+-        if (DriverData.FastIoDispatch)
+-        {
+-            DriverObject->FastIoDispatch = NULL;
+-            ExFreePoolWithTag(DriverData.FastIoDispatch, FM_TAG_DISPATCH_TABLE);
+-        }
+-
+-        IoDeleteSymbolicLink(&SymLink);
+-
+-        if (DeviceObject)
+-            IoDeleteDevice(DeviceObject);
+-
+-        if (DriverData.ServiceKey.Buffer)
+-            ExFreePoolWithTag(DriverData.ServiceKey.Buffer, FM_TAG_REGISTRY_DATA);
+-    }
+-
++    if (CommsCreated) FltpDeleteCommunicationObjects();
++    if (DriverData.FastIoDispatch)
++    {
++        DriverObject->FastIoDispatch = NULL;
++        ExFreePoolWithTag(DriverData.FastIoDispatch, FM_TAG_DISPATCH_TABLE);
++    }
++    if (LinkCreated) IoDeleteSymbolicLink(&SymLink);
++    if (DeviceObject) IoDeleteDevice(DeviceObject);
++    FltpDeleteFilterList();
++FreeServiceKey:
++    ExFreePoolWithTag(DriverData.ServiceKey.Buffer, FM_TAG_REGISTRY_DATA);
++ClearData:
++    RtlZeroMemory(&DriverData, sizeof(DriverData));
+     return Status;
+ }
+diff --git a/drivers/filters/fltmgr/Messaging.c b/drivers/filters/fltmgr/Messaging.c
+index 8b1c33eeb330e91ab24db8e591dca4f098caf01e..a580df16a24fc54b4989f64ac461e5566bb41801 100644
+--- a/drivers/filters/fltmgr/Messaging.c
++++ b/drivers/filters/fltmgr/Messaging.c
+@@ -23,6 +23,11 @@ PDEVICE_OBJECT CommsDeviceObject;
+ 
+ POBJECT_TYPE ServerPortObjectType;
+ POBJECT_TYPE ClientPortObjectType;
++static KMUTEX PortTypeLock;
++static LONG PortTypesReady;
++static UNICODE_STRING CommsLink = RTL_CONSTANT_STRING(L"\\DosDevices\\FltMgrMsg");
++
++static NTSTATUS FltpEnsurePortTypes(VOID);
+ 
+ static
+ BOOLEAN
+@@ -99,6 +104,13 @@ FltCreateCommunicationPort(_In_ PFLT_FILTER Filter,
+         return Status;
+     }
+ 
++    Status = FltpEnsurePortTypes();
++    if (!NT_SUCCESS(Status))
++    {
++        FltObjectDereference(Filter);
++        return Status;
++    }
++
+     /* Create the server port object for this filter */
+     Status = ObCreateObject(KernelMode,
+                             ServerPortObjectType,
+@@ -373,11 +385,15 @@ FltpClientPortDelete(PVOID Object)
+ }
+ 
+ 
+-NTSTATUS
+-FltpSetupCommunicationObjects(_In_ PDRIVER_OBJECT DriverObject)
++/* ObCreateObjectType publishes permanent types. They are not ordinary owned
++ * object references with a symmetric unregister DDI. Create them only for
++ * a real server port, after the manager has committed. The manager has no
++ * DriverUnload and owns successful types for its lifetime. On partial success
++ * keep the first type and retry only the missing one. */
++static NTSTATUS
++FltpEnsurePortTypes(VOID)
+ {
+     OBJECT_TYPE_INITIALIZER ObjectTypeInitializer;
+-    UNICODE_STRING SymLinkName;
+     UNICODE_STRING Name;
+     NTSTATUS Status;
+ 
+@@ -389,36 +405,52 @@ FltpSetupCommunicationObjects(_In_ PDRIVER_OBJECT DriverObject)
+         FLT_PORT_ALL_ACCESS
+     };
+ 
+-    /* Create the server comms object type */
+-    RtlZeroMemory(&ObjectTypeInitializer, sizeof(OBJECT_TYPE_INITIALIZER));
+-    RtlInitUnicodeString(&Name, L"FilterConnectionPort");
+-    ObjectTypeInitializer.Length = sizeof(OBJECT_TYPE_INITIALIZER);
+-    ObjectTypeInitializer.InvalidAttributes = OBJ_OPENLINK;
+-    ObjectTypeInitializer.GenericMapping = Mapping;
+-    ObjectTypeInitializer.PoolType = NonPagedPool;
+-    ObjectTypeInitializer.DefaultNonPagedPoolCharge = sizeof(FLT_SERVER_PORT_OBJECT);
+-    ObjectTypeInitializer.ValidAccessMask = GENERIC_ALL;
+-    ObjectTypeInitializer.CloseProcedure = FltpServerPortClose;
+-    ObjectTypeInitializer.DeleteProcedure = FltpServerPortDelete;
+-    Status = ObCreateObjectType(&Name, &ObjectTypeInitializer, NULL, &ServerPortObjectType);
+-    if (!NT_SUCCESS(Status)) return Status;
+-
+-    /* Create the client comms object type */
+-    RtlZeroMemory(&ObjectTypeInitializer, sizeof(OBJECT_TYPE_INITIALIZER));
+-    RtlInitUnicodeString(&Name, L"FilterCommunicationPort");
+-    ObjectTypeInitializer.Length = sizeof(OBJECT_TYPE_INITIALIZER);
+-    ObjectTypeInitializer.InvalidAttributes = OBJ_OPENLINK;
+-    ObjectTypeInitializer.GenericMapping = Mapping;
+-    ObjectTypeInitializer.PoolType = NonPagedPool;
+-    ObjectTypeInitializer.DefaultNonPagedPoolCharge = sizeof(FLT_PORT_OBJECT);
+-    ObjectTypeInitializer.ValidAccessMask = GENERIC_ALL;
+-    ObjectTypeInitializer.CloseProcedure = FltpClientPortClose;
+-    ObjectTypeInitializer.DeleteProcedure = FltpClientPortDelete;
+-    Status = ObCreateObjectType(&Name, &ObjectTypeInitializer, NULL, &ClientPortObjectType);
+-    if (!NT_SUCCESS(Status))
+-    {
+-        goto Quit;
++    KeWaitForSingleObject(&PortTypeLock, Executive, KernelMode, FALSE, NULL);
++    if (!ServerPortObjectType)
++    {
++        /* Create the server comms object type */
++        RtlZeroMemory(&ObjectTypeInitializer, sizeof(OBJECT_TYPE_INITIALIZER));
++        RtlInitUnicodeString(&Name, L"FilterConnectionPort");
++        ObjectTypeInitializer.Length = sizeof(OBJECT_TYPE_INITIALIZER);
++        ObjectTypeInitializer.InvalidAttributes = OBJ_OPENLINK;
++        ObjectTypeInitializer.GenericMapping = Mapping;
++        ObjectTypeInitializer.PoolType = NonPagedPool;
++        ObjectTypeInitializer.DefaultNonPagedPoolCharge = sizeof(FLT_SERVER_PORT_OBJECT);
++        ObjectTypeInitializer.ValidAccessMask = GENERIC_ALL;
++        ObjectTypeInitializer.CloseProcedure = FltpServerPortClose;
++        ObjectTypeInitializer.DeleteProcedure = FltpServerPortDelete;
++        Status = ObCreateObjectType(&Name, &ObjectTypeInitializer, NULL, &ServerPortObjectType);
++        if (!NT_SUCCESS(Status)) goto Done;
++    }
++
++    if (!ClientPortObjectType)
++    {
++        /* Create the client comms object type */
++        RtlZeroMemory(&ObjectTypeInitializer, sizeof(OBJECT_TYPE_INITIALIZER));
++        RtlInitUnicodeString(&Name, L"FilterCommunicationPort");
++        ObjectTypeInitializer.Length = sizeof(OBJECT_TYPE_INITIALIZER);
++        ObjectTypeInitializer.InvalidAttributes = OBJ_OPENLINK;
++        ObjectTypeInitializer.GenericMapping = Mapping;
++        ObjectTypeInitializer.PoolType = NonPagedPool;
++        ObjectTypeInitializer.DefaultNonPagedPoolCharge = sizeof(FLT_PORT_OBJECT);
++        ObjectTypeInitializer.ValidAccessMask = GENERIC_ALL;
++        ObjectTypeInitializer.CloseProcedure = FltpClientPortClose;
++        ObjectTypeInitializer.DeleteProcedure = FltpClientPortDelete;
++        Status = ObCreateObjectType(&Name, &ObjectTypeInitializer, NULL, &ClientPortObjectType);
++        if (!NT_SUCCESS(Status)) goto Done;
+     }
++    InterlockedExchange(&PortTypesReady, TRUE);
++    Status = STATUS_SUCCESS;
++Done:
++    KeReleaseMutex(&PortTypeLock, FALSE);
++    return Status;
++}
++
++NTSTATUS
++FltpSetupCommunicationObjects(_In_ PDRIVER_OBJECT DriverObject)
++{
++    NTSTATUS Status;
++    KeInitializeMutex(&PortTypeLock, 0);
+ 
+     /* Create the device object */
+     Status = IoCreateDevice(DriverObject,
+@@ -431,37 +463,25 @@ FltpSetupCommunicationObjects(_In_ PDRIVER_OBJECT DriverObject)
+     if (NT_SUCCESS(Status))
+     {
+         /* Setup a symbolic link for the device */
+-        RtlInitUnicodeString(&SymLinkName, L"\\DosDevices\\FltMgrMsg");
+-        Status = IoCreateSymbolicLink(&SymLinkName, &CommsDeviceName);
+-    }
+-
+-Quit:
+-    if (!NT_SUCCESS(Status))
+-    {
+-        /* Something went wrong, undo */
+-        if (CommsDeviceObject)
++        Status = IoCreateSymbolicLink(&CommsLink, &CommsDeviceName);
++        if (!NT_SUCCESS(Status))
+         {
+             IoDeleteDevice(CommsDeviceObject);
+             CommsDeviceObject = NULL;
+         }
+-        if (ClientPortObjectType)
+-        {
+-            ObMakeTemporaryObject(ClientPortObjectType);
+-            ObDereferenceObject(ClientPortObjectType);
+-            ClientPortObjectType = NULL;
+-        }
+-
+-        if (ServerPortObjectType)
+-        {
+-            ObMakeTemporaryObject(ServerPortObjectType);
+-            ObDereferenceObject(ServerPortObjectType);
+-            ServerPortObjectType = NULL;
+-        }
+     }
+ 
+     return Status;
+ }
+ 
++VOID
++FltpDeleteCommunicationObjects(VOID)
++{
++    IoDeleteSymbolicLink(&CommsLink);
++    IoDeleteDevice(CommsDeviceObject);
++    CommsDeviceObject = NULL;
++}
++
+ /* CSQ IRP CALLBACKS *******************************************************/
+ 
+ 
+@@ -627,6 +647,10 @@ CreateClientPort(_In_ PFILE_OBJECT FileObject,
+     LONG NumConns;
+     NTSTATUS Status;
+ 
++    /* No server port can exist before both types have been published. */
++    if (!InterlockedCompareExchange(&PortTypesReady, 0, 0))
++        return STATUS_OBJECT_NAME_NOT_FOUND;
++
+     /* We received the buffer via FilterConnectCommunicationPort, cast it back to its original form */
+     FilterPortData = Irp->AssociatedIrp.SystemBuffer;
+ 
+diff --git a/drivers/filters/fltmgr/Object.c b/drivers/filters/fltmgr/Object.c
+index db32f48e578fe6c75a44639e55c3ddf4187659b3..a2cdfb0a208112f61bb712659ef79c255afab672 100644
+--- a/drivers/filters/fltmgr/Object.c
++++ b/drivers/filters/fltmgr/Object.c
+@@ -45,6 +45,11 @@ FltObjectReference(_Inout_ PVOID Object)
+         return STATUS_FLT_DELETING_OBJECT;
+     }
+ 
++    if (FlagOn(((PFLT_OBJECT)Object)->Flags, FLT_OBFL_DRAINING))
++    {
++        FltObjectDereference(Object);
++        return STATUS_FLT_DELETING_OBJECT;
++    }
+     return STATUS_SUCCESS;
+ }
+ 
+@@ -227,20 +232,6 @@ FltpExReleaseRundownProtection(_Inout_ PEX_RUNDOWN_REF RundownRef)
+     return TRUE;
+ }
+ 
+-BOOLEAN
+-FltpExRundownCompleted(_Inout_ PEX_RUNDOWN_REF RundownRef)
+-{
+-    return _InterlockedExchange((PLONG)RundownRef, 1);
+-}
+-
+-NTSTATUS
+-NTAPI
+-FltpObjectRundownWait(_Inout_ PEX_RUNDOWN_REF RundownRef)
+-{
+-    //return FltpExWaitForRundownProtectionRelease(RundownRef);
+-    return 0;
+-}
+-
+ NTSTATUS
+ FltpGetBaseDeviceObjectName(_In_ PDEVICE_OBJECT DeviceObject,
+                             _Inout_ PUNICODE_STRING ObjectName)
+@@ -321,22 +312,18 @@ FltpGetObjectName(_In_ PVOID Object,
+ ULONG
+ FltpObjectPointerReference(_In_ PFLT_OBJECT Object)
+ {
+-    PULONG Result;
+-
+-    /* Store the old count and increment */
+-    Result = &Object->PointerCount;
+-    InterlockedIncrementSizeT(&Object->PointerCount);
+-
+-    /* Return the initial value */
+-    return *Result;
++    return InterlockedIncrement((PLONG)&Object->PointerCount);
+ }
+ 
+ VOID
+ FltpObjectPointerDereference(_In_ PFLT_OBJECT Object)
+ {
+-    if (InterlockedDecrementSizeT(&Object->PointerCount) == 0)
++    if (InterlockedDecrement((PLONG)&Object->PointerCount) == 0)
+     {
+-        // Cleanup
+-        FLT_ASSERT(FALSE);
++        /* The registration owner only drops its allocation reference after
++         * rundown. A port delete or the unload trampoline can be last. */
++        FLT_ASSERT(FlagOn(Object->Flags, FLT_OBFL_TYPE_FILTER));
++        FLT_ASSERT(FlagOn(Object->Flags, FLT_OBFL_DRAINING));
++        ExFreePoolWithTag(Object, FM_TAG_FILTER);
+     }
+ }
+diff --git a/drivers/filters/fltmgr/Registry.c b/drivers/filters/fltmgr/Registry.c
+index 2470d7044291d2bca6cfdfed07ef7fcdc170982b..8b044bc2896000fe7bca8e28e738a2d2c6386f5f 100644
+--- a/drivers/filters/fltmgr/Registry.c
++++ b/drivers/filters/fltmgr/Registry.c
+@@ -35,22 +35,26 @@ FltpOpenFilterServicesKey(
+     UNICODE_STRING ServicesKey;
+     UNICODE_STRING Path;
+     WCHAR Buffer[REG_PATH_LENGTH];
++    NTSTATUS Status;
+ 
+     /* Setup a local buffer to hold the services key path */
+     Path.Length = 0;
+-    Path.MaximumLength = REG_PATH_LENGTH;
++    Path.MaximumLength = sizeof(Buffer);
+     Path.Buffer = Buffer;
+ 
+     /* Build up the serices key name */
+     RtlInitUnicodeString(&ServicesKey, REG_SERVICES_KEY);
+     RtlCopyUnicodeString(&Path, &ServicesKey);
+-    RtlAppendUnicodeStringToString(&Path, &Filter->Name);
++    Status = RtlAppendUnicodeStringToString(&Path, &Filter->Name);
++    if (!NT_SUCCESS(Status)) return Status;
+ 
+     if (SubKey)
+     {
+         /* Tag on any child key */
+-        RtlAppendUnicodeToString(&Path, L"\\");
+-        RtlAppendUnicodeStringToString(&Path, SubKey);
++        Status = RtlAppendUnicodeToString(&Path, L"\\");
++        if (!NT_SUCCESS(Status)) return Status;
++        Status = RtlAppendUnicodeStringToString(&Path, SubKey);
++        if (!NT_SUCCESS(Status)) return Status;
+     }
+ 
+     InitializeObjectAttributes(&ObjectAttributes,
+@@ -78,6 +82,7 @@ FltpReadRegistryValue(_In_ HANDLE KeyHandle,
+     PAGED_CODE();
+ 
+     /* Get the size of the buffer required to hold the string */
++    if (BytesRequired) *BytesRequired = 0;
+     Status = ZwQueryValueKey(KeyHandle,
+                              ValueName,
+                              KeyValuePartialInformation,
+diff --git a/drivers/filters/fltmgr/Unload.c b/drivers/filters/fltmgr/Unload.c
+new file mode 100644
+index 0000000000000000000000000000000000000000..c5ad3fa45655403b299e201cb0739a5bb1151cba
+--- /dev/null
++++ b/drivers/filters/fltmgr/Unload.c
+@@ -0,0 +1,403 @@
++/*
++ * Copyright (c) 2026 Kundows contributors
++ * SPDX-License-Identifier: MIT
++ *
++ * Permission is hereby granted, free of charge, to any person obtaining a copy
++ * of this software and associated documentation files (the "Software"), to deal
++ * in the Software without restriction, including without limitation the rights
++ * to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
++ * copies of the Software, and to permit persons to whom the Software is
++ * furnished to do so, subject to the following conditions:
++ *
++ * The above copyright notice and this permission notice shall be included in all
++ * copies or substantial portions of the Software.
++ *
++ * THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
++ * IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
++ * FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
++ * AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
++ * LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
++ * OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
++ * SOFTWARE.
++ */
++
++#include "fltmgr.h"
++#include "fltmgrint.h"
++#include <ndk/iotypes.h>
++
++typedef NTSTATUS (NTAPI *PFLTP_NOTIFY_UNLOAD)(PDRIVER_OBJECT, PVOID);
++typedef NTSTATUS (NTAPI *PFLTP_UNLOAD_DEMAND_FS)(PDRIVER_OBJECT, PFLTP_NOTIFY_UNLOAD, PVOID);
++typedef BOOLEAN (NTAPI *PFLTP_ADMIT_DEVICES)(PDRIVER_OBJECT);
++
++/* The extension lives with the driver, including across self-unregister.
++ * The first word is a selector, NOT a client callback. Once published it
++ * lives until driver deletion, even if this registration fails. It selects
++ * the committed policy under FilterListLock or returns an error. */
++typedef struct _FLTP_UNLOAD_STATE
++{
++    PFLTP_NOTIFY_UNLOAD Select;
++    PFLT_FILTER Filter;
++    PETHREAD Caller;
++    BOOLEAN ImageRetired;
++} FLTP_UNLOAD_STATE, *PFLTP_UNLOAD_STATE;
++C_ASSERT(FIELD_OFFSET(FLTP_UNLOAD_STATE, Select) == 0);
++
++#ifdef IOP_FILTER_STOP_KEY
++#define FltpUnloadKey(Driver) IOP_FILTER_STOP_KEY(Driver)
++#else
++/* 010 built alone: no 020 service selector. Keep a manager-owned key. */
++static CHAR NativeUnloadKey;
++#define FltpUnloadKey(Driver) (&NativeUnloadKey)
++#endif
++static DRIVER_UNLOAD FltpMiniFilterDriverUnload;
++static NTSTATUS NTAPI FltpMandatoryUnload(PDRIVER_OBJECT, PVOID);
++
++/* Unlinked registrations still open to unregister admission. Both this list
++ * and the public list are protected by FilterListLock. */
++static LIST_ENTRY UnregisteringFilters = {&UnregisteringFilters, &UnregisteringFilters};
++
++static VOID LockList(VOID)
++{
++    KeEnterCriticalRegion();
++    ExAcquireResourceExclusiveLite(&FilterListLock, TRUE);
++}
++
++static VOID UnlockList(VOID)
++{
++    ExReleaseResourceLite(&FilterListLock);
++    KeLeaveCriticalRegion();
++}
++
++NTSTATUS
++FltpInstallUnload(_In_ PFLT_FILTER Filter, _In_ FLT_REGISTRATION_FLAGS Flags)
++{
++    PDRIVER_OBJECT Driver = Filter->DriverObject;
++    PFLTP_UNLOAD_STATE State;
++    PDRIVER_UNLOAD Routine;
++    NTSTATUS Status;
++
++    State = IoGetDriverObjectExtension(Driver, FltpUnloadKey(Driver));
++    if (!State)
++    {
++        Status = IoAllocateDriverObjectExtension(Driver, FltpUnloadKey(Driver), sizeof(*State), (PVOID*)&State);
++        if (!NT_SUCCESS(Status)) return Status;
++        InterlockedExchangePointer((PVOID volatile *)&State->Select, FltpMandatoryUnload);
++    }
++    /* A claimant that missed Select has already set its bit. A later one
++     * must enter this lock to select a committed policy. No tentative write
++     * to DriverUnload (including NULL) and no second, fallible commit. */
++    if (State->Filter || State->Caller || State->ImageRetired ||
++        (InterlockedOr((PLONG)&Driver->Flags, 0) & DRVO_UNLOAD_INVOKED))
++        return STATUS_FLT_DELETING_OBJECT;
++    Routine = (Filter->FilterUnload && !(Flags & FLTFL_REGISTRATION_DO_NOT_SUPPORT_SERVICE_STOP)) ?
++              FltpMiniFilterDriverUnload : NULL;
++    /* No failure past this point. The handle and list link are filled before
++     * releasing this same lock to either a reader or a selected bridge. */
++    KeInitializeEvent(&Filter->UnloadIdle, NotificationEvent, TRUE);
++    Filter->OldDriverUnload = (PFLT_FILTER_UNLOAD_CALLBACK)Driver->DriverUnload;
++    State->Filter = Filter;
++    InterlockedExchangePointer((PVOID volatile *)&Driver->DriverUnload, Routine);
++    return STATUS_SUCCESS;
++}
++
++static PFLT_FILTER
++FindUnregisterFilter(_In_ PLIST_ENTRY Head, _In_ PFLT_FILTER Handle)
++{
++    PLIST_ENTRY Link;
++
++    for (Link = Head->Flink; Link != Head; Link = Link->Flink)
++    {
++        PFLT_FILTER Entry = CONTAINING_RECORD(Link, FLT_FILTER, Base.PrimaryLink);
++        if (Entry == Handle) return Entry;
++    }
++    return NULL;
++}
++
++/* The caller holds FilterListLock and still owns an allocation reference. */
++static VOID
++CloseUnregisterAdmission(_In_ PFLT_FILTER Filter)
++{
++    ASSERT(FlagOn(Filter->Base.Flags, FLT_OBFL_DRAINING));
++    ASSERT(!IsListEmpty(&Filter->Base.PrimaryLink));
++    RemoveEntryList(&Filter->Base.PrimaryLink);
++    InitializeListHead(&Filter->Base.PrimaryLink);
++}
++
++/* Exactly one owner unlinks. A delivered callback can unregister itself;
++ * another admitted caller cannot return past a callback still using client state. */
++BOOLEAN
++FltpUnlinkFilter(_In_ PFLT_FILTER Handle)
++{
++    PFLT_FILTER Filter;
++    PDRIVER_OBJECT Driver;
++    PFLTP_UNLOAD_STATE State;
++    BOOLEAN First, Waited = FALSE;
++
++    LockList();
++    /* Use only the handle value until a manager-owned link proves lifetime.
++     * The registration reference protects the link until cleanup; an active
++     * callback keeps the unlinked entry alive through callback completion. */
++    Filter = FindUnregisterFilter(&FilterList, Handle);
++    if (!Filter) Filter = FindUnregisterFilter(&UnregisteringFilters, Handle);
++    if (!Filter)
++    {
++        UnlockList();
++        return FALSE;
++    }
++
++    Driver = Filter->DriverObject;
++    State = IoGetDriverObjectExtension(Driver, FltpUnloadKey(Driver));
++    while (!IsListEmpty(&Filter->Base.PrimaryLink) &&
++           State->Caller && State->Caller != PsGetCurrentThread())
++    {
++        if (!Waited)
++        {
++            FltpObjectPointerReference(&Filter->Base);
++            ObReferenceObject(Driver); /* State belongs to the driver extension */
++            Waited = TRUE;
++        }
++        UnlockList();
++        KeWaitForSingleObject(&Filter->UnloadIdle, Executive, KernelMode, FALSE, NULL);
++        LockList();
++    }
++    /* The first unlink inherits the registration reference and cleanup.
++     * Readers lose visibility now, but admission remains open until retire. */
++    First = !IsListEmpty(&Filter->Base.PrimaryLink) &&
++            !(InterlockedOr((PLONG)&Filter->Base.Flags, FLT_OBFL_DRAINING) & FLT_OBFL_DRAINING);
++    if (First)
++    {
++        RemoveEntryList(&Filter->Base.PrimaryLink);
++        InsertTailList(&UnregisteringFilters, &Filter->Base.PrimaryLink);
++    }
++    UnlockList();
++    if (Waited)
++    {
++        FltpObjectPointerDereference(&Filter->Base);
++        ObDereferenceObject(Driver);
++    }
++    return First;
++}
++
++VOID
++FltpRestoreUnload(_In_ PFLT_FILTER Filter)
++{
++    PDRIVER_OBJECT Driver = Filter->DriverObject;
++    PFLTP_UNLOAD_STATE State = IoGetDriverObjectExtension(Driver, FltpUnloadKey(Driver));
++
++    ASSERT(State->Filter == Filter);
++    State->Filter = NULL;
++    if (!State->Caller)
++    {
++        CloseUnregisterAdmission(Filter);
++        InterlockedExchangePointer((PVOID volatile *)&Driver->DriverUnload, (PDRIVER_UNLOAD)Filter->OldDriverUnload);
++    }
++    /* Otherwise the delivered callback owns admission until it completes. */
++}
++
++/* The event is per registration: a later registration cannot reset an old
++ * waiter's event. Close the unlinked entry before dropping the callback ref. */
++static VOID
++CompleteUnloadCallback(_In_ PFLTP_UNLOAD_STATE State, _In_ PFLT_FILTER Filter)
++{
++    ASSERT(State->Caller == PsGetCurrentThread());
++    ASSERT(!State->Filter || State->Filter == Filter);
++    State->Caller = NULL;
++    if (!State->Filter) CloseUnregisterAdmission(Filter);
++    KeSetEvent(&Filter->UnloadIdle, IO_NO_INCREMENT, FALSE);
++}
++
++/* The caller owns an allocation reference, NOT rundown protection across the
++ * callback. An accepted unload must leave no registered callback in the image. */
++static NTSTATUS
++NotifyUnload(_In_ PFLT_FILTER Filter, _In_ FLT_FILTER_UNLOAD_FLAGS Flags)
++{
++    NTSTATUS Status;
++    /* Admission set Caller under the same lock as ordinary unlink. Only
++     * this thread may begin unregister until the callback has returned. */
++    Status = Filter->FilterUnload(Flags);
++    if (Flags || NT_SUCCESS(Status))
++    {
++        if (!FlagOn(Filter->Base.Flags, FLT_OBFL_DRAINING))
++        {
++            /* A discretionary callback must release its own registration.
++             * Leave a still active client resident instead of unloading it. */
++            if (!Flags) return STATUS_FLT_DO_NOT_DETACH;
++            FltUnregisterFilter(Filter);
++        }
++        KeWaitForSingleObject(&Filter->Unregistered, Executive, KernelMode, FALSE, NULL);
++    }
++    return Status;
++}
++
++static NTSTATUS NTAPI
++FltpMandatoryUnload(_In_ PDRIVER_OBJECT Driver, _In_opt_ PVOID Context)
++{
++    PFLTP_UNLOAD_STATE State = IoGetDriverObjectExtension(Driver, FltpUnloadKey(Driver));
++    PFLTP_ADMIT_DEVICES AdmitDevices = (PFLTP_ADMIT_DEVICES)Context;
++    PFLT_FILTER Filter = NULL;
++    PDRIVER_UNLOAD Previous;
++
++    LockList();
++    Previous = Driver->DriverUnload;
++    if (State->Caller || State->ImageRetired)
++    {
++        UnlockList();
++        return STATUS_DELETE_PENDING;
++    }
++    if (!Previous)
++    {
++        UnlockList();
++        return STATUS_INVALID_DEVICE_REQUEST;
++    }
++    if (Previous == FltpMiniFilterDriverUnload)
++    {
++        Filter = State->Filter;
++        if (!Filter || !Filter->FilterUnload || FlagOn(Filter->Base.Flags, FLT_OBFL_DRAINING))
++        {
++            UnlockList();
++            return STATUS_DELETE_PENDING;
++        }
++        Previous = (PDRIVER_UNLOAD)Filter->OldDriverUnload;
++    }
++    /* Only the kernel's bounded legacy DO check may run here. It cannot wait
++     * or call a client. A busy handoff owns pending bits, not image cleanup. */
++    if (AdmitDevices && !AdmitDevices(Driver))
++    {
++        UnlockList();
++        return STATUS_PENDING;
++    }
++    State->ImageRetired = TRUE;
++    if (Filter)
++    {
++        State->Caller = PsGetCurrentThread();
++        FltpObjectPointerReference(&Filter->Base);
++        KeClearEvent(&Filter->UnloadIdle);
++        SetFlag(Filter->Flags, FLTFL_MANDATORY_UNLOAD_IN_PROGRESS);
++    }
++    UnlockList();
++    if (Filter)
++    {
++        NotifyUnload(Filter, FLTFL_FILTER_UNLOAD_MANDATORY);
++        LockList();
++        CompleteUnloadCallback(State, Filter);
++        UnlockList();
++        FltpObjectPointerDereference(&Filter->Base);
++    }
++    if (Previous) Previous(Driver);
++    return STATUS_SUCCESS;
++}
++
++static VOID NTAPI
++FltpMiniFilterDriverUnload(_In_ PDRIVER_OBJECT Driver)
++{
++    /* Native DRIVER_UNLOAD entry for non-service callers. The two service
++     * paths use the status-bearing entry for this exact bridge. */
++    (void)FltpMandatoryUnload(Driver, NULL);
++}
++
++/* Invoked in the system process with the I/O manager's exclusive unload claim.
++ * A success here commits that very image (no second Zw/name lookup). A veto
++ * leaves both claims retryable without bringing an unregistered filter back. */
++static NTSTATUS NTAPI
++FltpDiscretionaryUnload(_In_ PDRIVER_OBJECT Driver, _In_ PVOID Context)
++{
++    PFLT_FILTER Filter = Context;
++    PFLTP_UNLOAD_STATE State = IoGetDriverObjectExtension(Driver, FltpUnloadKey(Driver));
++    PDRIVER_UNLOAD Previous = NULL;
++    NTSTATUS Status;
++
++    LockList();
++    if (State->Caller || State->ImageRetired || State->Filter != Filter ||
++        FlagOn(Filter->Base.Flags, FLT_OBFL_DRAINING))
++    {
++        UnlockList();
++        return STATUS_FLT_DELETING_OBJECT;
++    }
++    State->Caller = PsGetCurrentThread();
++    KeClearEvent(&Filter->UnloadIdle);
++    UnlockList();
++    Status = NotifyUnload(Filter, 0);
++    LockList();
++    if (NT_SUCCESS(Status))
++    {
++        ASSERT(!State->Filter);
++        State->ImageRetired = TRUE;
++        Previous = (PDRIVER_UNLOAD)Filter->OldDriverUnload;
++        Driver->DriverUnload = NULL;
++    }
++    else if (!State->Filter)
++        Driver->DriverUnload = (PDRIVER_UNLOAD)Filter->OldDriverUnload;
++    CompleteUnloadCallback(State, Filter);
++    UnlockList();
++    if (Previous) Previous(Driver);
++    return Status;
++}
++
++/* Both DDIs take a single counted service name, not a key path. */
++#define FLTP_SERVICES L"\\Registry\\Machine\\System\\CurrentControlSet\\Services\\"
++static NTSTATUS
++ValidateServiceName(_In_ PCUNICODE_STRING Name)
++{
++    ULONG i;
++    if (!Name || !Name->Buffer || !Name->Length || Name->Length % sizeof(WCHAR) ||
++        Name->Length > Name->MaximumLength || Name->Length > FILTER_NAME_MAX_BYTES)
++        return STATUS_INVALID_PARAMETER;
++    for (i = 0; i < Name->Length / sizeof(WCHAR); i++)
++        if (!Name->Buffer[i] || Name->Buffer[i] == L'\\') return STATUS_INVALID_PARAMETER;
++    return STATUS_SUCCESS;
++}
++
++NTSTATUS FLTAPI
++FltLoadFilter(_In_ PCUNICODE_STRING FilterName)
++{
++    WCHAR Buffer[RTL_NUMBER_OF(FLTP_SERVICES) + FILTER_NAME_MAX_CHARS];
++    UNICODE_STRING Path;
++    NTSTATUS Status = ValidateServiceName(FilterName);
++    if (!NT_SUCCESS(Status)) return Status;
++    RtlInitEmptyUnicodeString(&Path, Buffer, sizeof(Buffer));
++    Status = RtlAppendUnicodeToString(&Path, FLTP_SERVICES);
++    if (NT_SUCCESS(Status)) Status = RtlAppendUnicodeStringToString(&Path, FilterName);
++    return NT_SUCCESS(Status) ? ZwLoadDriver(&Path) : Status;
++}
++
++NTSTATUS FLTAPI
++FltUnloadFilter(_In_ PCUNICODE_STRING FilterName)
++{
++    UNICODE_STRING RoutineName = RTL_CONSTANT_STRING(L"IopUnloadDemandFsDriver");
++    PFLTP_UNLOAD_DEMAND_FS Unload;
++    PLIST_ENTRY Link;
++    PFLT_FILTER Filter;
++    PDRIVER_OBJECT Driver;
++    NTSTATUS Status;
++
++    Status = ValidateServiceName(FilterName);
++    if (!NT_SUCCESS(Status)) return Status;
++    if (!FltpRegistrationReady()) return STATUS_FLT_NOT_INITIALIZED;
++
++    LockList();
++    for (Link = FilterList.Flink; Link != &FilterList; Link = Link->Flink)
++    {
++        Filter = CONTAINING_RECORD(Link, FLT_FILTER, Base.PrimaryLink);
++        if (RtlEqualUnicodeString(FilterName, &Filter->Name, TRUE)) break;
++    }
++    if (Link == &FilterList)
++        Status = STATUS_FLT_FILTER_NOT_FOUND;
++    else if (!Filter->FilterUnload)
++        Status = STATUS_FLT_DO_NOT_DETACH;
++    else
++    {
++        Driver = Filter->DriverObject;
++        FltpObjectPointerReference(&Filter->Base);
++        ObReferenceObject(Driver);
++    }
++    UnlockList();
++    if (!NT_SUCCESS(Status)) return Status;
++
++    /* A kernel without the commit-capable worker cannot safely offer this
++     * operation. Leave the registration and original service policy intact. */
++    Unload = (PFLTP_UNLOAD_DEMAND_FS)MmGetSystemRoutineAddress(&RoutineName);
++    Status = Unload ? Unload(Driver, FltpDiscretionaryUnload, Filter) : STATUS_NOT_SUPPORTED;
++    FltpObjectPointerDereference(&Filter->Base);
++    ObDereferenceObject(Driver);
++    return Status;
++}
+diff --git a/drivers/filters/fltmgr/fltmgr.h b/drivers/filters/fltmgr/fltmgr.h
+index 8f38dcbc10ddb8d37700823a40338904ad513130..01a1b67935b4957594d0bf91bf589bfb268b3924 100644
+--- a/drivers/filters/fltmgr/fltmgr.h
++++ b/drivers/filters/fltmgr/fltmgr.h
+@@ -45,8 +45,7 @@ typedef struct _FLTMGR_DEVICE_EXTENSION
+     /* The file system we're attached to */
+     PDEVICE_OBJECT AttachedToDeviceObject;
+ 
+-    /* The storage stack(disk) associated with the file system device object we're attached to */
+-    PDEVICE_OBJECT StorageStackDeviceObject;
++    LONG Detaching;
+ 
+     /* Either physical drive for volume device objects otherwise
+     * it's the name of the control device we're attached to */
+@@ -77,17 +76,6 @@ FltpExReleaseRundownProtection(
+     _Inout_ PEX_RUNDOWN_REF RundownRef
+ );
+ 
+-NTSTATUS
+-NTAPI
+-FltpObjectRundownWait(
+-    _Inout_ PEX_RUNDOWN_REF RundownRef
+-);
+-
+-BOOLEAN
+-FltpExRundownCompleted(
+-    _Inout_ PEX_RUNDOWN_REF RundownRef
+-);
+-
+ /////////// FIXME: put these into the correct header
+ NTSTATUS
+ FltpGetBaseDeviceObjectName(_In_ PDEVICE_OBJECT DeviceObject,
+diff --git a/drivers/filters/fltmgr/fltmgr.spec b/drivers/filters/fltmgr/fltmgr.spec
+index ad99c6c40d811fc44a49af3d9c65da091cfe42ad..1812f305a8812f205669c384d907cc4d77a2e713 100644
+--- a/drivers/filters/fltmgr/fltmgr.spec
++++ b/drivers/filters/fltmgr/fltmgr.spec
+@@ -25 +25,4 @@
+ 
++24 stdcall FltLoadFilter(ptr)
++25 stdcall FltUnloadFilter(ptr)
++26 stdcall FltObjectReference(ptr)
+diff --git a/drivers/filters/fltmgr/fltmgrint.h b/drivers/filters/fltmgr/fltmgrint.h
+index f9eea36e32cf8f8fec16cdb88d412e52a1af374a..ad360bce1c9625d9486bf5ce718de286d9410f3c 100644
+--- a/drivers/filters/fltmgr/fltmgrint.h
++++ b/drivers/filters/fltmgr/fltmgrint.h
+@@ -34,11 +34,8 @@ typedef struct _FLT_OBJECT   // size = 0x14
+ typedef struct _ALLOCATE_CONTEXT_HEADER
+ {
+     PFLT_FILTER Filter;
+-    PFLT_CONTEXT_CLEANUP_CALLBACK ContextCleanupCallback;
+     struct _ALLOCATE_CONTEXT_HEADER *Next;
+-    FLT_CONTEXT_TYPE ContextType;
+-    char Flags;
+-    char AllocationType;
++    FLT_CONTEXT_REGISTRATION Registration;
+ 
+ } ALLOCATE_CONTEXT_HEADER, *PALLOCATE_CONTEXT_HEADER;
+ 
+@@ -121,4 +118,8 @@ typedef struct _FLT_FILTER   // size = 0x120
+     FLT_MUTEX_LIST_HEAD ConnectionList;
+     FLT_MUTEX_LIST_HEAD PortList;
+     EX_PUSH_LOCK PortLock;
++    KEVENT Unregistered;
++    KEVENT UnloadIdle;
++    UNICODE_STRING AltitudeInteger;
++    UNICODE_STRING AltitudeFraction;
+ 
+@@ -377,6 +378,19 @@ typedef struct _FLT_CCB
+ 
+ } FLT_CCB, *PFLT_CCB;
+ 
++/* Base.PrimaryLink is published at registration, before filtering starts. */
++extern LIST_ENTRY FilterList;
++extern ERESOURCE FilterListLock;
++
++NTSTATUS FltpInitializeFilterList(VOID);
++VOID FltpDeleteFilterList(VOID);
++VOID FltpEnableRegistration(VOID);
++BOOLEAN FltpRegistrationReady(VOID);
++
++/* Called with FilterListLock held exclusively. */
++NTSTATUS FltpInstallUnload(_In_ PFLT_FILTER Filter, _In_ FLT_REGISTRATION_FLAGS Flags);
++VOID FltpRestoreUnload(_In_ PFLT_FILTER Filter);
++
+ VOID
+ FltpExInitializeRundownProtection(
+     _Out_ PEX_RUNDOWN_REF RundownRef
+@@ -392,17 +406,6 @@ FltpExReleaseRundownProtection(
+     _Inout_ PEX_RUNDOWN_REF RundownRef
+ );
+ 
+-NTSTATUS
+-NTAPI
+-FltpObjectRundownWait(
+-    _Inout_ PEX_RUNDOWN_REF RundownRef
+-);
+-
+-BOOLEAN
+-FltpExRundownCompleted(
+-    _Inout_ PEX_RUNDOWN_REF RundownRef
+-);
+-
+ 
+ NTSTATUS
+ FltpGetBaseDeviceObjectName(
+@@ -469,4 +472,7 @@ FltpSetupCommunicationObjects(
+     _In_ PDRIVER_OBJECT DriverObject
+ );
+ 
++VOID
++FltpDeleteCommunicationObjects(VOID);
++
+ #endif /* _FLTMGR_INTERNAL_H */

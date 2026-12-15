@@ -1,0 +1,10 @@
+{
+  "origin": "RegistrationCompatR4.patch",
+  "before_tree": "a625574ba4f6af25b437f12b0eedde3b9d7286fa",
+  "after_tree": "ad5d348f5ad407c3e241f0f9aaf4b9d1c6086c79",
+  "sha256": "2b747f465959afd5429ddc6920723528b4eb658e38f5ccde1f28f0f8b0194ec6",
+  "credit": "ReactOS FltMgr Filter.c: Ged Murphy, GPL per ReactOS COPYING; Passive202R4 by Kundows contributors, 2026-12-15. ReactOS DDK fltkernel.h: Amine Khaldi, public domain; XDK iotypes.h response: Amine Khaldi and Timo Kreuzer, public domain per ntifs.template.h. RegistrationSdkR4 (including HeaderStrictR4 fixes), packaging and fixtures: Kundows contributors, 2026 (MIT).",
+  "scope": "Apply alone to layer 70. Project headers: WS03 SP1 2.00, Vista/Win7 2.02, Win8+ 2.03; opaque PKTRANSACTION and local MSVC C++ C4200 fix. WS03 SP1 i386/amd64 passive receiver: exact sizes 48/88, 56/104, 60/112 bytes; flags 0/1; no active operations. For 2.02/2.03 require NULL operation table, three NULL name callbacks and two/three NULL tail slots respectively. Native FAT OFF requires NULL contexts for these versions; ON reuses bounded 2.03 context capture and variable-size zeroing.",
+  "review": "RegistrationCompatR4.md",
+  "review_sha256": "c77e25bb817138a19063f91f8442542cb40e7d86dc3791a06604781b24da02c8"
+}

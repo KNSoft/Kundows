@@ -1,0 +1,408 @@
+diff --git a/drivers/filters/fltmgr/CMakeLists.txt b/drivers/filters/fltmgr/CMakeLists.txt
+index c263d8071f4665c3b530d5a07ba07a3b6c6027b6..c0cb11a3b17468b42f477c771ac112b644919e3f 100644
+--- a/drivers/filters/fltmgr/CMakeLists.txt
++++ b/drivers/filters/fltmgr/CMakeLists.txt
+@@ -19,6 +19,7 @@ list(APPEND SOURCE
+     Registry.c
+     Unload.c
+     Volume.c
++    VolumeDetach.c
+     fltmgr.h)
+ 
+ add_library(fltmgr MODULE
+diff --git a/drivers/filters/fltmgr/Interface.c b/drivers/filters/fltmgr/Interface.c
+index 96cf757efdca217c25fe2a2a9a5da661949942fd..8bded636ca4b7ff465d30e18c152fb9cfee6648c 100644
+--- a/drivers/filters/fltmgr/Interface.c
++++ b/drivers/filters/fltmgr/Interface.c
+@@ -1346,6 +1346,18 @@ FltpFastIoQueryOpen(_Inout_ PIRP Irp,
+     return FALSE;
+ }
+ 
++/* 010's control device and a watched volume have different release owners. */
++static VOID NTAPI
++FltpFastIoDetachAttachment(PDEVICE_OBJECT Source, PDEVICE_OBJECT Target)
++{
++    PFLTMGR_DEVICE_EXTENSION Extension = Source->DeviceExtension;
++    if (!Extension || Extension->AttachedToDeviceObject != Target) return;
++    if (Extension->IsFastFatVolume)
++        FltpLeaveWatchedVolume(Source);
++    else
++        FltpFastIoDetachDevice(Source, Target);
++}
++
+ CODE_SEG("PAGE")
+ DRIVER_FS_NOTIFICATION FltpFsNotification;
+ 
+@@ -1418,7 +1430,7 @@ SetupDispatchAndCallbacksTables(_In_ PDRIVER_OBJECT DriverObject)
+     FastIoDispatch->FastIoUnlockAll = FltpFastIoUnlockAll;
+     FastIoDispatch->FastIoUnlockAllByKey = FltpFastIoUnlockAllByKey;
+     FastIoDispatch->FastIoDeviceControl = FltpFastIoDeviceControl;
+-    FastIoDispatch->FastIoDetachDevice = FltpFastIoDetachDevice;
++    FastIoDispatch->FastIoDetachDevice = FltpFastIoDetachAttachment;
+     FastIoDispatch->FastIoQueryNetworkOpenInfo = FltpFastIoQueryNetworkOpenInfo;
+     FastIoDispatch->MdlRead = FltpFastIoMdlRead;
+     FastIoDispatch->MdlReadComplete = FltpFastIoMdlReadComplete;
+@@ -1474,6 +1486,7 @@ DriverEntry(_In_ PDRIVER_OBJECT DriverObject,
+ 
+     RtlZeroMemory(&DriverData, sizeof(DRIVER_DATA));
+     DriverData.DriverObject = DriverObject;
++    FltpInitializeVolumeDetach();
+ 
+     /* Save the registry key for this driver */
+     DriverData.ServiceKey.Length = RegistryPath->Length;
+diff --git a/drivers/filters/fltmgr/VolumeDetach.c b/drivers/filters/fltmgr/VolumeDetach.c
+new file mode 100644
+index 0000000000000000000000000000000000000000..a31ffded0663d71ea2fdf41f283b2bdbed9c3f1e
+--- /dev/null
++++ b/drivers/filters/fltmgr/VolumeDetach.c
+@@ -0,0 +1,314 @@
++/*
++ * FastFAT frame departure, scoped to the mounted root stream of the ROS FSD.
++ * Copyright (c) 2026 Kundows contributors
++ * SPDX-License-Identifier: MIT
++ *
++ * Permission is hereby granted, free of charge, to any person obtaining a copy
++ * of this software and associated documentation files (the "Software"), to deal
++ * in the Software without restriction, including without limitation the rights
++ * to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
++ * copies of the Software, and to permit persons to whom the Software is
++ * furnished to do so, subject to the following conditions:
++ *
++ * The above copyright notice and this permission notice shall be included in all
++ * copies or substantial portions of the Software.
++ *
++ * THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
++ * IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
++ * FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
++ * AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
++ * LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
++ * OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
++ * SOFTWARE.
++ */
++#include "fltmgr.h"
++
++/* IoDetachDevice requires PASSIVE. An FSRTL free callback can arrive at
++ * APC, with FAT resources held. Reserve ONE short-operation thread across
++ * the watched set, so forward progress never depends on a shared worker
++ * that may itself be waiting for FAT or a minifilter. */
++typedef struct _EDGE_QUEUE
++{
++    KQUEUE Queue;
++    LIST_ENTRY Stop;
++    HANDLE Thread;
++    ULONG Users;
++} EDGE_QUEUE;
++
++static KEVENT QueueGate;
++static EDGE_QUEUE *CurrentQueue;
++
++typedef struct _WATCHED_VOLUME
++{
++    FLTMGR_DEVICE_EXTENSION Base;
++    FSRTL_PER_STREAM_CONTEXT Root;
++    PDEVICE_OBJECT Frame;
++    PIO_WORKITEM Work;
++    PFLTP_CLOSE_BINDING Close;
++    EDGE_QUEUE *EdgeQueue;
++    LIST_ENTRY EdgeLink;
++    KEVENT Detached;
++} WATCHED_VOLUME;
++
++VOID
++FltpInitializeVolumeDetach(VOID)
++{
++    KeInitializeEvent(&QueueGate, SynchronizationEvent, TRUE);
++}
++
++static VOID
++ReleaseEdgeQueue(EDGE_QUEUE *Q)
++{
++    BOOLEAN Last;
++    KeWaitForSingleObject(&QueueGate, Executive, KernelMode, FALSE, NULL);
++    Last = --Q->Users == 0;
++    if (Last)
++    {
++        CurrentQueue = NULL;
++        KeInsertQueue(&Q->Queue, &Q->Stop);
++    }
++    KeSetEvent(&QueueGate, IO_NO_INCREMENT, FALSE);
++    if (Last)
++    {
++        ZwWaitForSingleObject(Q->Thread, FALSE, NULL);
++        ZwClose(Q->Thread);
++        ExFreePoolWithTag(Q, 'qeMF');
++    }
++}
++
++static VOID NTAPI
++RetireFrame(PDEVICE_OBJECT Frame, PVOID Context)
++{
++    WATCHED_VOLUME *V = Frame->DeviceExtension;
++    UNREFERENCED_PARAMETER(Context);
++    ReleaseEdgeQueue(V->EdgeQueue);
++    V->Close(Frame);
++    ObDereferenceObject(V->Base.AttachedToDeviceObject);
++    IoFreeWorkItem(V->Work);
++    IoDeleteDevice(Frame);
++}
++
++static VOID
++ReleaseEdge(WATCHED_VOLUME *V)
++{
++    IoDetachDevice(V->Base.AttachedToDeviceObject);
++    IoQueueWorkItem(V->Work, RetireFrame, DelayedWorkQueue, NULL);
++    KeSetEvent(&V->Detached, IO_NO_INCREMENT, FALSE);
++}
++
++static VOID NTAPI
++EdgeThread(PVOID Context)
++{
++    EDGE_QUEUE *Q = Context;
++    PLIST_ENTRY Link;
++    for (;;)
++    {
++        Link = KeRemoveQueue(&Q->Queue, KernelMode, NULL);
++        if (Link == &Q->Stop) break;
++        ReleaseEdge(CONTAINING_RECORD(Link, WATCHED_VOLUME, EdgeLink));
++    }
++    KeRundownQueue(&Q->Queue);
++    PsTerminateSystemThread(STATUS_SUCCESS);
++}
++
++static NTSTATUS
++AcquireEdgeQueue(EDGE_QUEUE **Result)
++{
++    EDGE_QUEUE *Q;
++    OBJECT_ATTRIBUTES Attributes;
++    NTSTATUS Status = STATUS_INSUFFICIENT_RESOURCES;
++
++    KeWaitForSingleObject(&QueueGate, Executive, KernelMode, FALSE, NULL);
++    Q = CurrentQueue;
++    if (!Q)
++    {
++        Q = ExAllocatePoolWithTag(NonPagedPool, sizeof(*Q), 'qeMF');
++        if (!Q) goto Done;
++        Q->Users = 0;
++        KeInitializeQueue(&Q->Queue, 1);
++        InitializeObjectAttributes(&Attributes, NULL, OBJ_KERNEL_HANDLE, NULL, NULL);
++        Status = PsCreateSystemThread(&Q->Thread, SYNCHRONIZE, &Attributes, NULL, NULL, EdgeThread, Q);
++        if (!NT_SUCCESS(Status))
++        {
++            ExFreePoolWithTag(Q, 'qeMF');
++            goto Done;
++        }
++        CurrentQueue = Q;
++    }
++    ++Q->Users;
++    *Result = Q;
++    Status = STATUS_SUCCESS;
++Done:
++    KeSetEvent(&QueueGate, IO_NO_INCREMENT, FALSE);
++    return Status;
++}
++
++VOID
++FltpLeaveWatchedVolume(PDEVICE_OBJECT Frame)
++{
++    WATCHED_VOLUME *V = Frame->DeviceExtension;
++    ObReferenceObject(Frame);
++    if (!InterlockedExchange(&V->Base.Detaching, TRUE))
++    {
++        if (KeGetCurrentIrql() == PASSIVE_LEVEL)
++            ReleaseEdge(V);
++        else
++            KeInsertQueue(&V->EdgeQueue->Queue, &V->EdgeLink);
++    }
++    /* FAT may issue IoDeleteDevice as soon as root cleanup returns. Wait
++     * ONLY for the edge, never for the retirement callback or public refs. */
++    KeWaitForSingleObject(&V->Detached, Executive, KernelMode, FALSE, NULL);
++    ObDereferenceObject(Frame);
++}
++
++static VOID NTAPI
++FreeRootWatch(PVOID Context)
++{
++    WATCHED_VOLUME *V = CONTAINING_RECORD(Context, WATCHED_VOLUME, Root);
++    PDEVICE_OBJECT Frame = V->Frame;
++    FltpLeaveWatchedVolume(Frame);
++    /* FsRtl removed Root from its list before calling us. An independent
++     * fast detach may already have finished; this ref keeps Root resident. */
++    ObDereferenceObject(Frame);
++}
++
++/* The producer owns references to its candidates. Match the live root open
++ * against both; never inspect the reverse VPB in the VDO or retain any VPB. */
++static BOOLEAN
++MountedRoot(PFILE_OBJECT File, PDEVICE_OBJECT FsVolume, PDEVICE_OBJECT Disk)
++{
++    PVPB Vpb;
++    BOOLEAN Match;
++    KIRQL Irql;
++
++    IoAcquireVpbSpinLock(&Irql);
++    Vpb = File->Vpb;
++    Match = Vpb && Vpb == Disk->Vpb && Vpb->DeviceObject == FsVolume &&
++            Vpb->RealDevice == Disk &&
++            (Vpb->Flags & (VPB_MOUNTED | VPB_REMOVE_PENDING | VPB_RAW_MOUNT)) == VPB_MOUNTED;
++    IoReleaseVpbSpinLock(Irql);
++    return Match;
++}
++
++NTSTATUS
++FltpAttachWatchedVolume(HANDLE RootHandle, PDEVICE_OBJECT FsControl,
++                        PDEVICE_OBJECT FsVolume, PDEVICE_OBJECT Disk,
++                        const ULONGLONG *MountCut, PFLTP_PREPARE_BINDING Prepare,
++                        PFLTP_CLOSE_BINDING Close, PDEVICE_OBJECT *FrameRef)
++{
++    const UNICODE_STRING FastFat = RTL_CONSTANT_STRING(L"\\FileSystem\\Fastfat");
++    FILE_NAME_INFORMATION Name;
++    IO_STATUS_BLOCK Iosb;
++    PDEVICE_OBJECT Source, Top, PreparedFs = NULL;
++    PFILE_OBJECT File;
++    PFSRTL_ADVANCED_FCB_HEADER Header;
++    PFSRTL_PER_STREAM_CONTEXT Removed;
++    WATCHED_VOLUME *V;
++    BOOLEAN UndoAttach = FALSE;
++    NTSTATUS Status;
++
++    PAGED_CODE();
++    *FrameRef = NULL;
++    if (KeGetCurrentIrql() != PASSIVE_LEVEL || !RootHandle || !Prepare || !Close ||
++        !Disk || !FsVolume || !FsControl || FsControl == FsVolume ||
++        (Disk->DeviceType != FILE_DEVICE_DISK && Disk->DeviceType != FILE_DEVICE_VIRTUAL_DISK) ||
++        FsControl->DriverObject != FsVolume->DriverObject ||
++        !RtlEqualUnicodeString(&FsControl->DriverObject->DriverName, &FastFat, TRUE) ||
++        FsControl->DeviceType != FILE_DEVICE_DISK_FILE_SYSTEM ||
++        FsVolume->DeviceType != FILE_DEVICE_DISK_FILE_SYSTEM)
++        return STATUS_NOT_SUPPORTED;
++
++    Status = ObReferenceObjectByHandle(RootHandle, 0, *IoFileObjectType, KernelMode,
++                                       (PVOID *)&File, NULL);
++    if (!NT_SUCCESS(Status)) return Status;
++    Status = STATUS_NOT_SUPPORTED;
++    if (!(File->Flags & FO_SYNCHRONOUS_IO) ||
++        (File->Flags & (FO_DIRECT_DEVICE_OPEN | FO_VOLUME_OPEN | FO_STREAM_FILE))) goto DropFile;
++    Status = STATUS_VOLUME_DISMOUNTED;
++    if (!MountedRoot(File, FsVolume, Disk)) goto DropFile;
++    Header = FsRtlGetPerStreamContextPointer(File);
++    Status = STATUS_NOT_SUPPORTED;
++    if (!Header || !(Header->Flags2 & FSRTL_FLAG2_SUPPORTS_FILTER_CONTEXTS)) goto DropFile;
++
++    /* Do not retain File->FileName (create-time data) or parse a FAT FCB.
++     * The returned name must identify the root of this very volume. */
++    Status = ZwQueryInformationFile(RootHandle, &Iosb, &Name, sizeof(Name), FileNameInformation);
++    if (!NT_SUCCESS(Status)) goto DropFile;
++    Status = STATUS_NOT_SUPPORTED;
++    if (Iosb.Information < FIELD_OFFSET(FILE_NAME_INFORMATION, FileName) + sizeof(WCHAR) ||
++        Name.FileNameLength != sizeof(WCHAR) || Name.FileName[0] != L'\\') goto DropFile;
++
++    Status = IoCreateDevice(DriverData.DriverObject, sizeof(*V), NULL, FsVolume->DeviceType,
++                            FsVolume->Characteristics & FILE_DEVICE_SECURE_OPEN, FALSE, &Source);
++    if (!NT_SUCCESS(Status)) goto DropFile;
++    V = Source->DeviceExtension;
++    V->Frame = Source;
++    V->Base.IsFastFatVolume = TRUE;
++    RtlInitUnicodeString(&V->Base.DeviceName, L"FastFAT volume");
++    V->Close = Close;
++    V->Work = IoAllocateWorkItem(Source);
++    Status = STATUS_INSUFFICIENT_RESOURCES;
++    if (!V->Work) goto DeleteSource;
++    KeInitializeEvent(&V->Detached, NotificationEvent, FALSE);
++    Status = AcquireEdgeQueue(&V->EdgeQueue);
++    if (!NT_SUCCESS(Status)) goto FreeWork;
++    Status = Prepare(Source, FsControl, Disk, MountCut, &PreparedFs);
++    if (!NT_SUCCESS(Status)) goto CloseBinding;
++    if (PreparedFs != FsVolume)
++    {
++        Status = STATUS_VOLUME_DISMOUNTED;
++        goto CloseBinding;
++    }
++    Source->Flags |= FsVolume->Flags & (DO_BUFFERED_IO | DO_DIRECT_IO);
++    FsRtlInitPerStreamContext(&V->Root, Source, NULL, FreeRootWatch);
++    ObReferenceObject(Source);
++    Status = FsRtlInsertPerStreamContext(Header, &V->Root);
++    if (!NT_SUCCESS(Status)) goto DropWatch;
++
++    /* A real open on this root spans FSRTL insertion, attach and rollback.
++     * The supported stack is bare. Serialize competing frame producers. */
++    ExAcquireFastMutex(&DriverData.FilterAttachLock);
++    Top = IoGetAttachedDeviceReference(FsVolume);
++    if (Top != FsVolume)
++        Status = STATUS_DEVICE_ALREADY_ATTACHED;
++    else if (!MountedRoot(File, FsVolume, Disk))
++        Status = STATUS_VOLUME_DISMOUNTED;
++    else
++    {
++        Status = IoAttachDeviceToDeviceStackSafe(Source, FsVolume, &V->Base.AttachedToDeviceObject);
++        if (NT_SUCCESS(Status))
++        {
++            if (V->Base.AttachedToDeviceObject != FsVolume)
++            {
++                UndoAttach = TRUE;
++                Status = STATUS_DEVICE_ALREADY_ATTACHED;
++            }
++            else
++            {
++                ObReferenceObject(FsVolume);
++                ObReferenceObject(Source);
++                ClearFlag(Source->Flags, DO_DEVICE_INITIALIZING);
++                *FrameRef = Source;
++            }
++        }
++    }
++    ObDereferenceObject(Top);
++    ExReleaseFastMutex(&DriverData.FilterAttachLock);
++    if (NT_SUCCESS(Status)) goto DropFile;
++    if (UndoAttach) IoDetachDevice(V->Base.AttachedToDeviceObject);
++    Removed = FsRtlRemovePerStreamContext(Header, Source, NULL);
++    NT_ASSERT(Removed == &V->Root);
++    (void)Removed;
++DropWatch:
++    ObDereferenceObject(Source);
++CloseBinding:
++    Close(Source);
++    ReleaseEdgeQueue(V->EdgeQueue);
++FreeWork:
++    IoFreeWorkItem(V->Work);
++DeleteSource:
++    IoDeleteDevice(Source);
++DropFile:
++    ObDereferenceObject(File);
++    return Status;
++}
+diff --git a/drivers/filters/fltmgr/fltmgr.h b/drivers/filters/fltmgr/fltmgr.h
+index de71c9c14a787f0ecef813197867f9786a06b9a8..cb72bf1151b72a95c18e85f152969d587d2c0dfd 100644
+--- a/drivers/filters/fltmgr/fltmgr.h
++++ b/drivers/filters/fltmgr/fltmgr.h
+@@ -49,6 +49,7 @@ typedef struct _FLTMGR_DEVICE_EXTENSION
+     PDEVICE_OBJECT AttachedToDeviceObject;
+ 
+     LONG Detaching;
++    BOOLEAN IsFastFatVolume;
+ 
+     /* Either physical drive for volume device objects otherwise
+     * it's the name of the control device we're attached to */
+@@ -57,6 +58,23 @@ typedef struct _FLTMGR_DEVICE_EXTENSION
+ 
+ } FLTMGR_DEVICE_EXTENSION, *PFLTMGR_DEVICE_EXTENSION;
+ 
++/* Private producer interface. Prepare arms private state only, no mini
++ * callback. Close accepts an idle/partly prepared binding and owns no edge.
++ * Success returns one referenced frame; close RootHandle before activation. */
++typedef NTSTATUS (*PFLTP_PREPARE_BINDING)(PDEVICE_OBJECT Frame, PDEVICE_OBJECT Cdo,
++                                          PDEVICE_OBJECT Disk, const ULONGLONG *MountCut,
++                                          PDEVICE_OBJECT *FsVolume);
++typedef VOID (*PFLTP_CLOSE_BINDING)(PDEVICE_OBJECT Frame);
++VOID FltpInitializeVolumeDetach(VOID);
++NTSTATUS
++FltpAttachWatchedVolume(_In_ HANDLE RootHandle, _In_ PDEVICE_OBJECT FsControl,
++                        _In_ PDEVICE_OBJECT FsVolume, _In_ PDEVICE_OBJECT Disk,
++                        _In_opt_ const ULONGLONG *MountCut,
++                        _In_ PFLTP_PREPARE_BINDING Prepare, _In_ PFLTP_CLOSE_BINDING Close,
++                        _Out_ PDEVICE_OBJECT *FrameRef);
++VOID
++FltpLeaveWatchedVolume(_In_ PDEVICE_OBJECT Frame);
++
+ 
+ NTSTATUS
+ FltpRegisterContexts(

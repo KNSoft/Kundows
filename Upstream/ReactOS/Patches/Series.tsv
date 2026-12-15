@@ -17,16 +17,7 @@ All	Applications/SortEof/SortEof.patch
 All	Applications/WhereScopedSearch/WhereScoped.patch
 All	Applications/NotepadMixedLineEndings/NotepadMajorityEol.patch
 All	Storage/FilterManager/005-InstallFltMgrDriver.patch
-All	Storage/FilterManager/010-FilterLifetime.patch
-All	Storage/FilterManager/012-RegistrationIrql.patch
-All	Storage/FilterManager/020-FilesystemServiceUnload.patch
-All	Storage/FilterManager/030-RegisteredFilterQueries.patch
-All	Storage/FilterManager/045-FltLibManagementStatus.patch
-All	Storage/FilterManager/050-FltLibFilterQuery.patch
-All	Storage/FilterManager/060-AggregateBasicFilterQueries.patch
-All	Storage/FilterManager/090-DefaultPortSecurity.patch
-All	Storage/FilterManager/090-PublicPushLocks.patch
-All	Storage/FilterManager/100-FltLibVolumeDosName.patch
+All	Storage/FilterManager/010-NativeDevelopment.patch
 ARM64	ARM64/ARM64Ntdll/ARM64Ntdll.patch
 ARM64	ARM64/ARM64VSHostTools/ARM64VSHostTools.patch
 ImageFixes	Storage/MMFlushCollision/MmFlushCollision.patch

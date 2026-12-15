@@ -1,0 +1,131 @@
+diff --git a/dll/win32/fltlib/CMakeLists.txt b/dll/win32/fltlib/CMakeLists.txt
+index ed58660608f..2afe28d1cc7 100644
+--- a/dll/win32/fltlib/CMakeLists.txt
++++ b/dll/win32/fltlib/CMakeLists.txt
+@@ -13,4 +13,5 @@ list(APPEND SOURCE
+     message.c
+     stubs.c
++    volume.c
+     ${CMAKE_CURRENT_BINARY_DIR}/fltlib.def)
+ 
+diff --git a/dll/win32/fltlib/stubs.c b/dll/win32/fltlib/stubs.c
+index 121c7731da6..430ad1973ac 100644
+--- a/dll/win32/fltlib/stubs.c
++++ b/dll/win32/fltlib/stubs.c
+@@ -233,15 +233,2 @@ FilterInstanceGetInformation(_In_ HFILTER_INSTANCE hInstance,
+     return E_NOTIMPL;
+ }
+-
+-_Must_inspect_result_
+-HRESULT
+-WINAPI
+-FilterGetDosName(_In_ LPCWSTR lpVolumeName,
+-                 _Out_writes_(dwDosNameBufferSize) LPWSTR lpDosName,
+-                 _In_ DWORD dwDosNameBufferSize)
+-{
+-    UNREFERENCED_PARAMETER(lpVolumeName);
+-    UNREFERENCED_PARAMETER(lpDosName);
+-    UNREFERENCED_PARAMETER(dwDosNameBufferSize);
+-    return E_NOTIMPL;
+-}
+diff --git a/dll/win32/fltlib/volume.c b/dll/win32/fltlib/volume.c
+new file mode 100644
+index 00000000000..29eab688112
+--- /dev/null
++++ b/dll/win32/fltlib/volume.c
+@@ -0,0 +1,95 @@
++/*
++ * Copyright (c) 2026 Kundows contributors
++ * SPDX-License-Identifier: MIT
++ *
++ * Permission is hereby granted, free of charge, to any person obtaining a copy
++ * of this software and associated documentation files (the "Software"), to deal
++ * in the Software without restriction, including without limitation the rights
++ * to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
++ * copies of the Software, and to permit persons to whom the Software is
++ * furnished to do so, subject to the following conditions:
++ *
++ * The above copyright notice and this permission notice shall be included in all
++ * copies or substantial portions of the Software.
++ *
++ * THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
++ * IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
++ * FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
++ * AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
++ * LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
++ * OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
++ * SOFTWARE.
++ */
++
++#include <stdarg.h>
++#include <windef.h>
++#include <winbase.h>
++#include <fltuser.h>
++#include <wchar.h>
++
++HRESULT WINAPI
++FilterGetDosName(LPCWSTR VolumeName, LPWSTR DosName, DWORD DosNameChars)
++{
++    static const WCHAR GlobalRoot[] = L"\\\\?\\GLOBALROOT";
++    LPCWSTR MountPoint = VolumeName;
++    WCHAR Root[MAX_PATH], Guid[50], Paths[MAX_PATH];
++    SIZE_T Length, RootLength;
++    DWORD Chars, Error;
++
++    if (!VolumeName || !DosName)
++        return E_INVALIDARG;
++    Length = wcslen(VolumeName);
++    if (!Length)
++        return HRESULT_FROM_WIN32(ERROR_BAD_PATHNAME);
++
++    /* The mount-point API requires a trailing backslash. */
++    if (VolumeName[Length - 1] != L'\\')
++    {
++        if (Length > ARRAYSIZE(Root) - 2)
++            return HRESULT_FROM_WIN32(ERROR_INSUFFICIENT_BUFFER);
++        CopyMemory(Root, VolumeName, Length * sizeof(WCHAR));
++        Root[Length] = L'\\';
++        Root[Length + 1] = UNICODE_NULL;
++        MountPoint = Root;
++    }
++
++    if (!GetVolumeNameForVolumeMountPointW(MountPoint, Guid, ARRAYSIZE(Guid)))
++    {
++        /* Retry in the object manager namespace for NT device and GUID names.
++         * Reserve room for the prefix, a trailing separator and the NUL. */
++        if (Length > ARRAYSIZE(Root) - ARRAYSIZE(GlobalRoot) - 1)
++            return HRESULT_FROM_WIN32(ERROR_INSUFFICIENT_BUFFER);
++        CopyMemory(Root, GlobalRoot, sizeof(GlobalRoot) - sizeof(WCHAR));
++        RootLength = ARRAYSIZE(GlobalRoot) - 1;
++        CopyMemory(Root + RootLength, VolumeName, Length * sizeof(WCHAR));
++        RootLength += Length;
++        if (Root[RootLength - 1] != L'\\')
++            Root[RootLength++] = L'\\';
++        Root[RootLength] = UNICODE_NULL;
++
++        if (!GetVolumeNameForVolumeMountPointW(Root, Guid, ARRAYSIZE(Guid)))
++        {
++            Error = GetLastError();
++            if (Error == ERROR_NOT_A_REPARSE_POINT || Error == ERROR_INVALID_FUNCTION)
++                Error = ERROR_INVALID_NAME;
++            return HRESULT_FROM_WIN32(Error);
++        }
++    }
++
++    if (!GetVolumePathNamesForVolumeNameW(Guid, Paths, ARRAYSIZE(Paths), &Chars))
++    {
++        Error = GetLastError();
++        return HRESULT_FROM_WIN32(Error);
++    }
++
++    /* The first mount path is the DOS name. An empty list is a successful
++     * lookup too. Return one terminated string, not the entire MULTI_SZ. */
++    Length = wcslen(Paths);
++    if (Length && Paths[Length - 1] == L'\\')
++        --Length;
++    if (Length >= DosNameChars)
++        return HRESULT_FROM_WIN32(ERROR_INSUFFICIENT_BUFFER);
++    CopyMemory(DosName, Paths, Length * sizeof(WCHAR));
++    DosName[Length] = UNICODE_NULL;
++    return S_OK;
++}

@@ -1,0 +1,78 @@
+diff --git a/drivers/filters/fltmgr/Misc.c b/drivers/filters/fltmgr/Misc.c
+--- a/drivers/filters/fltmgr/Misc.c
++++ b/drivers/filters/fltmgr/Misc.c
+@@ -17,11 +17,13 @@
+ 
+ /* DATA *********************************************************************/
+ 
++#define FM_TAG_PORT_SD 'dsMF'
+ 
+ 
+ 
+ /* EXPORTED FUNCTIONS ******************************************************/
+ 
++_IRQL_requires_max_(APC_LEVEL)
+ NTSTATUS
+ FLTAPI
+ FltBuildDefaultSecurityDescriptor(
+@@ -29,18 +31,57 @@ FltBuildDefaultSecurityDescriptor(
+     _In_ ACCESS_MASK DesiredAccess
+ )
+ {
+-    UNREFERENCED_PARAMETER(DesiredAccess);
++    SECURITY_DESCRIPTOR *Descriptor;
++    PACL Dacl;
++    ULONG AclSize;
++    NTSTATUS Status;
++
++    PAGED_CODE();
++    if (!SecurityDescriptor)
++        return STATUS_INVALID_PARAMETER;
+     *SecurityDescriptor = NULL;
+-    return 0;
++
++    /* Two known SIDs, copied into the ACL. The absolute descriptor and
++     * its DACL stay valid until the client frees the single allocation. */
++    AclSize = sizeof(ACL) + 2 * FIELD_OFFSET(ACCESS_ALLOWED_ACE, SidStart) +
++              RtlLengthSid(SeExports->SeLocalSystemSid) +
++              RtlLengthSid(SeExports->SeAliasAdminsSid);
++    Descriptor = ExAllocatePoolWithTag(PagedPool, sizeof(*Descriptor) + AclSize,
++                                       FM_TAG_PORT_SD);
++    if (!Descriptor)
++        return STATUS_INSUFFICIENT_RESOURCES;
++    Dacl = (PACL)(Descriptor + 1);
++
++    Status = RtlCreateSecurityDescriptor(Descriptor, SECURITY_DESCRIPTOR_REVISION);
++    if (!NT_SUCCESS(Status)) goto Fail;
++    Status = RtlCreateAcl(Dacl, AclSize, ACL_REVISION);
++    if (!NT_SUCCESS(Status)) goto Fail;
++    Status = RtlAddAccessAllowedAce(Dacl, ACL_REVISION, DesiredAccess,
++                                    SeExports->SeLocalSystemSid);
++    if (!NT_SUCCESS(Status)) goto Fail;
++    Status = RtlAddAccessAllowedAce(Dacl, ACL_REVISION, DesiredAccess,
++                                    SeExports->SeAliasAdminsSid);
++    if (!NT_SUCCESS(Status)) goto Fail;
++    Status = RtlSetDaclSecurityDescriptor(Descriptor, TRUE, Dacl, FALSE);
++    if (!NT_SUCCESS(Status)) goto Fail;
++
++    *SecurityDescriptor = Descriptor;
++    return STATUS_SUCCESS;
++
++Fail:
++    ExFreePoolWithTag(Descriptor, FM_TAG_PORT_SD);
++    return Status;
+ }
+ 
++_IRQL_requires_max_(APC_LEVEL)
+ VOID
+ FLTAPI
+ FltFreeSecurityDescriptor(
+     _In_ PSECURITY_DESCRIPTOR SecurityDescriptor
+ )
+ {
+-    UNREFERENCED_PARAMETER(SecurityDescriptor);
++    PAGED_CODE();
++    ExFreePoolWithTag(SecurityDescriptor, FM_TAG_PORT_SD);
+ }
+ 
+ NTSTATUS

@@ -1,0 +1,84 @@
+diff --git a/drivers/filters/fltmgr/Context.c b/drivers/filters/fltmgr/Context.c
+index e8d4c45a4d33fae10b634628ee0bf0de4d62456c..94a99a44619822cabf9268df44056901cdda90b6 100644
+--- a/drivers/filters/fltmgr/Context.c
++++ b/drivers/filters/fltmgr/Context.c
+@@ -61,3 +61,66 @@ FltpRegisterContexts(_In_ PFLT_FILTER Filter,
+     Filter->SupportedContextsListHead = Headers;
+     return STATUS_SUCCESS;
+ }
++
++/* Independent lookups, not an atomic snapshot. Each hit transfers the
++ * single getter's reference to the caller. File and transaction are reserved
++ * on this target; a lifecycle callback need not have a file object. */
++_IRQL_requires_max_(APC_LEVEL)
++VOID
++FLTAPI
++FltGetContexts(_In_ PCFLT_RELATED_OBJECTS FltObjects,
++               _In_ FLT_CONTEXT_TYPE DesiredContexts,
++               _Out_ PFLT_RELATED_CONTEXTS Contexts)
++{
++    PFLT_CONTEXT Context;
++
++    PAGED_CODE();
++    if (!Contexts)
++        return;
++    RtlZeroMemory(Contexts, sizeof(*Contexts));
++    if (!FltObjects || !DesiredContexts)
++        return;
++
++    if (FlagOn(DesiredContexts, FLT_VOLUME_CONTEXT) && FltObjects->Filter && FltObjects->Volume &&
++        NT_SUCCESS(FltGetVolumeContext(FltObjects->Filter, FltObjects->Volume, &Context)))
++        Contexts->VolumeContext = Context;
++
++    if (!FltObjects->Instance)
++        return;
++    if (FlagOn(DesiredContexts, FLT_INSTANCE_CONTEXT) &&
++        NT_SUCCESS(FltGetInstanceContext(FltObjects->Instance, &Context)))
++        Contexts->InstanceContext = Context;
++
++    if (!FltObjects->FileObject)
++        return;
++    if (FlagOn(DesiredContexts, FLT_STREAM_CONTEXT) &&
++        NT_SUCCESS(FltGetStreamContext(FltObjects->Instance, FltObjects->FileObject, &Context)))
++        Contexts->StreamContext = Context;
++    if (FlagOn(DesiredContexts, FLT_STREAMHANDLE_CONTEXT) &&
++        NT_SUCCESS(FltGetStreamHandleContext(FltObjects->Instance, FltObjects->FileObject, &Context)))
++        Contexts->StreamHandleContext = Context;
++}
++
++_IRQL_requires_max_(APC_LEVEL)
++VOID
++FLTAPI
++FltReleaseContexts(_In_ PFLT_RELATED_CONTEXTS Contexts)
++{
++    FLT_RELATED_CONTEXTS Held;
++
++    if (!Contexts)
++        return;
++
++    /* Empty the caller's record before any final drop can run cleanup.
++     * Stay resident: nonpaged last drops can also go to the existing worker. */
++    Held = *Contexts;
++    RtlZeroMemory(Contexts, sizeof(*Contexts));
++    if (Held.VolumeContext)
++        FltReleaseContext(Held.VolumeContext);
++    if (Held.InstanceContext)
++        FltReleaseContext(Held.InstanceContext);
++    if (Held.StreamContext)
++        FltReleaseContext(Held.StreamContext);
++    if (Held.StreamHandleContext)
++        FltReleaseContext(Held.StreamHandleContext);
++}
+diff --git a/drivers/filters/fltmgr/fltmgr.spec b/drivers/filters/fltmgr/fltmgr.spec
+index 7ee14e9d23353198f50b0ed3816014f56c58f967..916ea8c458b08fe880d231a2ce0341e20ef7774b 100644
+--- a/drivers/filters/fltmgr/fltmgr.spec
++++ b/drivers/filters/fltmgr/fltmgr.spec
+@@ -61,6 +61,8 @@
+ 150 stdcall FltSetVolumeContext(ptr long ptr ptr)
+ 151 stdcall FltGetVolumeContext(ptr ptr ptr)
+  152 stdcall FltDeleteVolumeContext(ptr ptr ptr)
++ 177 stdcall FltGetContexts(ptr long ptr)
++ 178 stdcall FltReleaseContexts(ptr)
+ 
+ # Additive named CREATE owner DDIs. Do not renumber existing exports.
+  153 stdcall FltSetCallbackDataDirty(ptr)

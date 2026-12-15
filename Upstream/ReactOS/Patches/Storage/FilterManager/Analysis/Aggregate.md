@@ -1,6 +1,6 @@
 # Aggregate filter enumeration: WS03 SP1 and Windows 11
 
-**[060](../060-AggregateBasicFilterQueries.patch) implements `FilterAggregateBasicInformation` for the pin's single frame.** A search now returns actual registered legacy drivers as well as registered minifilters. Legacy Basic requires only a counted driver name; inventing an altitude, instance count or frame ID for it would produce the wrong record. The evidence supports keeping Standard unavailable on the WS03 SP1 target. Consequently a direct Basic search can see a legacy peer that `fltmc filters` does not display.
+**[060](../Development/Layers/025-060-AggregateBasicFilterQueries.diff) implements `FilterAggregateBasicInformation` for the pin's single frame.** A search now returns actual registered legacy drivers as well as registered minifilters. Legacy Basic requires only a counted driver name; inventing an altitude, instance count or frame ID for it would produce the wrong record. The evidence supports keeping Standard unavailable on the WS03 SP1 target. Consequently a direct Basic search can see a legacy peer that `fltmc filters` does not display.
 
 ## Caller-visible contract
 

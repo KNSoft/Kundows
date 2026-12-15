@@ -1,0 +1,417 @@
+diff --git a/drivers/filters/fltmgr/CMakeLists.txt b/drivers/filters/fltmgr/CMakeLists.txt
+--- a/drivers/filters/fltmgr/CMakeLists.txt
++++ b/drivers/filters/fltmgr/CMakeLists.txt
+@@ -36,7 +36,7 @@
+ target_compile_definitions(fltmgr PRIVATE NTDDI_VERSION=NTDDI_WS03SP1)
+ target_sources(fltmgr PRIVATE DiskLifecycle.c DiskSource.c)
+ if(FLTMGR_NATIVE_FAT_VOLUME)
+-    target_sources(fltmgr PRIVATE NativeVolume.c)
++    target_sources(fltmgr PRIVATE NativeVolume.c ReadSetCompletion.c)
+ endif()
+ add_pch(fltmgr fltmgr.h SOURCE)
+ add_cd_file(TARGET fltmgr DESTINATION reactos/system32/drivers NO_CAB FOR all)
+diff --git a/drivers/filters/fltmgr/DiskLifecycle.c b/drivers/filters/fltmgr/DiskLifecycle.c
+--- a/drivers/filters/fltmgr/DiskLifecycle.c
++++ b/drivers/filters/fltmgr/DiskLifecycle.c
+@@ -38,6 +38,20 @@
+ static LIST_ENTRY DiskNameSlots = {&DiskNameSlots, &DiskNameSlots};
+ 
+ enum { DiskIdle, DiskArmed, DiskPublishing, DiskPublished, DiskClosed };
++
++#ifdef FLTMGR_NATIVE_FAT_VOLUME
++BOOLEAN
++FltpReadSetFrameReady(PDEVICE_OBJECT Frame, PDEVICE_OBJECT Lower)
++{
++    PFLTMGR_DEVICE_EXTENSION Edge = Frame->DeviceExtension;
++
++    /* Existing-volume published binding only. The in-call DO reference
++     * covers this extension; no logical volume/instance is borrowed here. */
++    return Edge && Edge->IsFastFatVolume && !Edge->DiskSawMount &&
++           ReadAcquire(&Edge->DiskState) == DiskPublished &&
++           !ReadAcquire(&Edge->Detaching) && Edge->AttachedToDeviceObject == Lower;
++}
++#endif
+ 
+ /* Writers: registration lock, then volume list, then filter instance list.
+  * Query.c's filter count and the public pointer DDIs can take a single list
+diff --git a/drivers/filters/fltmgr/Interface.c b/drivers/filters/fltmgr/Interface.c
+--- a/drivers/filters/fltmgr/Interface.c
++++ b/drivers/filters/fltmgr/Interface.c
+@@ -11,6 +11,9 @@
+ #include "fltmgr.h"
+ #include "fltmgrint.h"
+ #include "CreateOwner.h"
++#ifdef FLTMGR_NATIVE_FAT_VOLUME
++#include "ReadSetCompletion.h"
++#endif
+ 
+ //#define NDEBUG
+ #include <debug.h>
+@@ -276,6 +279,31 @@
+     IoSkipCurrentIrpStackLocation(Irp);
+     return IoCallDriver(DeviceExtension->AttachedToDeviceObject, Irp);
+ }
++
++#ifdef FLTMGR_NATIVE_FAT_VOLUME
++BOOLEAN FltpReadSetFrameReady(PDEVICE_OBJECT Frame, PDEVICE_OBJECT Lower);
++
++NTSTATUS
++NTAPI
++FltpDispatchNativeReadSet(PDEVICE_OBJECT Frame, PIRP Irp,
++                         PFILE_OBJECT File, PDEVICE_OBJECT Lower, UCHAR SourceMajor)
++{
++    PIO_STACK_LOCATION Stack = IoGetCurrentIrpStackLocation(Irp);
++
++    /* Only the attach-owned route is given this ingress by the I/O manager.
++     * Recheck the delivery, not a purported origin in the IRP's fields. */
++    if (Stack->DeviceObject == Frame && Stack->FileObject == File &&
++        Stack->MajorFunction == SourceMajor &&
++        FltpReadSetFrameReady(Frame, Lower))
++    {
++        /* Claim this synchronous dispatch handoff, not I/O ownership.
++         * There is no admitted upper record. The same leaf consumes the
++         * send by skip/down; there is no completion hook in this branch. */
++        return FltpForwardReadSet(Lower, Irp, NULL);
++    }
++    return FltpDispatch(Frame, Irp);
++}
++#endif
+ 
+ CODE_SEG("PAGE")
+ NTSTATUS
+diff --git a/drivers/filters/fltmgr/ReadSetCompletion.c b/drivers/filters/fltmgr/ReadSetCompletion.c
+--- a/drivers/filters/fltmgr/ReadSetCompletion.c
++++ b/drivers/filters/fltmgr/ReadSetCompletion.c
+@@ -28,6 +28,11 @@
+ NTSTATUS
+ FltpForwardReadSet(PDEVICE_OBJECT Lower, PIRP Irp, PFLTP_READ_SET_RECORD Upper)
+ {
++    if (!Upper)
++    {
++        IoSkipCurrentIrpStackLocation(Irp);
++        return IoCallDriver(Lower, Irp);
++    }
+     IoCopyCurrentIrpStackLocationToNext(Irp);
+     IoSetCompletionRoutine(Irp, ReadSetLowerCompletion, Upper, TRUE, TRUE, TRUE);
+     return IoCallDriver(Lower, Irp);
+diff --git a/drivers/filters/fltmgr/ReadSetCompletion.h b/drivers/filters/fltmgr/ReadSetCompletion.h
+--- a/drivers/filters/fltmgr/ReadSetCompletion.h
++++ b/drivers/filters/fltmgr/ReadSetCompletion.h
+@@ -15,8 +15,8 @@
+  * no pend, parameter/result edits, synchronized/thread-context promise,
+  * self-unregister, buffer retention or I/O completion from the action.
+  *
+- * Transfer a nonpaged record (tag below) and one acquired rundown reference
+- * to either branch exactly once. Rundown storage is external to the record
++ * For an owed post, transfer a nonpaged record (tag below) and one acquired
++ * rundown reference exactly once. Rundown storage is external to the record
+  * and must cover the action and its context. The frame/driver executing this
+  * leg must independently remain live through completion unwind. Rundown here
+  * does not own the caller, the IRP, or the physical edge.
+@@ -31,12 +31,12 @@
+     PVOID Context;
+ } FLTP_READ_SET_RECORD, *PFLTP_READ_SET_RECORD;
+ 
+-/* Requires a spare lower slot. Leaves both send status and I/O-manager
+- * termination unchanged; does not access the IRP after calling down. */
++/* No upper obligation: original skip/down. Otherwise requires a spare
++ * lower slot. Neither branch touches the IRP after calling down. */
+ NTSTATUS
+ FltpForwardReadSet(_In_ PDEVICE_OBJECT Lower,
+                    _Inout_ PIRP Irp,
+-                   _In_ PFLTP_READ_SET_RECORD Upper);
++                   _In_opt_ PFLTP_READ_SET_RECORD Upper);
+ 
+ /* An explicit policy denial before any lower send. Only an already owed
+  * upper post is passed here, never the denying layer's own post. */
+diff --git a/drivers/filters/fltmgr/VolumeDetach.c b/drivers/filters/fltmgr/VolumeDetach.c
+--- a/drivers/filters/fltmgr/VolumeDetach.c
++++ b/drivers/filters/fltmgr/VolumeDetach.c
+@@ -24,6 +24,32 @@
+ #include "fltmgr.h"
+ #ifdef FLTMGR_NATIVE_FAT_VOLUME
+ #include <reactos/drivers/nativefat.h>
++#include <ndk/iotypes.h>
++
++NTSTATUS NTAPI FltpDispatch(PDEVICE_OBJECT DeviceObject, PIRP Irp);
++NTSTATUS NTAPI FltpDispatchNativeReadSet(PDEVICE_OBJECT Frame, PIRP Irp,
++                                       PFILE_OBJECT File, PDEVICE_OBJECT Lower, UCHAR SourceMajor);
++
++static const ROS_NATIVE_READ_SET_ROUTE NativeReadSetRoute =
++{
++    FltpDispatch, FltpDispatchNativeReadSet
++};
++
++static
++NTSTATUS
++AttachNativeReadSetFrame(PDEVICE_OBJECT Source, PDEVICE_OBJECT FsVolume, PDEVICE_OBJECT *Lower)
++{
++    PEXTENDED_DEVOBJ_EXTENSION Ext = (PEXTENDED_DEVOBJ_EXTENSION)Source->DeviceObjectExtension;
++    NTSTATUS Status;
++
++    /* Fresh, not yet published. IoRosAttachNativeFatVolume still owns the
++     * only way to make an exclusive pair visible. No new attach authority. */
++    Ext->NativeFatReadSet = &NativeReadSetRoute;
++    Status = IoRosAttachNativeFatVolume(Source, FsVolume, Lower);
++    if (!NT_SUCCESS(Status))
++        Ext->NativeFatReadSet = NULL;
++    return Status;
++}
+ #endif
+ 
+ /* IoDetachDevice requires PASSIVE. An FSRTL free callback can arrive at
+@@ -279,7 +305,7 @@
+     else
+     {
+ #ifdef FLTMGR_NATIVE_FAT_VOLUME
+-        Status = IoRosAttachNativeFatVolume(Source, FsVolume, &V->Base.AttachedToDeviceObject);
++        Status = AttachNativeReadSetFrame(Source, FsVolume, &V->Base.AttachedToDeviceObject);
+ #else
+         Status = IoAttachDeviceToDeviceStackSafe(Source, FsVolume, &V->Base.AttachedToDeviceObject);
+ #endif
+diff --git a/ntoskrnl/io/iomgr/device.c b/ntoskrnl/io/iomgr/device.c
+--- a/ntoskrnl/io/iomgr/device.c
++++ b/ntoskrnl/io/iomgr/device.c
+@@ -1408,6 +1408,9 @@
+     ASSERT(DeviceExtension->AttachedTo == TargetDevice);
+ 
+     /* Remove the attachment */
++#ifdef FLTMGR_NATIVE_FAT_VOLUME
++    DeviceExtension->NativeFatReadSet = NULL;
++#endif
+     DeviceExtension->AttachedTo = NULL;
+     TargetDevice->AttachedDevice = NULL;
+ #ifdef FLTMGR_NATIVE_FAT_VOLUME
+diff --git a/ntoskrnl/io/iomgr/iofunc.c b/ntoskrnl/io/iomgr/iofunc.c
+--- a/ntoskrnl/io/iomgr/iofunc.c
++++ b/ntoskrnl/io/iomgr/iofunc.c
+@@ -16,6 +16,126 @@
+ #define NDEBUG
+ #include <debug.h>
+ #include "internal/io_i.h"
++
++#ifdef FLTMGR_NATIVE_FAT_VOLUME
++/* Private to this TU and distinct from the I/O accounting categories.
++ * Only the ordinary IRP branch of NtReadFile can supply this selector.
++ * It is normalized before the original accounting call below. */
++#define IopNativeNtReadFile ((IOP_TRANSFER_TYPE)(IopOtherTransfer + 1))
++
++static
++BOOLEAN
++IopTryNativeReadSet(PDEVICE_OBJECT Frame, PIRP Irp, PFILE_OBJECT File,
++                    UCHAR SourceMajor, PNTSTATUS SendStatus)
++{
++    PIO_STACK_LOCATION Stack;
++    PDEVICE_OBJECT Lower = NULL;
++    PROS_NATIVE_READ_SET_DISPATCH Dispatch = NULL;
++    PVPB Vpb;
++    KIRQL OldIrql;
++    NTSTATUS Status;
++
++    /* These are limits on what we offer, never substitutes for the two
++     * explicit producer call sites. The original syscall owns all inputs. */
++    /* Leave ample headroom over FastFAT's stock x86/AMD64 overflow
++     * thresholds. On a short stack the normal send is outside this helper. */
++    if (Irp->RequestorMode != UserMode || KeGetCurrentIrql() != PASSIVE_LEVEL ||
++        KeAreAllApcsDisabled() || IoGetTopLevelIrp() ||
++        IoGetRemainingStackSize() < 0x2000 || !File->DeviceObject ||
++        !(File->Flags & FO_SYNCHRONOUS_IO) || !File->Busy ||
++        (File->Flags & (FO_DIRECT_DEVICE_OPEN | FO_VOLUME_OPEN | FO_STREAM_FILE |
++                        FO_CLEANUP_COMPLETE | FO_NO_INTERMEDIATE_BUFFERING)) ||
++        File->CompletionContext ||
++        Irp->Tail.Overlay.Thread != PsGetCurrentThread() ||
++        Irp->Tail.Overlay.OriginalFileObject != File ||
++        Irp->UserEvent || Irp->Overlay.AsynchronousParameters.UserApcRoutine ||
++        Irp->Overlay.AsynchronousParameters.UserApcContext || Irp->MdlAddress ||
++        Irp->CurrentLocation != Irp->StackCount + 1 || Irp->StackCount < 2)
++        return FALSE;
++
++    Stack = IoGetNextIrpStackLocation(Irp);
++    if (Stack->MajorFunction != SourceMajor || Stack->FileObject != File ||
++        Stack->MinorFunction || Stack->Flags || Stack->Control)
++        return FALSE;
++    if (SourceMajor == IRP_MJ_READ)
++    {
++        if (Irp->Flags != (IRP_READ_OPERATION | IRP_DEFER_IO_COMPLETION) ||
++            Irp->AssociatedIrp.SystemBuffer)
++            return FALSE;
++    }
++    else
++    {
++        ULONG Size;
++        if (SourceMajor != IRP_MJ_SET_INFORMATION)
++            return FALSE;
++        if (Stack->Parameters.SetFile.FileInformationClass == FileBasicInformation)
++            Size = sizeof(FILE_BASIC_INFORMATION);
++        else if (Stack->Parameters.SetFile.FileInformationClass == FileEndOfFileInformation)
++            Size = sizeof(FILE_END_OF_FILE_INFORMATION);
++        else
++            return FALSE;
++        if (Irp->Flags != (IRP_BUFFERED_IO | IRP_DEALLOCATE_BUFFER | IRP_DEFER_IO_COMPLETION) ||
++            !Irp->AssociatedIrp.SystemBuffer || Stack->Parameters.SetFile.Length != Size ||
++            Stack->Parameters.SetFile.FileObject || Stack->Parameters.SetFile.AdvanceOnly)
++            return FALSE;
++    }
++
++    /* The already-open FO owns its VPB. Use only the currently mounted
++     * pair and the real native VDO registration. Borrow a DO, not a VPB;
++     * never nest the VPB and I/O database locks. */
++    IoAcquireVpbSpinLock(&OldIrql);
++    Vpb = File->Vpb;
++    if (Vpb && Vpb == File->DeviceObject->Vpb && Vpb->RealDevice == File->DeviceObject &&
++        (Vpb->Flags & (VPB_MOUNTED | VPB_REMOVE_PENDING | VPB_RAW_MOUNT)) == VPB_MOUNTED &&
++        Vpb->DeviceObject &&
++        IoGetDevObjExtension(Vpb->DeviceObject)->NativeFatDisk == File->DeviceObject)
++    {
++        Lower = Vpb->DeviceObject;
++        ObReferenceObject(Lower);
++    }
++    IoReleaseVpbSpinLock(OldIrql);
++    if (!Lower) return FALSE;
++
++    /* Do not dereference the proposed top until it is the live attached
++     * device under the same lock that owns native attach/detach. */
++    OldIrql = KeAcquireQueuedSpinLock(LockQueueIoDatabaseLock);
++    if (Lower->AttachedDevice == Frame)
++    {
++        PEXTENDED_DEVOBJ_EXTENSION Edge = IoGetDevObjExtension(Frame);
++        const ROS_NATIVE_READ_SET_ROUTE *Route = Edge->NativeFatReadSet;
++        if (Route && Route->FromProducer && Edge->NativeFatExclusive &&
++            IoGetDevObjExtension(Lower)->NativeFatExclusive &&
++            Edge->AttachedTo == Lower && !Frame->AttachedDevice &&
++            !(Frame->Flags & (DO_DEVICE_INITIALIZING | DO_BUFFERED_IO | DO_DIRECT_IO)) &&
++            !(Edge->ExtensionFlags & (DOE_UNLOAD_PENDING | DOE_DELETE_PENDING |
++                                      DOE_REMOVE_PENDING | DOE_REMOVE_PROCESSED)) &&
++            Frame->DriverObject->MajorFunction[SourceMajor] == Route->Ordinary)
++        {
++            Dispatch = Route->FromProducer;
++            ObReferenceObject(Frame);
++        }
++    }
++    KeReleaseQueuedSpinLock(LockQueueIoDatabaseLock, OldIrql);
++    if (!Dispatch)
++    {
++        ObDereferenceObject(Lower);
++        return FALSE;
++    }
++
++    /* Same first-slot transition as IofCallDriver, with the budget checked
++     * above. This direct argument transfer needs no request-side storage. */
++    IoSetNextIrpStackLocation(Irp);
++    Stack->DeviceObject = Frame;
++    Status = Dispatch(Frame, Irp, File, Lower, SourceMajor);
++
++    /* Pending (even completion racing the return) transfers no proof or
++     * completion ownership back to us. Only these two DO loans are ours. */
++    ObDereferenceObject(Frame);
++    ObDereferenceObject(Lower);
++    *SendStatus = Status;
++    return TRUE;
++}
++#endif
+ 
+ volatile LONG IoPageReadIrpAllocationFailure = 0;
+ volatile LONG IoPageReadNonPagefileIrpAllocationFailure = 0;
+@@ -136,10 +256,20 @@
+     IopQueueIrpToThread(Irp);
+ 
+     /* Update operation counts */
++#ifdef FLTMGR_NATIVE_FAT_VOLUME
++    IopUpdateOperationCount(TransferType == IopNativeNtReadFile ? IopReadTransfer : TransferType);
++#else
+     IopUpdateOperationCount(TransferType);
++#endif
+ 
+     /* Call the driver */
++#ifdef FLTMGR_NATIVE_FAT_VOLUME
++    if (TransferType != IopNativeNtReadFile ||
++        !IopTryNativeReadSet(DeviceObject, Irp, FileObject, IRP_MJ_READ, &Status))
++        Status = IoCallDriver(DeviceObject, Irp);
++#else
+     Status = IoCallDriver(DeviceObject, Irp);
++#endif
+ 
+     /* Check if we're optimizing this case */
+     if (Deferred)
+@@ -2996,7 +3126,11 @@
+                                         TRUE,
+                                         PreviousMode,
+                                         Synchronous,
++#ifdef FLTMGR_NATIVE_FAT_VOLUME
++                                        IopNativeNtReadFile);
++#else
+                                         IopReadTransfer);
++#endif
+ }
+ 
+ /*
+@@ -3374,7 +3508,13 @@
+     else
+     {
+         /* Call the Driver */
++#ifdef FLTMGR_NATIVE_FAT_VOLUME
++        if ((FileInformationClass != FileBasicInformation && FileInformationClass != FileEndOfFileInformation) ||
++            !IopTryNativeReadSet(DeviceObject, Irp, FileObject, IRP_MJ_SET_INFORMATION, &Status))
++            Status = IoCallDriver(DeviceObject, Irp);
++#else
+         Status = IoCallDriver(DeviceObject, Irp);
++#endif
+     }
+ 
+     /* Check if we're waiting for the IRP to complete */
+diff --git a/sdk/include/ndk/iotypes.h b/sdk/include/ndk/iotypes.h
+--- a/sdk/include/ndk/iotypes.h
++++ b/sdk/include/ndk/iotypes.h
+@@ -24,6 +24,9 @@
+ #include <umtypes.h>
+ #include <ifssupp.h>
+ #include <potypes.h>
++#if defined(FLTMGR_NATIVE_FAT_VOLUME) && !defined(NTOS_MODE_USER)
++#include <reactos/drivers/nativefatreadset.h>
++#endif
+ 
+ #ifdef __cplusplus
+ extern "C" {
+@@ -1114,6 +1117,10 @@
+     PDEVICE_OBJECT NativeFatDisk;
+     BOOLEAN NativeFatRootOpen;
+     BOOLEAN NativeFatExclusive;
++    /* FltMgr stages this dedicated slot on its fresh frame before the
++     * exclusive attach. Once visible, the I/O database lock owns reads
++     * and removal. NULL for all devices not staged by that edge owner. */
++    const struct _ROS_NATIVE_READ_SET_ROUTE *NativeFatReadSet;
+ #endif
+ } EXTENDED_DEVOBJ_EXTENSION, *PEXTENDED_DEVOBJ_EXTENSION;
+ 
+diff --git a/sdk/include/reactos/drivers/nativefatreadset.h b/sdk/include/reactos/drivers/nativefatreadset.h
+new file mode 100644
+--- /dev/null
++++ b/sdk/include/reactos/drivers/nativefatreadset.h
+@@ -0,0 +1,27 @@
++/* SPDX-License-Identifier: MIT */
++#pragma once
++
++/* Same-tree, exclusive native volume edge only. The two pointers below
++ * describe the frame's ingress, not a minifilter or an operation table.
++ * The attached device keeps this immutable static data/code resident.
++ *
++ * FromProducer is the first dispatch, on the original producer's thread.
++ * The standard first stack slot has already been entered. File, Lower
++ * and SourceMajor are by-value arguments good only before forwarding.
++ * Accept or decline the source and forward the packet exactly once; there
++ * is no status that asks the producer to resend. No proof may be stored
++ * with the request; a later leaf completion owns only its separate record.
++ */
++typedef NTSTATUS
++(NTAPI *PROS_NATIVE_READ_SET_DISPATCH)(
++    PDEVICE_OBJECT Frame,
++    PIRP Irp,
++    PFILE_OBJECT File,
++    PDEVICE_OBJECT Lower,
++    UCHAR SourceMajor);
++
++typedef struct _ROS_NATIVE_READ_SET_ROUTE
++{
++    PDRIVER_DISPATCH Ordinary;
++    PROS_NATIVE_READ_SET_DISPATCH FromProducer;
++} ROS_NATIVE_READ_SET_ROUTE;

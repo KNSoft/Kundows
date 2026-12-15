@@ -1,6 +1,6 @@
 # Registered-filter management
 
-[`030-RegisteredFilterQueries.patch`](../030-RegisteredFilterQueries.patch)
+[`030-RegisteredFilterQueries.patch`](../Development/Layers/022-030-RegisteredFilterQueries.diff)
 implements the **registered minifilter list** and **named minifilter
 properties**. A registered filter need not be started or have an attached
 instance to appear. The [lifecycle patch](Lifecycle.md) supplies the objects;

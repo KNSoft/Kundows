@@ -1,0 +1,615 @@
+diff --git a/drivers/filters/fltmgr/DiskLifecycle.c b/drivers/filters/fltmgr/DiskLifecycle.c
+index 6d3e70721e289642b1b86698847e7e7f2ceb0fe9..d836f2ed483cac21bd6d1cabf01b4bb9026edb38 100644
+--- a/drivers/filters/fltmgr/DiskLifecycle.c
++++ b/drivers/filters/fltmgr/DiskLifecycle.c
+@@ -61,7 +61,7 @@ FltpCaptureDiskMount(VOID)
+ static BOOLEAN
+ LifecycleOnly(PFLT_FILTER F)
+ {
+-    return FltpSupportsDiskInstanceContexts(F) &&
++    return (FltpSupportsDiskInstanceContexts(F) || FltpSupportsDiskVolumeContext(F)) &&
+            (!F->Operations || F->Operations->MajorFunction == IRP_MJ_OPERATION_END) &&
+            !F->GenerateFileName && !F->NormalizeNameComponent && !F->NormalizeContextCleanup;
+ }
+@@ -610,9 +610,26 @@ IsMountedPair(PDEVICE_OBJECT Fs, PDEVICE_OBJECT Disk)
+     return Mounted;
+ }
+ 
++/* The caller holds FilterListLock, as at commit and retire. A frame DO is
++ * assigned only to a published volume; the caller borrows live Flt objects.
++ * Snapshot the current live mount, not a saved or borrowed VPB. */
++NTSTATUS
++FltpCheckDiskVolumeContext(PFLT_FILTER F, PFLT_VOLUME V)
++{
++    if (FlagOn(F->Base.Flags | V->Base.Flags, FLT_OBFL_DRAINING))
++        return STATUS_FLT_DELETING_OBJECT;
++    if (!V->DeviceObject || F->Frame != V->Frame)
++        return STATUS_INVALID_PARAMETER;
++    if (ReadAcquire(&((PFLTMGR_DEVICE_EXTENSION)V->DeviceObject->DeviceExtension)->Detaching) ||
++        !IsMountedPair(V->FileSystemDeviceObject, V->DiskDeviceObject))
++        return STATUS_FLT_DELETING_OBJECT;
++    return STATUS_SUCCESS;
++}
++
+ static VOID
+ FreeVolume(PFLT_VOLUME V)
+ {
++    FLT_ASSERT(IsListEmpty(&V->DiskVolumeContexts));
+     FltpFreeUnicodeString(&V->CDODeviceName);
+     FltpFreeUnicodeString(&V->CDODriverName);
+     FltpFreeUnicodeString(&V->DeviceName);
+@@ -651,6 +668,7 @@ AllocateDiskVolume(PDEVICE_OBJECT FsControl, PDEVICE_OBJECT FsVolume,
+     ObReferenceObject(FsVolume);
+     ObReferenceObject(Disk);
+     InitializeListHead(&V->DiskSlots);
++    InitializeListHead(&V->DiskVolumeContexts);
+     InitializeListHead(&V->InstanceList.rList);
+     V->Base.Flags = FLT_OBFL_TYPE_VOLUME;
+     ExInitializeRundownProtection(&V->Base.RundownRef);
+@@ -737,8 +755,11 @@ static VOID
+ RetireDiskVolume(PFLT_VOLUME V)
+ {
+     PFLT_RESOURCE_LIST_HEAD Volumes = &V->Frame->AttachedVolumes;
++    LIST_ENTRY RetiredContexts;
++
+     PAGED_CODE();
+     FLT_ASSERT(KeGetCurrentIrql() == PASSIVE_LEVEL);
++    InitializeListHead(&RetiredContexts);
+     LockLifecycle();
+     ExAcquireResourceExclusiveLite(&Volumes->rLock, TRUE);
+     InterlockedOr((PLONG)&V->Base.Flags, FLT_OBFL_DRAINING);
+@@ -748,8 +769,10 @@ RetireDiskVolume(PFLT_VOLUME V)
+         --Volumes->rCount;
+     }
+     ExReleaseResourceLite(&Volumes->rLock);
++    FltpUnlinkVolumeContexts(NULL, V, &RetiredContexts);
+     UnlockLifecycle();
+     Drain(NULL, V);
++    FltpReleaseVolumeContexts(&RetiredContexts);
+     ExWaitForRundownProtectionRelease(&V->Base.RundownRef);
+     ExRundownCompleted(&V->Base.RundownRef);
+     FLT_ASSERT(IsListEmpty(&V->DiskSlots) && IsListEmpty(&V->InstanceList.rList));
+diff --git a/drivers/filters/fltmgr/Filter.c b/drivers/filters/fltmgr/Filter.c
+index fb82a36070742521d98255bd8ff91f5bc18b5bb2..b638506125a68535c41eab251fa3662471017be9 100644
+--- a/drivers/filters/fltmgr/Filter.c
++++ b/drivers/filters/fltmgr/Filter.c
+@@ -124,7 +124,7 @@ FltpCaptureRegistration(_In_ const FLT_REGISTRATION *Input,
+ }
+ 
+ /* Unload.c arbitrates callback delivery and ordinary unregistration. */
+-BOOLEAN FltpUnlinkFilter(_In_ PFLT_FILTER Filter);
++BOOLEAN FltpUnlinkFilter(_In_ PFLT_FILTER Filter, _Inout_ PLIST_ENTRY RetiredContexts);
+ 
+ static
+ NTSTATUS
+@@ -298,6 +298,7 @@ FltRegisterFilter(_In_ PDRIVER_OBJECT DriverObject,
+     }
+     InitializeListHead(&Filter->InstanceList.rList);
+     Filter->InstanceList.rCount = 0;
++    InitializeListHead(&Filter->DiskVolumeContexts);
+ 
+     ExInitializeFastMutex(&Filter->ActiveOpens.mLock);
+     InitializeListHead(&Filter->ActiveOpens.mList);
+@@ -422,9 +423,15 @@ VOID
+ FLTAPI
+ FltUnregisterFilter(_In_ PFLT_FILTER Filter)
+ {
+-    if (!FltpUnlinkFilter(Filter)) return;
++    LIST_ENTRY RetiredContexts;
++
++    InitializeListHead(&RetiredContexts);
++    if (!FltpUnlinkFilter(Filter, &RetiredContexts)) return;
+ 
+     FltpRetireFilterInstances(Filter);
++    /* The first unlink took the slots. Their allocations pin Filter, so
++     * drop the slots outside the lock before waiting on the remaining pins. */
++    FltpReleaseVolumeContexts(&RetiredContexts);
+     /* An admitted setup or detach pins the parents; wait without list locks. */
+     ExWaitForRundownProtectionRelease(&Filter->Base.RundownRef);
+     ExRundownCompleted(&Filter->Base.RundownRef);
+diff --git a/drivers/filters/fltmgr/InstanceContext.c b/drivers/filters/fltmgr/InstanceContext.c
+index 06b272305f01876fd0f232933c2aabe4514aef8b..6a27ebbbacfcc8812e477a79681a3895679d5d70 100644
+--- a/drivers/filters/fltmgr/InstanceContext.c
++++ b/drivers/filters/fltmgr/InstanceContext.c
+@@ -1,5 +1,5 @@
+ /*
+- * Nonpaged, fixed-size instance contexts.
++ * Nonpaged, fixed-size instance and disk volume contexts.
+  * Copyright (c) 2026 Kundows contributors
+  * SPDX-License-Identifier: MIT
+  *
+@@ -25,25 +25,37 @@
+ #include "fltmgr.h"
+ #include "fltmgrint.h"
+ 
+-typedef struct DECLSPEC_ALIGN(MEMORY_ALLOCATION_ALIGNMENT) _FLTP_INSTANCE_CONTEXT
++typedef struct DECLSPEC_ALIGN(MEMORY_ALLOCATION_ALIGNMENT) _FLTP_CONTEXT_HEADER
+ {
+     LONG References;
+     LONG Used; /* An attached context is retired, not reusable, after unlink. */
+     ULONG PoolTag;
++    FLT_CONTEXT_TYPE Type;
+     PFLT_FILTER Filter;
+     PFLT_CONTEXT_CLEANUP_CALLBACK Cleanup;
+     WORK_QUEUE_ITEM Work;
+     /* Aligned client payload starts at Header + 1. */
+-} FLTP_INSTANCE_CONTEXT, *PFLTP_INSTANCE_CONTEXT;
++} FLTP_CONTEXT_HEADER, *PFLTP_CONTEXT_HEADER;
++
++typedef struct _FLTP_VOLUME_CONTEXT
++{
++    LIST_ENTRY FilterLink;
++    LIST_ENTRY VolumeLink;
++    PFLT_VOLUME Volume; /* Borrowed only while on both owner lists. */
++    FLTP_CONTEXT_HEADER Header;
++} FLTP_VOLUME_CONTEXT, *PFLTP_VOLUME_CONTEXT;
++
++C_ASSERT(FIELD_OFFSET(FLTP_VOLUME_CONTEXT, Header) + sizeof(FLTP_CONTEXT_HEADER) ==
++         sizeof(FLTP_VOLUME_CONTEXT));
+ 
+ static BOOLEAN
+-IsFixedInstanceRegistration(_In_ const ALLOCATE_CONTEXT_HEADER *Entry)
++IsFixedRegistration(_In_ const ALLOCATE_CONTEXT_HEADER *Entry, _In_ FLT_CONTEXT_TYPE Type)
+ {
+     PCFLT_CONTEXT_REGISTRATION Reg = &Entry->Registration;
+ 
+-    /* Accept exactly one ordinary instance definition, not arbitrary context
++    /* Accept exactly one ordinary definition, not arbitrary context
+      * tables, custom allocators, or variable-size entries. */
+-    return !Entry->Next && Reg->ContextType == FLT_INSTANCE_CONTEXT &&
++    return !Entry->Next && Reg->ContextType == Type &&
+            !(Reg->Flags & ~FLTFL_CONTEXT_REGISTRATION_NO_EXACT_SIZE_MATCH) &&
+            Reg->Size && Reg->Size <= MAXUSHORT &&
+            !Reg->ContextAllocateCallback && !Reg->ContextFreeCallback;
+@@ -53,7 +65,17 @@ BOOLEAN
+ FltpSupportsDiskInstanceContexts(_In_ PFLT_FILTER Filter)
+ {
+     return !Filter->SupportedContextsListHead ||
+-           IsFixedInstanceRegistration(Filter->SupportedContextsListHead);
++           IsFixedRegistration(Filter->SupportedContextsListHead, FLT_INSTANCE_CONTEXT);
++}
++
++BOOLEAN
++FltpSupportsDiskVolumeContext(_In_ PFLT_FILTER Filter)
++{
++    /* The volume definition is lifecycle-only, not 138's fixed instance
++     * capability or an opt-in to any data-plane callback. */
++    return (!Filter->Operations || Filter->Operations->MajorFunction == IRP_MJ_OPERATION_END) &&
++           Filter->SupportedContextsListHead &&
++           IsFixedRegistration(Filter->SupportedContextsListHead, FLT_VOLUME_CONTEXT);
+ }
+ 
+ _IRQL_requires_max_(APC_LEVEL)
+@@ -67,7 +89,7 @@ FltAllocateContext(_In_ PFLT_FILTER Filter,
+ {
+     const ALLOCATE_CONTEXT_HEADER *Entry;
+     PCFLT_CONTEXT_REGISTRATION Reg;
+-    PFLTP_INSTANCE_CONTEXT Header;
++    PFLTP_CONTEXT_HEADER Header;
+     NTSTATUS Status;
+ 
+     PAGED_CODE();
+@@ -79,19 +101,22 @@ FltAllocateContext(_In_ PFLT_FILTER Filter,
+         return STATUS_INVALID_PARAMETER;
+     if (ContextSize > MAXUSHORT)
+         return STATUS_INVALID_BUFFER_SIZE;
+-    if (ContextType != FLT_INSTANCE_CONTEXT || PoolType != NonPagedPool)
++    if ((ContextType != FLT_INSTANCE_CONTEXT && ContextType != FLT_VOLUME_CONTEXT) ||
++        PoolType != NonPagedPool)
+         return STATUS_NOT_SUPPORTED;
+ 
+-    /* The allocation, not the instance slot, owns this rundown reference
++    /* The allocation, not its slot, owns this rundown reference
+      * until after the final cleanup callback and pool free. */
+     Status = FltObjectReference(Filter);
+     if (!NT_SUCCESS(Status))
+         return Status;
+ 
+     Entry = Filter->SupportedContextsListHead;
+-    if (!Filter->SupportedContexts[1]) /* FLT_INSTANCE_CONTEXT: bit 1 */
++    /* The copied registration table indexes volume/instance at bit 0/1. */
++    if (!Filter->SupportedContexts[ContextType == FLT_INSTANCE_CONTEXT ? 1 : 0])
+         Status = STATUS_FLT_CONTEXT_ALLOCATION_NOT_FOUND;
+-    else if (!IsFixedInstanceRegistration(Entry))
++    else if (ContextType == FLT_INSTANCE_CONTEXT ? !IsFixedRegistration(Entry, ContextType) :
++                                                 !FltpSupportsDiskVolumeContext(Filter))
+         Status = STATUS_NOT_SUPPORTED;
+     else
+     {
+@@ -102,12 +127,27 @@ FltAllocateContext(_In_ PFLT_FILTER Filter,
+             Status = STATUS_FLT_CONTEXT_ALLOCATION_NOT_FOUND;
+         else
+         {
+-            Header = ExAllocatePoolWithTag(NonPagedPool, sizeof(*Header) + Reg->Size, Reg->PoolTag);
++            if (ContextType == FLT_VOLUME_CONTEXT)
++            {
++                PFLTP_VOLUME_CONTEXT Node =
++                    ExAllocatePoolWithTag(NonPagedPool, sizeof(*Node) + Reg->Size, Reg->PoolTag);
++
++                Header = Node ? &Node->Header : NULL;
++                if (Node)
++                {
++                    Node->Volume = NULL;
++                    InitializeListHead(&Node->FilterLink);
++                    InitializeListHead(&Node->VolumeLink);
++                }
++            }
++            else
++                Header = ExAllocatePoolWithTag(NonPagedPool, sizeof(*Header) + Reg->Size, Reg->PoolTag);
+             if (Header)
+             {
+                 Header->References = 1;
+                 Header->Used = 0;
+                 Header->PoolTag = Reg->PoolTag;
++                Header->Type = ContextType;
+                 Header->Filter = Filter;
+                 Header->Cleanup = Reg->ContextCleanupCallback;
+                 *ReturnedContext = Header + 1;
+@@ -126,21 +166,28 @@ VOID
+ FLTAPI
+ FltReferenceContext(_In_ PFLT_CONTEXT Context)
+ {
+-    PFLTP_INSTANCE_CONTEXT Header = (PFLTP_INSTANCE_CONTEXT)Context - 1;
++    PFLTP_CONTEXT_HEADER Header = (PFLTP_CONTEXT_HEADER)Context - 1;
+     InterlockedIncrement(&Header->References);
+ }
+ 
+ _IRQL_requires_max_(APC_LEVEL)
+ static VOID NTAPI
+-DestroyInstanceContext(_In_ PVOID Parameter)
++DestroyContext(_In_ PVOID Parameter)
+ {
+-    PFLTP_INSTANCE_CONTEXT Header = Parameter;
++    PFLTP_CONTEXT_HEADER Header = Parameter;
+     PFLT_FILTER Filter = Header->Filter;
++    PVOID Block = Header;
+ 
+     PAGED_CODE();
++    if (Header->Type == FLT_VOLUME_CONTEXT)
++    {
++        PFLTP_VOLUME_CONTEXT Node = CONTAINING_RECORD(Header, FLTP_VOLUME_CONTEXT, Header);
++        FLT_ASSERT(!Node->Volume && IsListEmpty(&Node->FilterLink) && IsListEmpty(&Node->VolumeLink));
++        Block = Node;
++    }
+     if (Header->Cleanup)
+-        Header->Cleanup(Header + 1, FLT_INSTANCE_CONTEXT);
+-    ExFreePoolWithTag(Header, Header->PoolTag);
++        Header->Cleanup(Header + 1, Header->Type);
++    ExFreePoolWithTag(Block, Header->PoolTag);
+     FltObjectDereference(Filter);
+ }
+ 
+@@ -149,7 +196,7 @@ VOID
+ FLTAPI
+ FltReleaseContext(_In_ PFLT_CONTEXT Context)
+ {
+-    PFLTP_INSTANCE_CONTEXT Header = (PFLTP_INSTANCE_CONTEXT)Context - 1;
++    PFLTP_CONTEXT_HEADER Header = (PFLTP_CONTEXT_HEADER)Context - 1;
+ 
+     if (InterlockedDecrement(&Header->References) != 0)
+         return;
+@@ -159,11 +206,11 @@ FltReleaseContext(_In_ PFLT_CONTEXT Context)
+      * rundown reference also pins the mini through deferred cleanup. */
+     if (KeGetCurrentIrql() == DISPATCH_LEVEL)
+     {
+-        ExInitializeWorkItem(&Header->Work, DestroyInstanceContext, Header);
++        ExInitializeWorkItem(&Header->Work, DestroyContext, Header);
+         ExQueueWorkItem(&Header->Work, CriticalWorkQueue);
+     }
+     else
+-        DestroyInstanceContext(Header);
++        DestroyContext(Header);
+ }
+ 
+ _IRQL_requires_max_(APC_LEVEL)
+@@ -201,7 +248,7 @@ FltSetInstanceContext(_In_ PFLT_INSTANCE Instance,
+                       _In_ PFLT_CONTEXT NewContext,
+                       _Outptr_opt_result_maybenull_ PFLT_CONTEXT *OldContext)
+ {
+-    PFLTP_INSTANCE_CONTEXT Header;
++    PFLTP_CONTEXT_HEADER Header;
+     PFLT_CONTEXT Previous = NULL;
+     KIRQL Irql;
+     NTSTATUS Status;
+@@ -212,8 +259,8 @@ FltSetInstanceContext(_In_ PFLT_INSTANCE Instance,
+     if (!Instance || !NewContext ||
+         (Operation != FLT_SET_CONTEXT_KEEP_IF_EXISTS && Operation != FLT_SET_CONTEXT_REPLACE_IF_EXISTS))
+         return STATUS_INVALID_PARAMETER;
+-    Header = (PFLTP_INSTANCE_CONTEXT)NewContext - 1;
+-    if (Header->Filter != Instance->Filter)
++    Header = (PFLTP_CONTEXT_HEADER)NewContext - 1;
++    if (Header->Type != FLT_INSTANCE_CONTEXT || Header->Filter != Instance->Filter)
+         return STATUS_INVALID_PARAMETER;
+ 
+     KeAcquireSpinLock(&Instance->ContextLock, &Irql);
+@@ -281,3 +328,227 @@ FltDeleteInstanceContext(_In_ PFLT_INSTANCE Instance,
+         FltReleaseContext(Previous);
+     return Status;
+ }
++
++/* The two owner lists index the same node and own ONE context reference.
++ * Both are protected by 080's outer lifecycle lock (FilterListLock). Public
++ * DDIs borrow live Flt pointers as usual; a slot does not take volume rundown.
++ */
++static VOID
++LockVolumeContexts(VOID)
++{
++    KeEnterCriticalRegion();
++    ExAcquireResourceExclusiveLite(&FilterListLock, TRUE);
++}
++
++static VOID
++UnlockVolumeContexts(VOID)
++{
++    ExReleaseResourceLite(&FilterListLock);
++    KeLeaveCriticalRegion();
++}
++
++/* All node observations below are under FilterListLock until a context
++ * reference is taken or the slot's reference is transferred. */
++static PFLTP_VOLUME_CONTEXT
++FindVolumeContext(PFLT_FILTER Filter, PFLT_VOLUME Volume)
++{
++    PLIST_ENTRY Head = &Volume->DiskVolumeContexts, Link;
++
++    for (Link = Head->Flink; Link != Head; Link = Link->Flink)
++    {
++        PFLTP_VOLUME_CONTEXT Node = CONTAINING_RECORD(Link, FLTP_VOLUME_CONTEXT, VolumeLink);
++        FLT_ASSERT(Node->Volume == Volume);
++        if (Node->Header.Filter == Filter)
++            return Node;
++    }
++    return NULL;
++}
++
++static PFLT_CONTEXT
++VolumePayload(PFLTP_VOLUME_CONTEXT Node)
++{
++    return &Node->Header + 1;
++}
++
++static VOID
++UnlinkVolumeContext(PFLTP_VOLUME_CONTEXT Node)
++{
++    RemoveEntryList(&Node->VolumeLink);
++    RemoveEntryList(&Node->FilterLink);
++    InitializeListHead(&Node->VolumeLink);
++    InitializeListHead(&Node->FilterLink);
++    Node->Volume = NULL;
++}
++
++/* Exactly one owner is closing. Caller holds FilterListLock for both the
++ * draining transition and this unlink. Transfer slot refs to its local list;
++ * callbacks, drops and rundown waits must happen after releasing the locks. */
++VOID
++FltpUnlinkVolumeContexts(PFLT_FILTER Filter, PFLT_VOLUME Volume, PLIST_ENTRY Retired)
++{
++    PLIST_ENTRY Head;
++
++    FLT_ASSERT((Filter != NULL) != (Volume != NULL));
++    Head = Filter ? &Filter->DiskVolumeContexts : &Volume->DiskVolumeContexts;
++    while (!IsListEmpty(Head))
++    {
++        PFLTP_VOLUME_CONTEXT Node = Filter ?
++            CONTAINING_RECORD(Head->Flink, FLTP_VOLUME_CONTEXT, FilterLink) :
++            CONTAINING_RECORD(Head->Flink, FLTP_VOLUME_CONTEXT, VolumeLink);
++        UnlinkVolumeContext(Node);
++        InsertTailList(Retired, &Node->FilterLink);
++    }
++}
++
++_IRQL_requires_max_(APC_LEVEL)
++VOID
++FltpReleaseVolumeContexts(PLIST_ENTRY Retired)
++{
++    while (!IsListEmpty(Retired))
++    {
++        PLIST_ENTRY Link = RemoveHeadList(Retired);
++        PFLTP_VOLUME_CONTEXT Node = CONTAINING_RECORD(Link, FLTP_VOLUME_CONTEXT, FilterLink);
++        InitializeListHead(Link);
++        FltReleaseContext(VolumePayload(Node));
++    }
++}
++
++_IRQL_requires_max_(APC_LEVEL)
++NTSTATUS
++FLTAPI
++FltSetVolumeContext(_In_ PFLT_VOLUME Volume,
++                    _In_ FLT_SET_CONTEXT_OPERATION Operation,
++                    _In_ PFLT_CONTEXT NewContext,
++                    _Outptr_opt_result_maybenull_ PFLT_CONTEXT *OldContext)
++{
++    PFLTP_CONTEXT_HEADER Header;
++    PFLTP_VOLUME_CONTEXT Node, Current;
++    PFLT_CONTEXT Previous = NULL;
++    NTSTATUS Status;
++
++    PAGED_CODE();
++    if (OldContext)
++        *OldContext = NULL;
++    if (!Volume || !NewContext ||
++        (Operation != FLT_SET_CONTEXT_KEEP_IF_EXISTS && Operation != FLT_SET_CONTEXT_REPLACE_IF_EXISTS))
++        return STATUS_INVALID_PARAMETER;
++    Header = (PFLTP_CONTEXT_HEADER)NewContext - 1;
++    if (Header->Type != FLT_VOLUME_CONTEXT)
++        return STATUS_INVALID_PARAMETER;
++    Node = CONTAINING_RECORD(Header, FLTP_VOLUME_CONTEXT, Header);
++
++    LockVolumeContexts();
++    Status = FltpCheckDiskVolumeContext(Header->Filter, Volume);
++    if (NT_SUCCESS(Status))
++    {
++        Current = FindVolumeContext(Header->Filter, Volume);
++        if (Operation == FLT_SET_CONTEXT_KEEP_IF_EXISTS && Current)
++        {
++            Status = STATUS_FLT_CONTEXT_ALREADY_DEFINED;
++            if (OldContext)
++            {
++                Previous = VolumePayload(Current);
++                FltReferenceContext(Previous);
++            }
++        }
++        else if (Header->Used)
++            Status = STATUS_FLT_CONTEXT_ALREADY_LINKED;
++        else
++        {
++            if (Current)
++            {
++                UnlinkVolumeContext(Current);
++                Previous = VolumePayload(Current);
++            }
++            Header->Used = 1;
++            FltReferenceContext(NewContext);
++            Node->Volume = Volume;
++            InsertTailList(&Header->Filter->DiskVolumeContexts, &Node->FilterLink);
++            InsertTailList(&Volume->DiskVolumeContexts, &Node->VolumeLink);
++        }
++    }
++    UnlockVolumeContexts();
++
++    if (OldContext)
++        *OldContext = Previous;
++    else if (Previous)
++        FltReleaseContext(Previous);
++    return Status;
++}
++
++_IRQL_requires_max_(APC_LEVEL)
++NTSTATUS
++FLTAPI
++FltGetVolumeContext(_In_ PFLT_FILTER Filter,
++                    _In_ PFLT_VOLUME Volume,
++                    _Outptr_ PFLT_CONTEXT *Context)
++{
++    PFLTP_VOLUME_CONTEXT Node;
++    PFLT_CONTEXT Found = NULL;
++    NTSTATUS Status;
++
++    PAGED_CODE();
++    if (!Context)
++        return STATUS_INVALID_PARAMETER;
++    *Context = NULL;
++    if (!Filter || !Volume)
++        return STATUS_INVALID_PARAMETER;
++
++    LockVolumeContexts();
++    Status = FltpCheckDiskVolumeContext(Filter, Volume);
++    if (NT_SUCCESS(Status))
++    {
++        Node = FindVolumeContext(Filter, Volume);
++        if (Node)
++        {
++            Found = VolumePayload(Node);
++            FltReferenceContext(Found);
++        }
++        else
++            Status = STATUS_NOT_FOUND;
++    }
++    else if (Status == STATUS_FLT_DELETING_OBJECT)
++        Status = STATUS_NOT_FOUND;
++    UnlockVolumeContexts();
++    *Context = Found;
++    return Status;
++}
++
++_IRQL_requires_max_(APC_LEVEL)
++NTSTATUS
++FLTAPI
++FltDeleteVolumeContext(_In_ PFLT_FILTER Filter,
++                       _In_ PFLT_VOLUME Volume,
++                       _Outptr_opt_result_maybenull_ PFLT_CONTEXT *OldContext)
++{
++    PFLTP_VOLUME_CONTEXT Node;
++    PFLT_CONTEXT Previous = NULL;
++    NTSTATUS Status;
++
++    PAGED_CODE();
++    if (OldContext)
++        *OldContext = NULL;
++    if (!Filter || !Volume)
++        return STATUS_INVALID_PARAMETER;
++
++    LockVolumeContexts();
++    Status = FltpCheckDiskVolumeContext(Filter, Volume);
++    if (NT_SUCCESS(Status))
++    {
++        Node = FindVolumeContext(Filter, Volume);
++        if (Node)
++        {
++            UnlinkVolumeContext(Node);
++            Previous = VolumePayload(Node);
++        }
++        else
++            Status = STATUS_NOT_FOUND;
++    }
++    UnlockVolumeContexts();
++
++    if (OldContext)
++        *OldContext = Previous;
++    else if (Previous)
++        FltReleaseContext(Previous);
++    return Status;
++}
+diff --git a/drivers/filters/fltmgr/Unload.c b/drivers/filters/fltmgr/Unload.c
+index c5ad3fa45655403b299e201cb0739a5bb1151cba..b03c3462d80fad21b8028bb5273f2ec14172a6ae 100644
+--- a/drivers/filters/fltmgr/Unload.c
++++ b/drivers/filters/fltmgr/Unload.c
+@@ -126,7 +126,7 @@ CloseUnregisterAdmission(_In_ PFLT_FILTER Filter)
+ /* Exactly one owner unlinks. A delivered callback can unregister itself;
+  * another admitted caller cannot return past a callback still using client state. */
+ BOOLEAN
+-FltpUnlinkFilter(_In_ PFLT_FILTER Handle)
++FltpUnlinkFilter(_In_ PFLT_FILTER Handle, _Inout_ PLIST_ENTRY RetiredContexts)
+ {
+     PFLT_FILTER Filter;
+     PDRIVER_OBJECT Driver;
+@@ -168,6 +168,7 @@ FltpUnlinkFilter(_In_ PFLT_FILTER Handle)
+     {
+         RemoveEntryList(&Filter->Base.PrimaryLink);
+         InsertTailList(&UnregisteringFilters, &Filter->Base.PrimaryLink);
++        FltpUnlinkVolumeContexts(Filter, NULL, RetiredContexts);
+     }
+     UnlockList();
+     if (Waited)
+diff --git a/drivers/filters/fltmgr/fltmgr.spec b/drivers/filters/fltmgr/fltmgr.spec
+index 757c783d356c6d96d1d04fbbc1d09e7e586516a1..eecc42bba4042be84fea5bac98f52f4bbb34075d 100644
+--- a/drivers/filters/fltmgr/fltmgr.spec
++++ b/drivers/filters/fltmgr/fltmgr.spec
+@@ -58,3 +58,6 @@
+ 99 stdcall FltGetInstanceContext(ptr ptr)
+ 100 stdcall FltSetInstanceContext(ptr long ptr ptr)
+ 101 stdcall FltDeleteInstanceContext(ptr ptr)
++150 stdcall FltSetVolumeContext(ptr long ptr ptr)
++151 stdcall FltGetVolumeContext(ptr ptr ptr)
++152 stdcall FltDeleteVolumeContext(ptr ptr ptr)
+diff --git a/drivers/filters/fltmgr/fltmgrint.h b/drivers/filters/fltmgr/fltmgrint.h
+index ebb848d75b3f1ab58b0dcec541d88711b8f3988e..77882e02342d0d668dc32f37c7bcc1bbbf269fa2 100644
+--- a/drivers/filters/fltmgr/fltmgrint.h
++++ b/drivers/filters/fltmgr/fltmgrint.h
+@@ -130,6 +130,7 @@ typedef struct _FLT_FILTER   // size = 0x120
+     UNICODE_STRING DiskInstanceName;
+     ULONG DiskInstanceFlags;
+     ULONGLONG DiskStartId;
++    LIST_ENTRY DiskVolumeContexts; /* Protected by FilterListLock. */
+ }  FLT_FILTER, *PFLT_FILTER;
+ 
+ typedef enum _FLT_INSTANCE_FLAGS
+@@ -332,6 +333,7 @@ typedef struct _FLT_VOLUME
+     ULONG TargetedOpenActiveCount;
+     EX_PUSH_LOCK TxVolContextListLock;
+     TREE_ROOT TxVolContexts;
++    LIST_ENTRY DiskVolumeContexts; /* Protected by FilterListLock. */
+ 
+     /* Assigned only for an instance search; protected by the frame's
+      * AttachedVolumes.rLock. Never reused by a replacement volume. */
+@@ -355,6 +357,10 @@ NTSTATUS FltpPrepareDiskBinding(PDEVICE_OBJECT Frame, PDEVICE_OBJECT Cdo, PDEVIC
+ VOID FltpActivateDiskBinding(PDEVICE_OBJECT Frame);
+ VOID FltpCloseDiskBinding(PDEVICE_OBJECT Frame);
+ BOOLEAN FltpSupportsDiskInstanceContexts(_In_ PFLT_FILTER Filter);
++BOOLEAN FltpSupportsDiskVolumeContext(_In_ PFLT_FILTER Filter);
++NTSTATUS FltpCheckDiskVolumeContext(PFLT_FILTER Filter, PFLT_VOLUME Volume);
++VOID FltpUnlinkVolumeContexts(PFLT_FILTER Filter, PFLT_VOLUME Volume, PLIST_ENTRY Retired);
++_IRQL_requires_max_(APC_LEVEL) VOID FltpReleaseVolumeContexts(PLIST_ENTRY Retired);
+ NTSTATUS FltpStartDiskInstances(PFLT_FILTER Filter);
+ VOID FltpRetireFilterInstances(PFLT_FILTER Filter);
+ LONG FltpCompareDiskAltitudes(PFLT_FILTER Left, PFLT_FILTER Right);

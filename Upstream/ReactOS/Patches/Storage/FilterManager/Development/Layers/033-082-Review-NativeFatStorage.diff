@@ -1,0 +1,140 @@
+diff --git a/ntoskrnl/include/internal/io.h b/ntoskrnl/include/internal/io.h
+index e1981d547ce27ac422ba1bd02a80ab2c96d4d03b..71ea0502e7dd24b2cdaf0b5f981192462265faf6 100644
+--- a/ntoskrnl/include/internal/io.h
++++ b/ntoskrnl/include/internal/io.h
+@@ -98,6 +98,8 @@
+ #ifdef FLTMGR_NATIVE_FAT_VOLUME
+ #define IOP_OPEN_MOUNTED_FAT_ROOT           0x04
+ 
++/* Apply the same endpoint exclusions at mount commit and at replay. */
++BOOLEAN IopIsNativeFixedDisk(PDEVICE_OBJECT Disk);
+ PDEVICE_OBJECT IopReferenceNativeFatDisk(PDEVICE_OBJECT FsVolume);
+ BOOLEAN IopCheckNativeFatMount(PDEVICE_OBJECT Disk, PDEVICE_OBJECT FsVolume, PVPB *VpbRef OPTIONAL);
+ BOOLEAN IopReserveNativeFatRoot(PDEVICE_OBJECT FsVolume);
+diff --git a/ntoskrnl/io/iomgr/file.c b/ntoskrnl/io/iomgr/file.c
+index 4fe6de888fc5a5a3cb3ab417f1382bffec314db3..f4ebc41aa3776c41f31ddb5a63f884c15d252e29 100644
+--- a/ntoskrnl/io/iomgr/file.c
++++ b/ntoskrnl/io/iomgr/file.c
+@@ -3150,11 +3150,15 @@ IoCreateFileSpecifyDeviceObjectHint(OUT PHANDLE FileHandle,
+ }
+ 
+ #ifdef FLTMGR_NATIVE_FAT_VOLUME
++#define NATIVE_FAT_STORAGE_BYTES 512
++
+ static NTSTATUS NTAPI
+-IopCompleteNativeFatStorage(PDEVICE_OBJECT DeviceObject, PIRP Irp, PVOID Context)
++IopSignalNativeFatStorage(PDEVICE_OBJECT DeviceObject, PIRP Irp, PVOID Context)
+ {
+     UNREFERENCED_PARAMETER(DeviceObject);
+     UNREFERENCED_PARAMETER(Irp);
++    /* Final access to the owned request's state. Stop the I/O manager
++     * from using its completion APC, copying buffers or freeing this IRP. */
+     KeSetEvent((PKEVENT)Context, IO_NO_INCREMENT, FALSE);
+     return STATUS_MORE_PROCESSING_REQUIRED;
+ }
+@@ -3168,34 +3172,55 @@ IopQueryNativeFatStorage(PDEVICE_OBJECT Top,
+                         ULONG OutputSize,
+                         PULONG_PTR Bytes)
+ {
+-    IO_STATUS_BLOCK Iosb = {0};
+     KEVENT Event;
+     PIRP Irp;
+-    KIRQL Irql;
++    PIO_STACK_LOCATION Stack;
++    PVOID Buffer;
+     BOOLEAN Good;
+ 
+-    /* These three read-only requests are METHOD_BUFFERED. Retain the IRP
+-     * at completion so neither an inline nor a pending completion uses
+-     * the generic IOSB/copy APC against our stack. Check size before copy. */
+-    ASSERT(IO_METHOD_FROM_CTL_CODE(Code) == METHOD_BUFFERED && OutputSize);
++    *Bytes = 0;
++    if (IO_METHOD_FROM_CTL_CODE(Code) != METHOD_BUFFERED ||
++        !OutputSize || OutputSize > NATIVE_FAT_STORAGE_BYTES || InputSize > OutputSize)
++        return FALSE;
++
++    /* Own both allocations; do not take over a synchronous builder IRP.
++     * On this pin a file-less builder can omit its final IOSB/event on an
++     * inline hard error. This completion works for inline and pending alike. */
++    Buffer = ExAllocatePoolWithTag(NonPagedPool, OutputSize, TAG_IOBUF);
++    if (!Buffer) return FALSE;
++    Irp = IoAllocateIrp(Top->StackSize, FALSE);
++    if (!Irp)
++    {
++        ExFreePoolWithTag(Buffer, TAG_IOBUF);
++        return FALSE;
++    }
++    RtlZeroMemory(Buffer, OutputSize);
++    if (InputSize) RtlCopyMemory(Buffer, Input, InputSize);
++    Irp->AssociatedIrp.SystemBuffer = Buffer;
++    Irp->Flags = IRP_BUFFERED_IO;
++    Irp->RequestorMode = KernelMode;
++    Irp->Tail.Overlay.Thread = PsGetCurrentThread();
++    Irp->IoStatus.Status = STATUS_NOT_SUPPORTED;
++    Stack = IoGetNextIrpStackLocation(Irp);
++    Stack->MajorFunction = IRP_MJ_DEVICE_CONTROL;
++    Stack->Parameters.DeviceIoControl.IoControlCode = Code;
++    Stack->Parameters.DeviceIoControl.InputBufferLength = InputSize;
++    Stack->Parameters.DeviceIoControl.OutputBufferLength = OutputSize;
+ 
+     KeInitializeEvent(&Event, NotificationEvent, FALSE);
+-    Irp = IoBuildDeviceIoControlRequest(Code, Top, Input, InputSize, Output,
+-                                        OutputSize, FALSE, &Event, &Iosb);
+-    if (!Irp) return FALSE;
+-    IoSetCompletionRoutine(Irp, IopCompleteNativeFatStorage, &Event, TRUE, TRUE, TRUE);
++    IoSetCompletionRoutine(Irp, IopSignalNativeFatStorage, &Event, TRUE, TRUE, TRUE);
+     (VOID)IoCallDriver(Top, Irp);
+     KeWaitForSingleObject(&Event, Executive, KernelMode, FALSE, NULL);
+ 
+-    *Bytes = Irp->IoStatus.Information;
+-    Good = NT_SUCCESS(Irp->IoStatus.Status) && *Bytes <= OutputSize;
+-    if (Good) RtlCopyMemory(Output, Irp->AssociatedIrp.SystemBuffer, *Bytes);
+-
+-    KeRaiseIrql(APC_LEVEL, &Irql);
+-    IopUnQueueIrpFromThread(Irp);
+-    KeLowerIrql(Irql);
+-    ExFreePool(Irp->AssociatedIrp.SystemBuffer);
++    Good = NT_SUCCESS(Irp->IoStatus.Status) && Irp->IoStatus.Status != STATUS_PENDING &&
++           Irp->IoStatus.Information && Irp->IoStatus.Information <= OutputSize;
++    if (Good)
++    {
++        *Bytes = Irp->IoStatus.Information;
++        RtlCopyMemory(Output, Buffer, *Bytes);
++    }
+     IoFreeIrp(Irp);
++    ExFreePoolWithTag(Buffer, TAG_IOBUF);
+     return Good;
+ }
+ 
+@@ -3213,15 +3238,15 @@ IopNativeFatLocalPartition(PDEVICE_OBJECT Disk)
+     union
+     {
+         STORAGE_DEVICE_DESCRIPTOR Device;
+-        UCHAR Bytes[512];
++        UCHAR Bytes[NATIVE_FAT_STORAGE_BYTES];
+     } Desc = {0};
+     ULONG_PTR Bytes;
+     BOOLEAN Local = FALSE;
+ 
+-    if (Top->DeviceType == FILE_DEVICE_DISK &&
++    if (IopIsNativeFixedDisk(Disk) && IopIsNativeFixedDisk(Top) &&
+         IopQueryNativeFatStorage(Top, IOCTL_DISK_GET_PARTITION_INFO_EX, NULL, 0,
+                                  &Part, sizeof(Part), &Bytes) &&
+-        Bytes >= sizeof(Part) && Part.PartitionNumber && Part.PartitionLength.QuadPart > 0 &&
++        Bytes == sizeof(Part) && Part.PartitionNumber && Part.PartitionLength.QuadPart > 0 &&
+         (Part.PartitionStyle == PARTITION_STYLE_MBR || Part.PartitionStyle == PARTITION_STYLE_GPT) &&
+         IopQueryNativeFatStorage(Top, IOCTL_STORAGE_QUERY_PROPERTY, &Query, sizeof(Query),
+                                  &Desc, sizeof(Desc), &Bytes) &&
+diff --git a/ntoskrnl/io/iomgr/volume.c b/ntoskrnl/io/iomgr/volume.c
+index 782db3984f5ec4c5af592d2dfa9d51a309bd21b5..2ae63b7d37d1f5107b549442715cdf559fd43e4b 100644
+--- a/ntoskrnl/io/iomgr/volume.c
++++ b/ntoskrnl/io/iomgr/volume.c
+@@ -245,7 +245,7 @@ IopReferenceVerifyVpb(IN PDEVICE_OBJECT DeviceObject,
+ }
+ 
+ #ifdef FLTMGR_NATIVE_FAT_VOLUME
+-static BOOLEAN
++BOOLEAN
+ IopIsNativeFixedDisk(PDEVICE_OBJECT Disk)
+ {
+     return Disk->DeviceType == FILE_DEVICE_DISK &&

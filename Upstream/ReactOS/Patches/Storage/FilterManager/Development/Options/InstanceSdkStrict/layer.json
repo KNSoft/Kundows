@@ -1,0 +1,10 @@
+{
+  "origin": "InstanceSdkStrictR4.patch",
+  "before_tree": "a625574ba4f6af25b437f12b0eedde3b9d7286fa",
+  "after_tree": "8a9e990677bbb751aba7103cf1694208aca11cf4",
+  "sha256": "38074c2d43c3fc3500f883cb693ba2e550acd1d9ae6eaeb56768e12169c74cbe",
+  "credit": "Kundows contributors, 2026-12-15 (MIT for independent additions). ReactOS DDK: Amine Khaldi; XDK iotypes.h response: Amine Khaldi and Timo Kreuzer (public domain per DDK notices and ntifs.template.h). XDK winnt_old.h: original notices retained; winnt.template.h carries a public-domain notice. Declaration introduced by Mark Jansen in ReactOS ee7f479c57623dffcf92507380a16d7b0a51dbb5 (Wine actctx 3.2-37c98396 sync); no relicensing of upstream material.",
+  "scope": "Standalone SDK option directly on layer 70. Four exact InstanceSdkR4 header images (Win8+ instance SupportedFeatures +36/+24 and RegistrationSdkR4). Additionally scope MSVC C++ C4200 push/disable/pop to ACTIVATION_CONTEXT_COMPATIBILITY_INFORMATION in xdk/winnt_old.h, preserving Elements[]. Mutually exclusive with InstanceSdkR4 and other layer-70 options. No runtime changes.",
+  "review": "InstanceSdkStrictR4.md",
+  "review_sha256": "11a8dd469ad532f17dc40a635fec6487e3f1f67e40b13cdd8f2ea05a18710225"
+}

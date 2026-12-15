@@ -1,0 +1,462 @@
+diff --git a/drivers/filters/fltmgr/DiskLifecycle.c b/drivers/filters/fltmgr/DiskLifecycle.c
+index 6ffa77d2475619294b5cf0797780e07e3f469a90..374aef3c44763f3a0040559dccef9f8fdc276301 100644
+--- a/drivers/filters/fltmgr/DiskLifecycle.c
++++ b/drivers/filters/fltmgr/DiskLifecycle.c
+@@ -24,6 +24,10 @@
+ #include "fltmgr.h"
+ #include "fltmgrint.h"
+ #include "CreateOwner.h"
++#ifdef FLTMGR_NATIVE_FAT_VOLUME
++#include "SetSnapshot.h"
++#define TAG_SET 'tsMF'
++#endif
+ 
+ #define TAG_VOLUME   'ovMF'
+ #define TAG_INSTANCE 'siMF'
+@@ -83,6 +87,13 @@ FltpCaptureDiskMount(VOID)
+ static BOOLEAN
+ LifecycleOnly(PFLT_FILTER F)
+ {
++#ifdef FLTMGR_NATIVE_FAT_VOLUME
++    /* This is instance eligibility, not registration. Only a configured
++     * filter with a captured operation can use the SET lifecycle. */
++    if (F->SetOperation)
++        return F->DiskInstanceName.Buffer && FltpSupportsDiskInstanceContexts(F) &&
++               !F->GenerateFileName && !F->NormalizeNameComponent && !F->NormalizeContextCleanup;
++#endif
+     return (FltpSupportsDiskInstanceContexts(F) || FltpSupportsDiskVolumeContext(F) ||
+             (FltpDiskSourceAvailable() && FltpSupportsDiskStreamContext(F))) &&
+            (!F->Operations || F->Operations->MajorFunction == IRP_MJ_OPERATION_END) &&
+@@ -164,6 +175,13 @@ StartTeardown(PFLT_INSTANCE I, FLT_INSTANCE_TEARDOWN_FLAGS Reason)
+     ExRundownCompleted(&I->Base.RundownRef);
+     ExWaitForRundownProtectionRelease(&I->CreateCalls);
+     ExRundownCompleted(&I->CreateCalls);
++#ifdef FLTMGR_NATIVE_FAT_VOLUME
++    if (I->Filter->SetOperation)
++    {
++        ExWaitForRundownProtectionRelease(&I->SetCalls);
++        ExRundownCompleted(&I->SetCalls);
++    }
++#endif
+     if (I->Filter->InstanceTeardownStart)
+         I->Filter->InstanceTeardownStart(&Objects, Reason);
+     KeSetEvent(&I->CreateStartDone, IO_NO_INCREMENT, FALSE);
+@@ -176,6 +194,13 @@ CompleteTeardown(PFLT_INSTANCE I, FLT_INSTANCE_TEARDOWN_FLAGS Reason)
+ 
+     ExWaitForRundownProtectionRelease(&I->CreateOwners);
+     ExRundownCompleted(&I->CreateOwners);
++#ifdef FLTMGR_NATIVE_FAT_VOLUME
++    if (I->Filter->SetOperation)
++    {
++        ExWaitForRundownProtectionRelease(&I->SetOwners);
++        ExRundownCompleted(&I->SetOwners);
++    }
++#endif
+     if (I->Filter->InstanceTeardownComplete)
+         I->Filter->InstanceTeardownComplete(&Objects, Reason);
+     LockLifecycle();
+@@ -424,6 +449,13 @@ AttachInstance(PFLT_FILTER F, PFLT_VOLUME V, PCUNICODE_STRING Name,
+                 ExInitializeRundownProtection(&I->CreateCalls);
+                 ExInitializeRundownProtection(&I->CreateOwners);
+                 KeInitializeEvent(&I->CreateStartDone, NotificationEvent, FALSE);
++#ifdef FLTMGR_NATIVE_FAT_VOLUME
++                if (F->SetOperation)
++                {
++                    ExInitializeRundownProtection(&I->SetCalls);
++                    ExInitializeRundownProtection(&I->SetOwners);
++                }
++#endif
+                 KeInitializeSpinLock(&I->ContextLock);
+                 InitializeListHead(&I->DiskStreamLinks);
+                 I->Flags = INSFL_INITING;
+@@ -1155,8 +1187,9 @@ RetireDiskVolume(PFLTMGR_DEVICE_EXTENSION Edge)
+     }
+ 
+     StartTeardowns(&Batch, FLTFL_INSTANCE_TEARDOWN_VOLUME_DISMOUNT);
+-    /* Also covers a snapshot whose instance was taken by an independent
+-     * detach/stop. Its unlink winner runs Start, not the volume batch. */
++    /* The binding/lower gate covers CREATE and SET, including a snapshot
++     * whose instance was taken by an independent detach/stop. Its unlink
++     * winner runs Start, not the volume batch. */
+     ExWaitForRundownProtectionRelease(&Edge->DiskCreateOwners);
+     ExRundownCompleted(&Edge->DiskCreateOwners);
+     CompleteTeardowns(&Batch, FLTFL_INSTANCE_TEARDOWN_VOLUME_DISMOUNT);
+@@ -1169,6 +1202,166 @@ RetireDiskVolume(PFLTMGR_DEVICE_EXTENSION Edge)
+     FreeVolume(V);
+ }
+ 
++#ifdef FLTMGR_NATIVE_FAT_VOLUME
++/* A selected instance pins its parents; execution has a shorter lifetime.
++ * Acquire before testing all monotone closes. The interlocked unlink marks
++ * and DiskClosed/Detaching precede the wait for SetCalls. If close wins,
++ * yield the call credit immediately; otherwise Start must join this call.
++ * No ERESOURCE, pageable state or wait on the lower completion path. */
++BOOLEAN
++FltpEnterSetCall(PFLT_INSTANCE Instance)
++{
++    if (FlagOn(Instance->Base.Flags, FLT_OBFL_DRAINING) ||
++        !ExAcquireRundownProtection(&Instance->SetCalls))
++        return FALSE;
++    if (!FlagOn(Instance->Base.Flags | Instance->Filter->Base.Flags, FLT_OBFL_DRAINING) &&
++        !VolumeLeaving(Instance->Volume))
++        return TRUE;
++    ExReleaseRundownProtection(&Instance->SetCalls);
++    return FALSE;
++}
++
++VOID
++FltpLeaveSetCall(PFLT_INSTANCE Instance)
++{
++    ExReleaseRundownProtection(&Instance->SetCalls);
++}
++
++VOID
++FltpWaitSetStart(PFLT_INSTANCE Instance)
++{
++    /* The event belongs to the one shared teardown, including NULL Start. */
++    FLT_ASSERT(KeGetCurrentIrql() == PASSIVE_LEVEL);
++    KeWaitForSingleObject(&Instance->CreateStartDone, Executive, KernelMode, FALSE, NULL);
++}
++
++VOID
++FltpReleaseSet(FLTP_SET_SNAPSHOT *Snapshot)
++{
++    PFLTMGR_DEVICE_EXTENSION Edge = Snapshot->Frame->DeviceExtension;
++    ULONG i = Snapshot->Count;
++
++    while (i)
++    {
++        PFLT_INSTANCE Instance = Snapshot->Layer[--i].Instance;
++        ExReleaseRundownProtection(&Instance->SetOwners);
++    }
++    ExFreePoolWithTag(Snapshot, TAG_SET);
++    ExReleaseRundownProtection(&Edge->DiskCreateOwners);
++}
++
++/* FilterListLock protects both passes, including stop vs. instance unlink.
++ * This producer offers ordinary nonpaging file SETs, never DASD handles.
++ * SKIP_CACHED_IO applies to reads/writes only. */
++static const FLT_OPERATION_REGISTRATION *
++SetOperation(PFLT_INSTANCE Instance)
++{
++    PFLT_FILTER F = Instance->Filter;
++    const FLT_OPERATION_REGISTRATION *Op = F->SetOperation;
++
++    if (!Op || Instance->Flags || FlagOn(Instance->Base.Flags | F->Base.Flags, FLT_OBFL_DRAINING) ||
++        FlagOn(Op->Flags, FLTFL_OPERATION_REGISTRATION_SKIP_NON_DASD_IO))
++        return NULL;
++    return Op;
++}
++
++static BOOLEAN
++SameMountedSet(PFLT_VOLUME Volume, PFILE_OBJECT File)
++{
++    PDEVICE_OBJECT Disk = Volume->DiskDeviceObject;
++    PVPB Vpb;
++    KIRQL Irql;
++    BOOLEAN Same;
++
++    if (File->DeviceObject != Disk) return FALSE;
++    IoAcquireVpbSpinLock(&Irql);
++    Vpb = File->Vpb;
++    Same = Vpb && Vpb == Disk->Vpb && Vpb->RealDevice == Disk &&
++           Vpb->DeviceObject == Volume->FileSystemDeviceObject &&
++           (Vpb->Flags & (VPB_MOUNTED | VPB_REMOVE_PENDING | VPB_RAW_MOUNT)) == VPB_MOUNTED;
++    IoReleaseVpbSpinLock(Irql);
++    return Same;
++}
++
++NTSTATUS
++FltpSnapshotSet(PDEVICE_OBJECT Frame, PIRP Irp, PFILE_OBJECT File,
++                PDEVICE_OBJECT Lower, FLTP_SET_SNAPSHOT **Result)
++{
++    PIO_STACK_LOCATION Stack = IoGetCurrentIrpStackLocation(Irp);
++    PFLTMGR_DEVICE_EXTENSION Edge = Frame->DeviceExtension;
++    FLTP_SET_SNAPSHOT *Snapshot = NULL;
++    PFLT_VOLUME V;
++    PLIST_ENTRY Head, Link;
++    SIZE_T Count = 0, Bytes;
++    NTSTATUS Status = STATUS_NOT_FOUND;
++
++    *Result = NULL;
++    FLT_ASSERT(KeGetCurrentIrql() == PASSIVE_LEVEL);
++    /* Recheck this delivery, not its provenance. Only the original SET
++     * producer handoff supplies Frame/File/Lower and the captured buffer. */
++    if (Stack->DeviceObject != Frame || Stack->FileObject != File ||
++        Stack->MajorFunction != IRP_MJ_SET_INFORMATION ||
++        (Stack->Parameters.SetFile.FileInformationClass != FileBasicInformation &&
++         Stack->Parameters.SetFile.FileInformationClass != FileEndOfFileInformation))
++        return Status;
++
++    KeEnterCriticalRegion();
++    ExAcquireResourceSharedLite(&FilterListLock, TRUE);
++    /* Close is exclusive here. DiskOwner is unreadable until Published. */
++    if (!FltpReadSetFrameReady(Frame, Lower)) goto Unlock;
++    V = Edge->DiskOwner;
++    if (!V || VolumeLeaving(V) || V->DeviceObject != Frame ||
++        V->FileSystemDeviceObject != Lower || Edge->DiskFsVolume != Lower ||
++        V->DiskDeviceObject != Edge->DiskStorage)
++        goto Unlock;
++    Head = &V->InstanceList.rList;
++    for (Link = Head->Flink; Link != Head; Link = Link->Flink)
++        if (SetOperation(CONTAINING_RECORD(Link, FLT_INSTANCE, Base.PrimaryLink)))
++            ++Count;
++    if (!Count || !SameMountedSet(V, File)) goto Unlock;
++
++    Status = STATUS_INSUFFICIENT_RESOURCES;
++    if (Count > MAXULONG ||
++        Count > (MAXULONG_PTR - FIELD_OFFSET(FLTP_SET_SNAPSHOT, Layer)) / sizeof(FLTP_SET_SUBSCRIPTION))
++        goto Unlock;
++    Bytes = FIELD_OFFSET(FLTP_SET_SNAPSHOT, Layer) + Count * sizeof(FLTP_SET_SUBSCRIPTION);
++    Snapshot = ExAllocatePoolWithTag(NonPagedPool, Bytes, TAG_SET);
++    if (!Snapshot) goto Unlock;
++
++    /* Share only the post-Start binding loan, never DiskAdmission. It
++     * holds the frame and real lower references across dispatch return. */
++    Status = STATUS_FLT_DELETING_OBJECT;
++    if (!ExAcquireRundownProtection(&Edge->DiskCreateOwners))
++    {
++        ExFreePoolWithTag(Snapshot, TAG_SET);
++        Snapshot = NULL;
++        goto Unlock;
++    }
++    Snapshot->Frame = V->DeviceObject;
++    Snapshot->Lower = V->FileSystemDeviceObject;
++    Snapshot->Count = 0;
++    for (Link = Head->Flink; Link != Head; Link = Link->Flink)
++    {
++        PFLT_INSTANCE I = CONTAINING_RECORD(Link, FLT_INSTANCE, Base.PrimaryLink);
++        const FLT_OPERATION_REGISTRATION *Op = SetOperation(I);
++        if (!Op) continue;
++        if (!ExAcquireRundownProtection(&I->SetOwners)) goto Unlock;
++        Snapshot->Layer[Snapshot->Count].Instance = I;
++        Snapshot->Layer[Snapshot->Count++].Operation = Op;
++    }
++    /* Physical departure can set Detaching without the lifecycle lock. */
++    if (VolumeLeaving(V)) goto Unlock;
++    *Result = Snapshot;
++    Status = STATUS_SUCCESS;
++
++Unlock:
++    ExReleaseResourceLite(&FilterListLock);
++    KeLeaveCriticalRegion();
++    if (Snapshot && !NT_SUCCESS(Status)) FltpReleaseSet(Snapshot);
++    return Status;
++}
++#endif
++
+ /* Prepare before exposing the frame DO to dispatch. An existing-volume
+  * producer supplies a referenced storage DO; on a successful lower FAT mount
+  * it supplies the *real* storage DO and the cut saved on lower success. At the
+diff --git a/drivers/filters/fltmgr/Filter.c b/drivers/filters/fltmgr/Filter.c
+index 426b1a22eabf7a497fcb8407e4e4c496ae576de6..707f347c2b738f3914c396ba7a846862df486499 100644
+--- a/drivers/filters/fltmgr/Filter.c
++++ b/drivers/filters/fltmgr/Filter.c
+@@ -110,13 +110,21 @@ FltpCaptureRegistration(_In_ const FLT_REGISTRATION *Input,
+     Captured->Version = FLT_REGISTRATION_VERSION_0200;
+     Captured->Flags = Flags;
+     Captured->ContextRegistration = Context;
+-    /* The CREATE owner is not the whole public CREATE contract. Neither
+-     * 2.00 table syntax nor a particular Pre/Post pair can restrict the
+-     * client's legal operations to what this backend implements. Keep
+-     * active registration closed before allocation, config or publication. */
++    /* Table storage is not execution support. Neither CREATE nor SET can
++     * restrict legal outcomes by callback shape (including post-only).
++     * Reject every active table before allocation, config or publication. */
++#ifdef FLTMGR_NATIVE_FAT_VOLUME
++    /* Normalize END-only once. Never consult that caller buffer again
++     * after deciding that this is a passive registration. */
++    Captured->OperationRegistration =
++        (Operations && Operations->MajorFunction != IRP_MJ_OPERATION_END) ? Operations : NULL;
++    if (Captured->OperationRegistration)
++        return STATUS_NOT_SUPPORTED;
++#else
+     if (Operations && Operations->MajorFunction != IRP_MJ_OPERATION_END)
+         return STATUS_NOT_SUPPORTED;
+     Captured->OperationRegistration = NULL; /* 2.00 END-only is passive. */
++#endif
+     READ_REGISTRATION_FIELD(FilterUnloadCallback, Captured->FilterUnloadCallback);
+     READ_REGISTRATION_FIELD(InstanceSetupCallback, Captured->InstanceSetupCallback);
+     READ_REGISTRATION_FIELD(InstanceQueryTeardownCallback, Captured->InstanceQueryTeardownCallback);
+@@ -129,6 +137,62 @@ FltpCaptureRegistration(_In_ const FLT_REGISTRATION *Input,
+     return STATUS_SUCCESS;
+ }
+ 
++#ifdef FLTMGR_NATIVE_FAT_VOLUME
++#define TAG_OPERATIONS 'poMF'
++
++/* Unpublished filter, after admission only. Count a standard END-terminated
++ * array, then validate and index the manager's own copy. No client table
++ * pointer or auxiliary registration scheme survives publication. */
++static NTSTATUS
++FltpHoldOperations(PFLT_FILTER Filter, const FLT_OPERATION_REGISTRATION *Input)
++{
++    BOOLEAN Seen[MAXUCHAR + 1] = {FALSE};
++    ULONG Count = 0, i;
++    PFLT_OPERATION_REGISTRATION Copy;
++    const FLT_OPERATION_REGISTRATION *Set = NULL;
++
++    FLT_ASSERT(!Filter->Operations && !Filter->SetOperation);
++    if (!Input || Input->MajorFunction == IRP_MJ_OPERATION_END) return STATUS_SUCCESS;
++
++    /* MajorFunction is one byte; at most one row per non-END value. */
++    while (Input[Count].MajorFunction != IRP_MJ_OPERATION_END)
++    {
++        if (Count == MAXUCHAR) return STATUS_INVALID_PARAMETER;
++        ++Count;
++    }
++    Copy = ExAllocatePoolWithTag(NonPagedPool, (Count + 1) * sizeof(*Copy), TAG_OPERATIONS);
++    if (!Copy) return STATUS_INSUFFICIENT_RESOURCES;
++    RtlCopyMemory(Copy, Input, Count * sizeof(*Copy));
++    RtlZeroMemory(&Copy[Count], sizeof(*Copy));
++    Copy[Count].MajorFunction = IRP_MJ_OPERATION_END;
++    for (i = 0; i < Count; ++i)
++    {
++        UCHAR Major = Copy[i].MajorFunction;
++        if (Major == IRP_MJ_OPERATION_END || Seen[Major] || Copy[i].Reserved1 ||
++            (!Copy[i].PreOperation && !Copy[i].PostOperation))
++        {
++            ExFreePoolWithTag(Copy, TAG_OPERATIONS);
++            return STATUS_INVALID_PARAMETER;
++        }
++        Seen[Major] = TRUE;
++        if (Major == IRP_MJ_SET_INFORMATION) Set = &Copy[i];
++    }
++    Filter->Operations = Copy;
++    Filter->SetOperation = Set;
++    return STATUS_SUCCESS;
++}
++
++static VOID
++FltpReleaseOperations(PFLT_FILTER Filter)
++{
++    if (Filter->Operations)
++    {
++        ExFreePoolWithTag((PVOID)Filter->Operations, TAG_OPERATIONS);
++        Filter->Operations = Filter->SetOperation = NULL;
++    }
++}
++#endif
++
+ /* Unload.c arbitrates callback delivery and ordinary unregistration. */
+ BOOLEAN FltpUnlinkFilter(_In_ PFLT_FILTER Filter, _Inout_ PLIST_ENTRY RetiredContexts);
+ 
+@@ -300,6 +364,14 @@ FltRegisterFilter(_In_ PDRIVER_OBJECT DriverObject,
+     /* We got this far, assume success from here */
+     Status = STATUS_SUCCESS;
+ 
++#ifdef FLTMGR_NATIVE_FAT_VOLUME
++    if (Registration->OperationRegistration)
++    {
++        Status = FltpHoldOperations(Filter, Registration->OperationRegistration);
++        if (!NT_SUCCESS(Status)) goto Quit;
++    }
++#endif
++
+     /* Check if the caller requested any context data */
+     if (Registration->ContextRegistration)
+     {
+@@ -367,6 +439,9 @@ Quit:
+         FltpFreeUnicodeString(&Filter->DiskInstanceName);
+         if (Filter->SupportedContextsListHead)
+             ExFreePoolWithTag(Filter->SupportedContextsListHead, FM_TAG_CONTEXT_REGISTA);
++#ifdef FLTMGR_NATIVE_FAT_VOLUME
++        FltpReleaseOperations(Filter);
++#endif
+         ExDeleteResourceLite(&Filter->InstanceList.rLock);
+         ExFreePoolWithTag(Filter, FM_TAG_FILTER);
+     }
+@@ -391,6 +466,10 @@ FltUnregisterFilter(_In_ PFLT_FILTER Filter)
+     ExWaitForRundownProtectionRelease(&Filter->Base.RundownRef);
+     ExRundownCompleted(&Filter->Base.RundownRef);
+     ASSERT(IsListEmpty(&Filter->InstanceList.rList));
++#ifdef FLTMGR_NATIVE_FAT_VOLUME
++    /* Includes an instance taken by another detach/retirement owner. */
++    FltpReleaseOperations(Filter);
++#endif
+     ExDeleteResourceLite(&Filter->InstanceList.rLock);
+     FltpFreeUnicodeString(&Filter->DefaultAltitude);
+     FltpFreeUnicodeString(&Filter->DiskInstanceName);
+diff --git a/drivers/filters/fltmgr/SetSnapshot.h b/drivers/filters/fltmgr/SetSnapshot.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..171ccf35d9e598bb4d7e8aa67819920dce120173
+--- /dev/null
++++ b/drivers/filters/fltmgr/SetSnapshot.h
+@@ -0,0 +1,49 @@
++/* SPDX-License-Identifier: MIT */
++#pragma once
++
++#ifdef FLTMGR_NATIVE_FAT_VOLUME
++#include "fltmgr.h"
++
++/* Nonpaged membership only. The continuation owns the IRP, open file,
++ * callback data, post debts and its own synchronization. Never reacquire
++ * membership on a resume. The array is in descending instance altitude. */
++typedef struct _FLTP_SET_SUBSCRIPTION
++{
++    PFLT_INSTANCE Instance;
++    const FLT_OPERATION_REGISTRATION *Operation; /* Pre, Post, or both. */
++} FLTP_SET_SUBSCRIPTION;
++
++typedef struct _FLTP_SET_SNAPSHOT
++{
++    PDEVICE_OBJECT Frame;
++    PDEVICE_OBJECT Lower;
++    ULONG Count;
++    FLTP_SET_SUBSCRIPTION Layer[ANYSIZE_ARRAY];
++} FLTP_SET_SNAPSHOT;
++
++/* Only at the original producer handoff for SET, before the first callback.
++ * NOT_FOUND: no subscription. Other failures are not an empty result. */
++_IRQL_requires_(PASSIVE_LEVEL)
++NTSTATUS
++FltpSnapshotSet(PDEVICE_OBJECT Frame, PIRP Irp, PFILE_OBJECT File,
++                PDEVICE_OBJECT Lower, FLTP_SET_SNAPSHOT **Result);
++
++/* Hold the snapshot across all uses of a layer. Enter for each normal
++ * invocation (including post-only admission); leave immediately on return,
++ * BEFORE waiting for a retained operation. Never leave a failed entry. */
++_IRQL_requires_max_(DISPATCH_LEVEL)
++BOOLEAN FltpEnterSetCall(PFLT_INSTANCE Instance);
++
++_IRQL_requires_max_(DISPATCH_LEVEL)
++VOID FltpLeaveSetCall(PFLT_INSTANCE Instance);
++
++/* Only for an owed, not yet invoked post denied normal entry. Defer to
++ * an independent passive continuation, never wait inside Start/handback.
++ * The snapshot alone protects the one draining notification. */
++_IRQL_requires_(PASSIVE_LEVEL)
++VOID FltpWaitSetStart(PFLT_INSTANCE Instance);
++
++/* Once, after the last use by dispatch, callbacks and continuations. */
++_IRQL_requires_max_(DISPATCH_LEVEL)
++VOID FltpReleaseSet(FLTP_SET_SNAPSHOT *Snapshot);
++#endif
+diff --git a/drivers/filters/fltmgr/fltmgrint.h b/drivers/filters/fltmgr/fltmgrint.h
+index edf8f6aab1aa59efef259806c978a052b65bbe77..30c1401f79dd9ccab7275e21f5ad7920b9d03379 100644
+--- a/drivers/filters/fltmgr/fltmgrint.h
++++ b/drivers/filters/fltmgr/fltmgrint.h
+@@ -112,7 +112,12 @@ typedef struct _FLT_FILTER   // size = 0x120
+     PFLT_GENERATE_FILE_NAME GenerateFileName;
+     PFLT_NORMALIZE_NAME_COMPONENT NormalizeNameComponent;
+     PFLT_NORMALIZE_CONTEXT_CLEANUP NormalizeContextCleanup;
++#ifdef FLTMGR_NATIVE_FAT_VOLUME
++    const FLT_OPERATION_REGISTRATION *Operations;   /* Owned, terminated, nonpaged. */
++    const FLT_OPERATION_REGISTRATION *SetOperation; /* Within Operations, if present. */
++#else
+     PFLT_OPERATION_REGISTRATION Operations;
++#endif
+     PFLT_FILTER_UNLOAD_CALLBACK OldDriverUnload;
+     FLT_MUTEX_LIST_HEAD ActiveOpens;
+     FLT_MUTEX_LIST_HEAD ConnectionList;
+@@ -160,6 +165,10 @@ typedef struct _FLT_INSTANCE   // size = 0x144 (324)
+     EX_RUNDOWN_REF CreateCalls;  /* Executing callbacks, not pended ownership. */
+     EX_RUNDOWN_REF CreateOwners; /* Selected CREATEs through posts/continuation. */
+     KEVENT CreateStartDone;      /* Start has returned (or was NULL); late drain may run. */
++#ifdef FLTMGR_NATIVE_FAT_VOLUME
++    EX_RUNDOWN_REF SetCalls;     /* Normal invocation only; joined before Start. */
++    EX_RUNDOWN_REF SetOwners;    /* Selected requests; joined after the batch's Starts. */
++#endif
+     PFLT_CONTEXT Context;
+     PVOID TrackCompletionNodes; //PRACK_COMPLETION_NODES
+     PVOID CallbackNodes[50]; //PCALLBACK_NODE

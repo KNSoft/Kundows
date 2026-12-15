@@ -1,0 +1,245 @@
+diff --git a/drivers/filters/fltmgr/VolumeName.c b/drivers/filters/fltmgr/VolumeName.c
+index 40fb54c39be22834a3e9667e92388c777980031d..cc8eb19943dcf53bbd9a9150f97c2693501b2874 100644
+--- a/drivers/filters/fltmgr/VolumeName.c
++++ b/drivers/filters/fltmgr/VolumeName.c
+@@ -6,6 +6,7 @@
+ 
+ #include "fltmgr.h"
+ #include "fltmgrint.h"
++#include <mountmgr.h>
+ 
+ #define VOLUME_NATIVE_PREFIX L"\\Device\\HarddiskVolume"
+ #define VOLUME_DOS_PREFIX L"\\??\\"
+@@ -229,3 +230,220 @@ FltGetVolumeFromName(
+         *RetVolume = Volume;
+     return Status;
+ }
++
++/* The caller owns a live volume throughout. Check publication, the current
++ * VPB and identity on both sides of the wait, including for size probes.
++ * A replacement with the same device name is not the caller's volume. */
++static NTSTATUS
++FltpCheckGuidVolume(_In_ PFLT_VOLUME Volume)
++{
++    PFLT_VOLUME Published;
++    NTSTATUS Status;
++
++    Status = FltpReferencePublishedVolumeByName(FltpDiskFrame(), &Volume->DeviceName, &Published);
++    if (!NT_SUCCESS(Status))
++        return Status;
++    if (Published != Volume)
++        Status = STATUS_FLT_VOLUME_NOT_FOUND;
++    else
++    {
++#ifdef FLTMGR_NATIVE_FAT_VOLUME
++        /* The native owner inserts the list row before finishing setup.
++         * Require its completed existing-volume binding as well. */
++        KeEnterCriticalRegion();
++        ExAcquireResourceSharedLite(&FilterListLock, TRUE);
++        Status = FltpCheckDirectoryVolume(Volume);
++        ExReleaseResourceLite(&FilterListLock);
++        KeLeaveCriticalRegion();
++#else
++        PFLTMGR_DEVICE_EXTENSION Edge = Volume->DeviceObject->DeviceExtension;
++        if (!Edge || !Edge->IsFastFatVolume || Edge->DiskSawMount)
++            Status = STATUS_NOT_SUPPORTED;
++#endif
++    }
++    FltObjectDereference(Published);
++    return Status;
++}
++
++#define VOLUME_GUID_CHARS 48 /* \??\Volume{8-4-4-4-12}, without a trailing slash */
++#define TAG_MOUNT_POINTS 'pgMF'
++#define MAX_MOUNT_POINTS_BYTES (1024 * 1024)
++
++static BOOLEAN
++FltpMountFieldFits(ULONG Start, ULONG Size, ULONG Offset, USHORT Length)
++{
++    return Offset >= Start && Offset <= Size && Length <= Size - Offset;
++}
++
++static NTSTATUS
++FltpFindVolumeGuid(
++    _In_ PMOUNTMGR_MOUNT_POINTS Points,
++    _In_ PCUNICODE_STRING DeviceName,
++    _Out_writes_(VOLUME_GUID_CHARS) PWCHAR Result)
++{
++    const ULONG Header = FIELD_OFFSET(MOUNTMGR_MOUNT_POINTS, MountPoints);
++    const ULONG Prefix = RTL_NUMBER_OF(L"\\??\\Volume") - 1;
++    ULONG Start, i;
++
++    if (Points->Size < Header ||
++        Points->NumberOfMountPoints > (Points->Size - Header) / sizeof(MOUNTMGR_MOUNT_POINT))
++        return STATUS_DATA_ERROR;
++    Start = Header + Points->NumberOfMountPoints * sizeof(MOUNTMGR_MOUNT_POINT);
++    for (i = 0; i < Points->NumberOfMountPoints; ++i)
++    {
++        PMOUNTMGR_MOUNT_POINT Point = &Points->MountPoints[i];
++        UNICODE_STRING Device, Link, Text;
++        GUID Guid;
++
++        /* QueryPointsFromMemory omits the unique ID for offline links.
++         * Offsets are relative to the result, not to the individual row. */
++        if (!Point->UniqueIdLength)
++            continue;
++        if (!FltpMountFieldFits(Start, Points->Size, Point->UniqueIdOffset, Point->UniqueIdLength) ||
++            !FltpMountFieldFits(Start, Points->Size, Point->DeviceNameOffset, Point->DeviceNameLength) ||
++            !FltpMountFieldFits(Start, Points->Size, Point->SymbolicLinkNameOffset, Point->SymbolicLinkNameLength) ||
++            ((Point->DeviceNameOffset | Point->DeviceNameLength |
++              Point->SymbolicLinkNameOffset | Point->SymbolicLinkNameLength) & 1))
++            return STATUS_DATA_ERROR;
++
++        Device.Buffer = (PWCHAR)((PUCHAR)Points + Point->DeviceNameOffset);
++        Device.Length = Device.MaximumLength = Point->DeviceNameLength;
++        if (!RtlEqualUnicodeString(&Device, DeviceName, TRUE))
++            continue;
++        Link.Buffer = (PWCHAR)((PUCHAR)Points + Point->SymbolicLinkNameOffset);
++        Link.Length = Link.MaximumLength = Point->SymbolicLinkNameLength;
++        if (!MOUNTMGR_IS_NT_VOLUME_NAME(&Link) && !MOUNTMGR_IS_NT_VOLUME_NAME_WB(&Link))
++            continue;
++
++        /* The macros check punctuation, not the hex digits. Keep the
++         * actual spelling from MountMgr; its strings are counted. */
++        Text.Buffer = Link.Buffer + Prefix;
++        Text.Length = Text.MaximumLength = (USHORT)((VOLUME_GUID_CHARS - Prefix) * sizeof(WCHAR));
++        if (NT_SUCCESS(RtlGUIDFromString(&Text, &Guid)))
++        {
++            RtlCopyMemory(Result, Link.Buffer, VOLUME_GUID_CHARS * sizeof(WCHAR));
++            return STATUS_SUCCESS;
++        }
++    }
++    return STATUS_FLT_VOLUME_NOT_FOUND;
++}
++
++/* A device-name selector would make this pin's MountMgr reopen the
++ * storage device. An empty triple reads only its in-memory list. */
++static NTSTATUS
++FltpQueryVolumeGuid(
++    _In_ PDEVICE_OBJECT MountMgr,
++    _In_ PCUNICODE_STRING DeviceName,
++    _Out_writes_(VOLUME_GUID_CHARS) PWCHAR Result)
++{
++    MOUNTMGR_MOUNT_POINT Input = {0};
++    PMOUNTMGR_MOUNT_POINTS Points;
++    ULONG Attempt, Size = PAGE_SIZE;
++    NTSTATUS Status;
++
++    for (Attempt = 0; Attempt < 3; ++Attempt)
++    {
++        IO_STATUS_BLOCK Iosb = {0};
++        KEVENT Event;
++        PIRP Irp;
++
++        Points = ExAllocatePoolWithTag(PagedPool, Size, TAG_MOUNT_POINTS);
++        if (!Points)
++            return STATUS_INSUFFICIENT_RESOURCES;
++        KeInitializeEvent(&Event, NotificationEvent, FALSE);
++        Irp = IoBuildDeviceIoControlRequest(IOCTL_MOUNTMGR_QUERY_POINTS, MountMgr,
++                                            &Input, sizeof(Input), Points, Size,
++                                            FALSE, &Event, &Iosb);
++        if (!Irp)
++        {
++            ExFreePoolWithTag(Points, TAG_MOUNT_POINTS);
++            return STATUS_INSUFFICIENT_RESOURCES;
++        }
++        Status = IoCallDriver(MountMgr, Irp);
++        if (Status == STATUS_PENDING)
++        {
++            KeWaitForSingleObject(&Event, Executive, KernelMode, FALSE, NULL);
++            Status = Iosb.Status;
++        }
++        if (Status == STATUS_SUCCESS || Status == STATUS_BUFFER_OVERFLOW)
++        {
++            if (Iosb.Status != Status || Iosb.Information < sizeof(*Points) || Iosb.Information > Size)
++                Status = STATUS_DATA_ERROR;
++            else if (Status == STATUS_SUCCESS)
++                Status = Points->Size != Iosb.Information ? STATUS_DATA_ERROR :
++                         FltpFindVolumeGuid(Points, DeviceName, Result);
++            else if (Points->Size <= Size || Points->Size > MAX_MOUNT_POINTS_BYTES)
++                Status = STATUS_INVALID_BUFFER_SIZE;
++            else
++                Size = Points->Size;
++        }
++        else if (NT_SUCCESS(Status))
++            Status = STATUS_DATA_ERROR;
++        ExFreePoolWithTag(Points, TAG_MOUNT_POINTS);
++        if (Status != STATUS_BUFFER_OVERFLOW)
++            return Status;
++    }
++    return STATUS_RETRY;
++}
++
++/* NT 5.2: ordinary PASSIVE calls only. The caller must not be in a mount
++ * callback or InstanceSetup; MountMgr can already hold its device lock. */
++_Must_inspect_result_
++_IRQL_requires_max_(PASSIVE_LEVEL)
++CODE_SEG("PAGE")
++NTSTATUS
++FLTAPI
++FltGetVolumeGuidName(
++    _In_ PFLT_VOLUME Volume,
++    _Inout_opt_ PUNICODE_STRING VolumeGuidName,
++    _Out_opt_ PULONG BufferSizeNeeded)
++{
++    UNICODE_STRING Manager = RTL_CONSTANT_STRING(MOUNTMGR_DEVICE_NAME);
++    WCHAR Name[VOLUME_GUID_CHARS];
++    PFILE_OBJECT File;
++    PDEVICE_OBJECT MountMgr, Disk;
++    NTSTATUS Status;
++
++    PAGED_CODE();
++    if (BufferSizeNeeded) *BufferSizeNeeded = 0;
++    if (VolumeGuidName) VolumeGuidName->Length = 0;
++    if (!Volume || (!VolumeGuidName && !BufferSizeNeeded))
++        return STATUS_INVALID_PARAMETER;
++    if (KeGetCurrentIrql() != PASSIVE_LEVEL || KeAreAllApcsDisabled() || IoGetTopLevelIrp())
++        return STATUS_INVALID_DEVICE_STATE;
++    Disk = Volume->DiskDeviceObject;
++    if (FlagOn(Volume->Flags, VOLFL_NETWORK_FILESYSTEM) || !Disk ||
++        FlagOn(Disk->Characteristics, FILE_REMOTE_DEVICE) ||
++        (Disk->DeviceType != FILE_DEVICE_DISK && Disk->DeviceType != FILE_DEVICE_VIRTUAL_DISK))
++        return STATUS_INVALID_DEVICE_REQUEST;
++    if (Volume->FileSystemType != FLT_FSTYPE_FAT ||
++        FlagOn(Volume->Flags, VOLFL_MOUNTING | VOLFL_PENDING_MOUNT_SETUP_NOTIFIES))
++        return STATUS_NOT_SUPPORTED;
++    if (!Volume->DeviceObject || !Volume->FileSystemDeviceObject || !Volume->DeviceName.Buffer ||
++        !Volume->DeviceName.Length || Volume->DeviceName.Length % sizeof(WCHAR) ||
++        Volume->DeviceName.Length > Volume->DeviceName.MaximumLength)
++        return STATUS_FLT_VOLUME_NOT_FOUND;
++
++    Status = FltpCheckGuidVolume(Volume);
++    if (!NT_SUCCESS(Status))
++        return Status;
++    Status = IoGetDeviceObjectPointer(&Manager, FILE_READ_ATTRIBUTES, &File, &MountMgr);
++    if (!NT_SUCCESS(Status))
++        return Status;
++    Status = FltpQueryVolumeGuid(MountMgr, &Volume->DeviceName, Name);
++    ObDereferenceObject(File);
++    if (!NT_SUCCESS(Status))
++        return Status;
++    Status = FltpCheckGuidVolume(Volume);
++    if (!NT_SUCCESS(Status))
++        return Status;
++
++    if (BufferSizeNeeded) *BufferSizeNeeded = sizeof(Name);
++    if (!VolumeGuidName || !VolumeGuidName->Buffer || VolumeGuidName->MaximumLength < sizeof(Name))
++        return STATUS_BUFFER_TOO_SMALL;
++    RtlCopyMemory(VolumeGuidName->Buffer, Name, sizeof(Name));
++    VolumeGuidName->Length = sizeof(Name);
++    if (VolumeGuidName->MaximumLength >= sizeof(Name) + sizeof(WCHAR))
++        VolumeGuidName->Buffer[VOLUME_GUID_CHARS] = UNICODE_NULL;
++    return STATUS_SUCCESS;
++}
+diff --git a/drivers/filters/fltmgr/fltmgr.spec b/drivers/filters/fltmgr/fltmgr.spec
+index 7ee14e9d23353198f50b0ed3816014f56c58f967..99cc886a73d85cb7f2f9a1fa185e0a0ab3337aa5 100644
+--- a/drivers/filters/fltmgr/fltmgr.spec
++++ b/drivers/filters/fltmgr/fltmgr.spec
+@@ -46,6 +46,7 @@
+ 73 stdcall FltGetDeviceObject(ptr ptr)
+ 
+  136 stdcall FltEnumerateVolumeInformation(ptr long long ptr long ptr)
++ 179 stdcall FltGetVolumeGuidName(ptr ptr ptr)
+ 
+  146 stdcall FltGetFilterFromInstance(ptr ptr)
+  147 stdcall FltGetVolumeInstanceFromName(ptr ptr ptr ptr)

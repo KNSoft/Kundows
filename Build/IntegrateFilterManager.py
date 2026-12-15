@@ -1,0 +1,759 @@
+"""Rebuild or verify the Filter Manager development overlay from the two pinned Git object stores."""
+# SPDX-License-Identifier: MIT
+# Copyright (c) 2026 Kundows contributors
+#
+# Permission is hereby granted, free of charge, to any person obtaining a copy
+# of this software and associated documentation files (the "Software"), to deal
+# in the Software without restriction, including without limitation the rights
+# to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+# copies of the Software, and to permit persons to whom the Software is
+# furnished to do so, subject to the following conditions:
+#
+# The above copyright notice and this permission notice shall be included in all
+# copies or substantial portions of the Software.
+#
+# THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+# IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+# FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+# AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+# LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+# OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+# SOFTWARE.
+import argparse
+import hashlib
+import io
+import json
+import os
+from pathlib import Path
+import re
+import stat
+import subprocess
+import sys
+import tempfile
+
+ROOT = Path(__file__).resolve().parents[1]
+TOOL = "Build/IntegrateFilterManager.py"
+LOADER = "Build/ReactOSSeries.cmd"
+SOURCE = "Upstream/ReactOS/Source"
+PATCHES = "Upstream/ReactOS/Patches/"
+SERIES = PATCHES + "Series.tsv"
+FM = "Storage/FilterManager/"
+DEV = PATCHES + FM + "Development/"
+LOCK = DEV + "layers.json"
+TAIL = FM + "010-NativeDevelopment.patch"
+S = "bcfeceb2b8d2def8737bce9ffb3c7e93756b2589"
+PIN = "4fbbefd614b218afd3f0cbf09aa32998ea3ad7a6"
+PIN_TREE = "4235676edbfe14f665fbb72c5ad712d55e123d9f"
+CUT = "337c3ec5e0cd84ebd1a6f1e437c6ecb4ba5aebed"
+R2 = "8c5c08c1e12cab51caa953e15b1619ee853507f5"
+R2_LOCK = "ae4b361e661ce5b6b3a71c1bee50e2a6a34a15362ad70cfde7faa2e25107b7a3"
+LOADER_BLOB = "c25ae2c8e02669ac6564c08d2d515517f2d7f450"
+S_SERIES = "8af9b7db98a1902aace0ca4e31c630c37ab029e3856b21ee28b8498d49f89f96"
+ENV = {k: v for k, v in os.environ.items() if not k.upper().startswith("GIT_")}
+ENV.update(GIT_CONFIG_NOSYSTEM="1", GIT_CONFIG_GLOBAL=os.devnull, GIT_ATTR_NOSYSTEM="1",
+           GIT_NO_REPLACE_OBJECTS="1", GIT_NO_LAZY_FETCH="1", GIT_OPTIONAL_LOCKS="0", GIT_TERMINAL_PROMPT="0")
+
+
+def need(ok, message):
+    if not ok:
+        raise ValueError(message)
+
+
+def sha(data):
+    return hashlib.sha256(data).hexdigest()
+
+
+def encode(value):
+    return (json.dumps(value, ensure_ascii=False, indent=2) + "\n").encode()
+
+
+def read(path, digest):
+    data = path.read_bytes()
+    need(sha(data) == digest, f"digest mismatch: {path}")
+    return data
+
+
+def put(path, data):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with path.open("xb") as out:
+        out.write(data)
+
+
+def git(repo, *args, data=None, env=ENV):
+    return subprocess.check_output(["git", "-C", str(repo), *args], input=data, env=env)
+
+
+def text(repo, *args):
+    return git(repo, *args).decode().strip()
+
+
+def checkout_config(repo):
+    # Carry only the effective checkout EOL settings into the isolated Git commands.
+    args = []
+    for key, default in (("core.autocrlf", "false"), ("core.eol", "native")):
+        value = subprocess.check_output(["git", "-C", str(repo), "config", "--get", "--default=" + default, key])
+        args.extend(("-c", key + "=" + value.decode().strip()))
+    return args
+
+
+def regular(path):
+    need(stat.S_ISREG(path.lstat().st_mode), f"expected regular file: {path}")
+    return path
+
+
+def source_files(paths):
+    files = {p: regular(ROOT / p).read_bytes() for p in paths}
+    if ROOT.name == "Overlay" or not (ROOT / ".git").exists():
+        return files
+    # Only ordinary checkout text can have a CRLF representation. Keep -text inputs opaque.
+    text = (TOOL, LOADER, SERIES, DEV + ".gitattributes", DEV + "ReviewIndex.md")
+    names = [p for p, b in files.items() if b"\r" in b and
+             (p in text or (p.endswith(".md") and not p.startswith(DEV)))]
+    if names:
+        ids = git(ROOT, *checkout_config(ROOT), "hash-object", "--stdin-paths",
+                  data="".join(p + "\n" for p in names).encode()).decode().splitlines()
+        need(len(ids) == len(names), "missing checkout blob IDs")
+        for p, oid in zip(names, ids):
+            lf = files[p].replace(b"\r\n", b"\n")
+            need(b"\0" not in lf and b"\r" not in lf and lf.replace(b"\n", b"\r\n") == files[p]
+                 and hashlib.sha1(b"blob %d\0" % len(lf) + lf).hexdigest() == oid, f"unexpected EOL: {p}")
+            files[p] = lf
+    return files
+
+
+def blobs(repo, rev, paths):
+    """Read exact blob bytes (including LF), never a checkout or an archive substitution."""
+    raw = git(repo, "cat-file", "--batch", data="".join(f"{rev}:{p}\n" for p in paths).encode())
+    stream = io.BytesIO(raw)
+    result = {}
+    for p in paths:
+        oid, kind, size = stream.readline().split()
+        need(kind == b"blob", p)
+        result[p] = stream.read(int(size))
+        need(stream.read(1) == b"\n", p)
+    need(not stream.read(), "cat-file framing")
+    return result
+
+
+def fixed_inputs(repo):
+    need(text(repo, "rev-parse", f"{S}:{SOURCE}") == PIN and
+         text(repo, "rev-parse", f"{S}:{LOADER}") == LOADER_BLOB and
+         text(repo / SOURCE, "rev-parse", PIN + "^{tree}") == PIN_TREE, "wrong S, loader or pin")
+    fixed = blobs(repo, S, [SERIES, LOADER])
+    series = fixed.pop(SERIES)
+    need(sha(series) == S_SERIES, "wrong S Series")
+    rows = [s.split("\t") for s in series.decode().splitlines()[1:]]
+    default = [n for cond, n in rows if cond == "All"]
+    optional = [n for cond, n in rows if cond != "All"]
+    names = {PATCHES + n for _, n in rows}
+    names.update(PATCHES + n.rsplit("/", 1)[0] + "/README.md" for _, n in rows)
+    names.remove(PATCHES + FM + "README.md")
+    fixed.update(blobs(repo, S, sorted(names)))
+    need(len(default) == 28 and default[18] == FM + "010-FilterLifetime.patch", "wrong 010 cut")
+    start = series.index(("All\t" + default[18] + "\n").encode())
+    fixed[SERIES] = series[:start] + f"All\t{TAIL}\n".encode() + series[series.index(b"ARM64\t"):]
+    return fixed, default, optional
+
+
+def admission(row, before, number):
+    need(row["before_tree"] == before and re.fullmatch("[a-f0-9]{40}", row["after_tree"])
+         and row["after_tree"] != before, f"layer {number}: disconnected or invalid target")
+    for field, suffix in (("origin", ".patch"), ("review", ".md")):
+        name = row[field]
+        need(re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]{0,70}", name) and name.endswith(suffix), field)
+    for field in ("credit", "scope"):
+        need(isinstance(row[field], str) and row[field].strip() and len(row[field].splitlines()) == 1, field)
+    return f"Layers/{number:03}-{Path(row['origin']).stem}.diff", f"Reviews/{number:03}-{row['review']}"
+
+
+def sources(repo, additions):
+    files, default, optional = fixed_inputs(repo)
+    wrapper = "Build/ReactOS.cmd"
+    need(text(repo, "rev-parse", f"{S}:{wrapper}") == "5aa1e1fd67c933968e92ffea2803e7248eaf01e2", "wrong S wrapper")
+    cmd = (ROOT / wrapper).read_bytes()
+    # Accept blob c047e220074f138fdf58ecd269f96d41240d01a8 or its exact *.cmd CRLF checkout.
+    if sha(cmd) == "e7f3fb1ffffef8fec8a38f8639c0ed360bba8af64034c2f012e91148822fc737":
+        cmd = cmd.replace(b"\n", b"\r\n")
+    need(sha(cmd) == "f787765abcbf0e90b2fe6c04ccbf14ce42b8ef5633a2554971a38963d9545464", f"digest mismatch: {wrapper}")
+    files[wrapper] = cmd
+    lock = json.loads((ROOT / LOCK).read_bytes())
+    rows = lock["layers"]
+    need(sha(encode(dict(lock, layers=rows[:50]))) == R2_LOCK and rows[49]["after_tree"] == R2
+         and rows[17]["after_tree"] == CUT, "R2 lock mismatch")
+    for n, h in lock["licenses_sha256"].items():
+        files[DEV + n] = read(ROOT / DEV / n, h)
+    files.update(source_files((TOOL, DEV + "STATUS.md", DEV + ".gitattributes")))
+    # One descriptor per externally reviewed successor. No folder discovery or automatic rebasing.
+    for descriptor in additions:
+        item = json.loads(descriptor.read_bytes())
+        need(set(item) == {"origin", "before_tree", "after_tree", "sha256", "review", "review_sha256",
+                           "credit", "scope"}, f"review descriptor: {descriptor}")
+        number = len(rows) + 1
+        name, review = admission(item, rows[-1]["after_tree"], number)
+        data = read(descriptor.parent / item["origin"], item["sha256"])
+        files[DEV + name] = data
+        files[DEV + review] = read(descriptor.parent / item["review"], item["review_sha256"])
+        rows.append(dict(item, order=number, file=name, review_file=review, bytes=len(data)))
+    originals = []
+    previous = PIN_TREE
+    for i, row in enumerate(rows, 1):
+        need(row["order"] == i and row["before_tree"] == previous, f"layer {i}: predecessor")
+        if i <= 28:
+            path = PATCHES + default[i - 1]
+            need(row["origin"] == S + ":" + path, f"layer {i}: S order")
+            data = files[path] if i <= 18 else files.pop(path)
+            if i > 18:
+                files[DEV + f"Layers/{i:03}-{Path(path).stem}.diff"] = data
+        else:
+            if i > 50:
+                name, review = admission(row, previous, i)
+                need(name == row["file"] and review == row["review_file"], "successor paths")
+                if DEV + review not in files:
+                    files[DEV + review] = read(ROOT / DEV / review, row["review_sha256"])
+                need(all(row[key].encode() in files[DEV + review] for key in ("sha256", "after_tree")),
+                     f"review must identify patch and result: {review}")
+            p = DEV + row["file"]
+            if p not in files:
+                files[p] = read(ROOT / p, row["sha256"])
+            data = files[p]
+        need(len(data) == row["bytes"] and sha(data) == row["sha256"], f"layer {i}: content")
+        previous = row["after_tree"]
+        originals.append(data)
+    need(len(set(r["after_tree"] for r in rows) | {PIN_TREE}) == len(rows) + 1, "repeated tree")
+    files[LOCK] = encode(lock)
+    return files, rows, originals, default[:18] + [TAIL], optional
+
+
+def database(path, objects, bare=False):
+    path.mkdir(parents=True)
+    git(path, "init", "--quiet", "--template=", *(["--bare"] if bare else []))
+    dot = path if bare else path / ".git"
+    put(dot / "objects/info/alternates", (objects.as_posix() + "\n").encode())
+    for key, value in (("autocrlf", "false"), ("safecrlf", "false"), ("longpaths", "true"),
+                       ("attributesFile", os.devnull), ("excludesFile", os.devnull)):
+        git(path, "config", "--local", "core." + key, value)
+    if not bare:
+        (dot / "HEAD").write_bytes((PIN + "\n").encode())
+    git(path, "read-tree", PIN_TREE)
+
+
+def apply(repo, patch, *, reverse=False, expected=None):
+    # Check new source lines on forward index replay; reversal may restore upstream whitespace.
+    args = ["apply", "--whitespace=error-all" if expected and not reverse else "--whitespace=nowarn"]
+    if expected:
+        args.append("--cached")
+    if reverse:
+        args.append("--reverse")
+    git(repo, *args, "--check", "-", data=patch)
+    git(repo, *args, "-", data=patch)
+    if expected:
+        seen = text(repo, "write-tree")
+        need(seen == expected, f"expected {expected}, saw {seen}")
+
+
+def aggregate(db, rows, patches):
+    for row, data in zip(rows, patches):
+        apply(db, data, expected=row["after_tree"])
+    target = rows[-1]["after_tree"]
+    diff = git(db, "diff", "--no-ext-diff", "--no-textconv", "--no-renames", "--binary", "--full-index",
+               "--diff-algorithm=myers", "--no-color", "--src-prefix=a/", "--dst-prefix=b/", CUT, target)
+    header = (f"Kundows Filter Manager development: original layers 19-{len(rows)} (from 010).\n"
+              f"Before: {CUT}\nAfter: {target}\n"
+              "Source, credits and licenses: README.md and Development/; use only via Series.tsv.\n\n")
+    tail = header.encode() + diff
+    for row, data in reversed(list(zip(rows, patches))):
+        apply(db, data, reverse=True, expected=row["before_tree"])
+    git(db, "read-tree", CUT)
+    apply(db, tail, expected=target)
+    apply(db, tail, reverse=True, expected=CUT)
+    return tail
+
+
+def relpaths(raw):
+    return {p.decode() for p in raw.split(b"\0") if p}
+
+
+def changed(db, before, after):
+    return relpaths(git(db, "diff-tree", "-r", "--no-renames", "--name-only", "-z", before, after))
+
+
+def identities(db, tree, names):
+    """Canonical Git bytes, separate from the Windows working files the loader actually writes."""
+    data = blobs(db, tree, sorted(names))
+    result = {}
+    for entry in git(db, "ls-tree", "-rz", tree, "--", *sorted(names)).split(b"\0")[:-1]:
+        meta, path = entry.decode().split("\t", 1)
+        mode, kind, oid = meta.split()
+        need(kind == "blob" and mode in ("100644", "100755"), path)
+        result[path] = {"mode": mode, "blob": oid, "sha256": sha(data[path])}
+    need(result.keys() == names, "missing target sources")
+    return result
+
+
+def notices(target):
+    files = {"dll/win32/fltlib/fltlib.c": (b"GPL-2.0-or-later", b"Ged Murphy", b"Copyright 2023 Ratin Gao",
+                                         b"PR #5100", b"a585448721ff23f3c92060b15d821b5483c5c402")}
+    for name in ("Unload.c", "CreateOwner.c", "CreateOwner.h", "InstanceContext.c"):
+        files["drivers/filters/fltmgr/" + name] = (b"SPDX-License-Identifier: MIT", b"Kundows contributors")
+    for path, tokens in files.items():
+        need(all(t in target[path] for t in tokens), "missing credit: " + path)
+    return sorted(files)
+
+
+def projection(db, docs):
+    paths = set()
+    for data in docs:
+        for record in git(db, "apply", "--numstat", "-z", "-", data=data).split(b"\0")[:-1]:
+            name = record.split(b"\t", 2)[2].decode()
+            need(re.fullmatch(r"[A-Za-z0-9_+.-]+(/[A-Za-z0-9_+.-]+)*", name)
+                 and not any(p.startswith(".") for p in name.split("/")), f"unsupported path: {name}")
+            paths.add(name)
+    pinned = relpaths(git(db, "ls-tree", "-r", "-z", "--name-only", PIN_TREE))
+    aux = {p for p in pinned if p.endswith(".gitattributes") or
+           (p.endswith(".gitignore") and any(n.startswith(p.removesuffix(".gitignore")) for n in paths))}
+    need(".gitattributes" in aux and len(paths | aux) <= 180, "projection scope")
+    return paths | aux, pinned & (paths | aux), aux
+
+
+def nul(names):
+    return b"".join(n.encode() + b"\0" for n in sorted(names))
+
+
+def raw(snap):
+    return {p: v[0] for p, v in snap.items()}
+
+
+class Slice:
+    def __init__(self, root, db, paths, tracked):
+        self.root, self.paths, self.tracked = root, paths, tracked
+        self.src = root / SOURCE
+        database(self.src, db / "objects")
+        git(self.src, "checkout-index", "--stdin", "-z", data=nul(tracked))
+        self.metadata = {name: (self.src / ".git" / name).read_bytes() for name in ("index", "HEAD")}
+
+    def observe(self, expected, reference=None):
+        snap = {}
+        for root, dirs, files in os.walk(self.src):
+            if Path(root) == self.src:
+                dirs.remove(".git")
+            for name in files:
+                path = Path(root) / name
+                rel = path.relative_to(self.src).as_posix()
+                need(rel in self.paths and not path.is_symlink(), "unexpected projected path: " + rel)
+                snap[rel] = (path.read_bytes(), path.stat().st_mtime_ns)
+        if reference is not None:
+            actual = raw(snap)
+            for p in actual.keys() | reference.keys():
+                need(actual.get(p) == reference.get(p), f"{self.root.name}: raw byte difference: {p}")
+        # Stage only the projection into a disposable *observer*, preserving the whole untouched pin index.
+        for name, data in self.metadata.items():
+            need((self.src / ".git" / name).read_bytes() == data, f"source {name} changed")
+        index = self.root / "observer.index"
+        index.write_bytes(self.metadata["index"])
+        env = dict(ENV, GIT_INDEX_FILE=str(index))
+        git(self.src, "add", "-A", "-f", "--pathspec-from-file=-", "--pathspec-file-nul",
+            data=nul(self.tracked | snap.keys()), env=env)
+        seen = git(self.src, "write-tree", env=env).decode().strip()
+        need(seen == expected, f"{self.root.name}: observed {seen}, expected {expected}")
+        return snap
+
+    def visible(self, snap):
+        # Same Git inclusion rule as S:Build/OEM/stage.py, in the isolated projection.
+        names = relpaths(git(self.src, "ls-files", "-z", "--cached", "--others", "--exclude-standard"))
+        need(names & self.paths == snap.keys(), "projected path missing from OEM input selection")
+
+
+def invoke(lane, arch, stage, selected):
+    op = ("List", "Apply", "Apply")[stage]
+    trace = lane.root / f"git-{stage}.jsonl"
+    out = subprocess.run([os.environ["COMSPEC"], "/d", "/c", LOADER.replace("/", "\\"), op, arch],
+                         cwd=lane.root, capture_output=True, timeout=90, env=dict(ENV, GIT_TRACE2_EVENT=str(trace)))
+    receipt = {"operation": op, "exit": out.returncode, "stdout": out.stdout.decode(errors="replace").splitlines(),
+               "stderr": out.stderr.decode(errors="replace").splitlines()}
+    if out.returncode:
+        print(arch, stage, json.dumps(receipt, ensure_ascii=False), file=sys.stderr)
+        raise SystemExit(out.returncode)
+    events = [json.loads(s) for s in trace.read_bytes().splitlines()] if trace.exists() else []
+    starts = [e for e in events if e["event"] == "start"]
+    exits = {e["sid"]: e["code"] for e in events if e["event"] == "exit"}
+    paths = [lane.root / PATCHES / n for n in selected]
+    checks = [["--quiet", "--reverse", "--check", "--whitespace=nowarn", p] for p in paths]
+    expected = [] if not stage else checks + ([["--whitespace=nowarn", *paths]] if stage == 1 else [])
+    need(len(starts) == len(expected), f"{arch}/{stage}: unexpected Git process count")
+    codes = []
+    for start, args in zip(starts, expected):
+        argv = start["argv"][1:]
+        want = ["-C", lane.src, "apply", *args]
+        need(len(argv) == len(want) and all((Path(a) if isinstance(w, Path) else a) == w
+                                            for a, w in zip(argv, want)), f"unexpected Git call: {argv}")
+        codes.append(exits[start["sid"]])
+    if stage == 0:
+        need(receipt["stdout"] == selected, "wrong actual List order")
+    elif stage == 1:
+        need(codes == [1] * len(paths) + [0], "not a clean initial application")
+    else:
+        need(not any(codes), "reentry reverse check failed")
+    return dict(receipt, trace2_reverse_check_exits=codes[:len(paths)],
+                trace2_forward_apply_exits=codes[len(paths):])
+
+
+def formal(lane, arch, files, selected, rows, pin, target):
+    for p, data in files.items():
+        put(lane.root / p, data)
+    tip = rows[-1]["after_tree"]
+    steps = []
+    before = lane.observe(PIN_TREE, pin)
+    for stage in range(3):
+        receipt = invoke(lane, arch, stage, selected)
+        tree = tip if stage else PIN_TREE
+        after = lane.observe(tree, target if stage else pin)
+        lane.visible(after)
+        need(stage == 1 or before == after, "List or reentry changed content/mtime")
+        steps.append(dict(receipt, tree=tree, raw_exact=True, bytes_and_mtime_unchanged=before == after))
+        before = after
+    for p, data in files.items():
+        need((lane.root / p).read_bytes() == data, f"loader input mutation: {p}")
+    reverse = []
+    for name, tree in reversed(list(zip(selected, [PIN_TREE] + [r["after_tree"] for r in rows[:18]]))):
+        apply(lane.src, files[PATCHES + name], reverse=True)
+        lane.observe(tree, pin if tree == PIN_TREE else None)
+        reverse.append(tree)
+    return {"steps": steps, "reverse_trees": reverse, "restored_pin_bytes": True,
+            "source_index_and_HEAD_unchanged": True, "projection_visible_to_S_file_selection": True}
+
+
+def overview(rows, files):
+    option = """
+For a reviewed checkout option (if supplied), start from layer 70 and select **one**. Never stack options.
+The default build ignores `Development/Options/`; `Overlay` omits that directory.
+This example covers passive registration with `FLT_REGISTRATION` 2.00, 2.02 or 2.03.
+For other options, replace `RegistrationCompat/layer.json` below with `Setup/layer.json` (SetupAPI `AddService` cleanup)
+or `InstanceFirstOrder/layer.json` (preserve the byte count on `FilterInstanceFindFirst` open/bind failure for valid filter names).
+`InstanceSdkStrict/layer.json` is a standalone, header-only option: for Win8+ targets it adds `SupportedFeatures`
+to both instance aggregate variants and selects `FLT_REGISTRATION` 2.03.
+The layer 70 runtime still rejects `InstanceAggregateStandardInformation` queries and 2.02 registrations.
+From the checkout root, create and verify a separate package (`../Opt` must not exist):
+
+```bat
+python -IB Build/IntegrateFilterManager.py pack ../Opt Upstream/ReactOS/Patches/Storage/FilterManager/Development/Options/RegistrationCompat/layer.json
+python -IB ../Opt/Overlay/Build/IntegrateFilterManager.py --repo . verify
+```
+
+[Use the new overlay](Development/STATUS.md) only on a fresh S checkout with ReactOS at the pin.
+""" if len(rows) == 70 else ""
+    text = f"""# Filter Manager — NT 5.2 development
+
+**{len(rows)} source layers.** `fltmgr.sys` and `fltlib.dll` target `NTDDI_WS03SP1`.
+`DLL_EXPORT_VERSION=0x600` sets the export level, not the target OS.
+
+**Layer 70 (source).** Both modes manage passive minifilters. Native **OFF** (default) publishes
+no volumes. **ON** adds instances and four context types on eligible, already mounted FastFAT volumes.
+Neither mode delivers minifilter I/O callbacks or supports two-way port messaging.
+
+`fltmc load` → `FilterLoad` → FltMgr (`0x88004`) → `FltLoadFilter` → `ZwLoadDriver` → `DriverEntry`.
+`FltRegisterFilter` publishes the filter in frame 0. Call `FltStartFiltering` once to allow volume offers.
+Attachment must pass `InstanceSetup` if supplied. Start can succeed with **zero instances**.
+
+On [Windows](Analysis/KernelReference.md), forwarded I/O runs pre-callbacks from higher to lower altitude
+and post-callbacks in reverse. Here `FltRegisterFilter` rejects active operation tables (`STATUS_NOT_SUPPORTED`),
+including PassThrough's CREATE entry. The manager forwards CREATE directly; its internal synchronous READ
+and SET (Basic/EOF) paths have no minifilter subscribers.
+
+`FltGetFileNameInformation`, `FltGetFileNameInformationUnsafe`, `FltGetDestinationFileNameInformation`,
+`FltCreateFile`, `FltCreateFileEx`, `FltRequestOperationStatusCallback` (`@145`) and `FltSendMessage` return
+`STATUS_NOT_IMPLEMENTED`. FltLib send/get/reply return `E_NOTIMPL`. `FltParseFileName` only splits supplied
+UTF-16 text. No name objects are produced; `FltReleaseFileNameInformation` (`@23`) is a no-op.
+The kernel lacks exports required by the original ClawSandbox, including `PsSetCreateProcessNotifyRoutineEx` and `ExAllocatePool2`.
+
+**AutoBoost FIXME:** Ex push locks have no holder tracking or priority floor.
+Acquire a nonpaged `ERESOURCE` in shared or exclusive mode at or below `APC_LEVEL`; release on the same thread.
+`FltAllocatePoolAlignedWithTag` accepts only `PagedPool` and `PagedPoolCacheAligned` (≤ `APC_LEVEL`),
+or `NonPagedPool` and `NonPagedPoolCacheAligned` (≤ `DISPATCH_LEVEL`). Free once with the same live instance and tag.
+See [registration (2.00/2.03) and Windows comparisons](Analysis/DeliveryAcceptance.md).
+
+## Build and check
+
+- **Normal Git checkout:** check the series with `python -IB Build/IntegrateFilterManager.py verify`.
+- **[External overlay](Development/STATUS.md):** run `inspect pin` from the package, `List` → `Apply` → `Apply`
+  in the receiving checkout, then `inspect target` from the package.
+
+Install the [MSVC prerequisites](../../../../../Docs/Building.md). Run the included wrapper in `cmd.exe` at the checkout root:
+
+```bat
+Configure.cmd x64 Debug --native-fat
+Build.cmd x64 Debug -OEM=Kundows
+MakeISO.cmd x64 Debug
+```
+
+`--native-fat` sets `FLTMGR_NATIVE_FAT_VOLUME=ON` on Configure only (x64 or Win32).
+Omitting it selects the default **OFF**, even when reconfiguring a cached ON build.
+Use the kernel, FastFAT, FltMgr, private headers and import libraries from the same tree and configuration.
+
+Check the [OEM](../../../../../Docs/OEM.md) defaults: editable `\\Kundows` at Setup and the desktop watermark.
+**Layer 70, R4B (MSVC x64 Debug, Native ON).** The plain `/FASTDETECT` run completed GUI Setup and ended at the boot menu on restart.
+A separate VM used the default `Kundows (Debug)` entry, reached the desktop and shut down cleanly.
+Run [two-volume checks](Analysis/DeliveryAcceptance.md#layer-70--two-volume-checks) on a fresh guest copy with a FAT32 system volume and a FAT16 data volume.
+
+Mount the volume first. Native ON scans only at FltMgr entry and on starts that allow automatic attachment.
+It requires a local fixed, non-hotplug MBR/GPT partition (SCSI/ATA/SAS/SATA), a current VPB, a successful
+root open and an unshared FastFAT stack. There is no continuous scan or first-CREATE guarantee.
+
+To attach or start with instance callbacks, use ON and one default instance subkey with DWORD `Flags`
+(`1` blocks automatic attachment, `2` blocks manual attachment). With OFF, NullFilter can register but
+its QueryTeardown callback prevents Start. With ON, its original INF (`Flags=1`) permits only manual attachment.
+
+## System `fltmc`
+
+**Layer 70 usage.** For later packages, follow the [reviews for each added layer](Development/ReviewIndex.md).
+When switching packages, use the new build's `fltmc.exe` with its matching `fltlib.dll` and `fltmgr.sys`.
+
+Start FltMgr on demand with `sc.exe start FltMgr` if stopped. For load, unload, attach and detach,
+the CLI tries to enable an existing `SeLoadDriverPrivilege`. Even TRUE with `ERROR_NOT_ALL_ASSIGNED` stops the request.
+FltLib waits for completion without adjusting privileges. FltMgr checks the caller independently.
+
+1. Load an installed filter by short name: `fltmc load Service`. Check `fltmc filters` (the default view).
+2. Run `fltmc volumes` and `fltmc instances [-f Filter | -v Volume]` to check for automatic attachment.
+3. Where permitted, use `fltmc attach Filter Volume [-i Instance] [-a Altitude]` on a published volume.
+   At layer 70, FltMgr uses the configured default name for `-a` without `-i`. Save the returned name.
+   If name validation or output fails after attachment, list instances; **do not retry**.
+4. Pass that name to `fltmc detach Filter Volume [Instance]` (quote names with spaces).
+   Omitting it selects the highest match. QueryTeardown must allow the detach.
+5. `fltmc unload Service` → `FilterUnload` → `FltUnloadFilter` → `IopUnloadDemandFsDriver`.
+   Check `fltmc filters` and query by name with `FilterCreate` (`0x801F0013` if absent).
+
+Optional unload requires a demand-start file system driver without devices or `AddDevice`. Its callback
+must accept and call `FltUnregisterFilter`, which waits for references but does not unload the image.
+
+- **Lists.** `0x80070103` on the final FindFirst prints an empty-list message; on FindNext it ends the list
+  silently. A missing filter or volume in an instance query is an error.
+- **Output.** To avoid CRT truncation, the CLI uses `WriteConsoleW` when it can query the console mode
+  and BOM-less UTF-8 with CRLF for files and byte pipes. A write-only console (`>CON`) can garble text even on exit 0.
+- **Exit codes.** **0** success, help or empty list; **1** operation or output error (including invalid UTF-16
+  or a short write); **2** syntax error.
+
+## Reproduce
+
+See the [maintenance notes](Development/STATUS.md) and [review index](Development/ReviewIndex.md).
+Use separate checkouts for [RC2](README-S.md#reproduce-the-historical-rc2-receipt) and the [eleven-layer series](README-S.md#reproduce).
+{option}
+## Source identity
+
+ReactOS tree **`{rows[-1]['after_tree']}`**.
+Kundows S `{S}`, ReactOS pin `{PIN}`.
+For i386/amd64 the [single Series](../../Series.tsv) selects 18 rows through 005 and
+[one aggregate from 010](010-NativeDevelopment.patch). Never apply the archived diffs separately.
+The [source ledger](Development/layers.json) records layer order, hashes and tree boundaries.
+
+| Input | SHA-256 |
+| --- | --- |
+| Series | `{sha(files[SERIES])}` |
+| Aggregate | `{sha(files[PATCHES + TAIL])}` |
+| Layer lock | `{sha(files[LOCK])}` |
+
+[Scope, attribution, verification and updates](Development/STATUS.md) ·
+[Kundows MIT](Development/licenses/Kundows-MIT.txt) · [ReactOS COPYING](Development/licenses/ReactOS-COPYING).
+Original notices apply, including Ged Murphy and Copyright 2023 Ratin Gao
+([unmerged PR #5100](https://github.com/reactos/reactos/pull/5100), GPL-2.0-or-later).
+"""
+    return text.encode()
+
+
+def documentation(repo, rows, files):
+    topic = PATCHES + FM
+    index, page, checklist = "Docs/README.md", topic + "README.md", topic + "Analysis/DeliveryAcceptance.md"
+    notes = git(repo, "ls-tree", "-r", "--name-only", S, "--", topic + "Analysis/").decode().splitlines()
+    original = blobs(repo, S, [index, page] + [p for p in notes if p.endswith(".md")])
+    entry = f"Filter Manager: [scope, usage and status](../{page}) · [delivery checklist](../{checklist}) · "
+    files[index] = original.pop(index).replace(b"Filter Manager: ", entry.encode(), 1)
+    files[page] = overview(rows, files)
+    files.update(source_files([checklist]))
+
+    # Keep the historical page at the same depth. Redirect patch links to the byte-identical S layers.
+    history = topic + "README-S.md"
+    heading, body = original.pop(page).split(b"\n\n", 1)
+    banner = (f"> Historical snapshot: use Kundows `{S}` **without the overlay** for the eleven-layer "
+              "commands below. See [development scope](README.md) for the current series.")
+    original[history] = b"\n\n".join((heading, banner.encode(), body.replace(
+        b"[ordered series](../../Series.tsv)", b"original `Series.tsv` at S")))
+    links = {}
+    for r in rows[18:28]:
+        name = r["origin"].rsplit("/", 1)[1]
+        links[name] = f"Development/Layers/{r['order']:03}-{Path(name).stem}.diff"
+    for path, data in original.items():
+        prefix = "" if path == history else "../"
+        data = data.replace(b"](../README.md)", b"](../README-S.md)")
+        for name, target in links.items():
+            data = data.replace(f"]({prefix}{name})".encode(), f"]({prefix}{target})".encode())
+        if path == history or data != original[path]:
+            files[path] = data
+
+    text = """# Reviewed layers after 50
+
+Use this index for local copies. Review texts are sealed external originals through layer 70: their relative
+links refer to the authors' original folders. Match a patch or earlier review by its original
+name below. Manifests, probes and logs cited there are external unless listed here.
+Marked portable copies identify the original review and `layer.json` by SHA-256. They imply no new approval or retest.
+Read each scope at its result tree; later entries may revise earlier limits.
+The [ledger](layers.json) binds patch and review SHA-256, predecessor and result;
+[maintenance notes](STATUS.md) cover the earlier layers.
+"""
+    for r in rows[50:]:
+        text += (f"\n- {r['order']}: [{r['origin']}]({r['file']}) · [{r['review']}]({r['review_file']}) "
+                 f"→ `{r['after_tree']}`. {r['scope']} — {r['credit']}.\n")
+    files[DEV + "ReviewIndex.md"] = text.encode()
+
+
+def manifest(files):
+    return "".join(f"{sha(data)}  {p}\n" for p, data in sorted(files.items())).encode()
+
+
+def verify(repo, work, additions, check_saved):
+    files, rows, originals, selected, optional = sources(repo, additions)
+    db = work / "db"
+    database(db, Path(text(repo / SOURCE, "rev-parse", "--path-format=absolute", "--git-path", "objects")), True)
+    files[PATCHES + TAIL] = aggregate(db, rows, originals)
+    documentation(repo, rows, files)
+    if check_saved:
+        # Exercise the delivered product paths, including all three unselected S inputs.
+        saved = source_files(files)
+        for p, expected in files.items():
+            need(sha(saved[p]) == sha(expected), f"digest mismatch: {ROOT / p}")
+        files = saved
+        if ROOT.name == "Overlay":
+            need({p.relative_to(ROOT).as_posix() for p in ROOT.rglob("*") if p.is_file()} == files.keys(),
+                 "unexpected overlay inventory")
+    paths, tracked, aux = projection(db, originals + [files[PATCHES + n] for n in optional + [TAIL]])
+    tip = rows[-1]["after_tree"]
+    reference = Slice(work / "reference", db, paths, tracked)
+    pin = raw(reference.observe(PIN_TREE))
+    for patch in originals:
+        apply(reference.src, patch)
+    target = raw(reference.observe(tip))
+    credits = notices(target)
+    arms = {}
+    for arch in ("i386", "amd64"):
+        lane = Slice(work / arch, db, paths, tracked)
+        arms[arch] = formal(lane, arch, files, selected, rows, pin, target)
+    net = changed(db, PIN_TREE, tip)
+    need(net <= paths, "incomplete projection")
+    report = {
+        "scope": "development source only; no product build, release or runtime qualification",
+        "S": S, "S_series_sha256": S_SERIES, "loader_blob": LOADER_BLOB, "loader_sha256": sha(files[LOADER]),
+        "pin": PIN, "pin_tree": PIN_TREE, "target_tree": tip, "git": text(db, "--version"),
+        "originals": {"lock_sha256": sha(files[LOCK]), "ordered_cached_forward_and_reverse_each": len(rows),
+                      "physical_forward": len(rows)},
+        "series_sha256": sha(files[SERIES]), "selected": selected, "preserved_not_selected": optional,
+        "aggregate": {"file": PATCHES + TAIL, "before": CUT, "after": tip, "layers": [19, len(rows)],
+                      "sha256": sha(files[PATCHES + TAIL]), "paths": len(changed(db, CUT, tip))},
+        "projection": {"paths": len(paths), "auxiliary": sorted(aux), "net_from_pin": len(net),
+                       "target_files": len(target), "target_bytes": sum(map(len, target.values())),
+                       "pin_sha256": {p: sha(pin[p]) for p in sorted(pin)},
+                       "target_sha256": {p: sha(target[p]) for p in sorted(target)}},
+        "target_git_files": identities(db, tip, net), "checked_notices": credits,
+        "actual_loader": arms, "overlay_manifest_sha256": sha(manifest(files)),
+    }
+    return files, report
+
+
+def check_checkout(root, covered):
+    """Compare uncovered tracked files to Git's checkout bytes, independently of cached stat data."""
+    candidates = []
+    for row in git(root, "ls-files", "--stage", "-t", "-z").split(b"\0")[:-1]:
+        fields, path = row.split(b"\t", 1)
+        tag, mode, oid, stage = fields.split()
+        name = path.decode()
+        if name in covered or (mode == b"160000" and name == SOURCE):
+            continue
+        if tag == b"S" and not os.path.lexists(root / name):  # Unmaterialized sparse entry.
+            continue
+        need(stage == b"0" and mode in (b"100644", b"100755"), f"unexpected index entry: {name}")
+        candidates.append((oid + b" " + path + b"\0", name))
+
+    # The index already matches HEAD. Batch by blob ID plus the path for attribute lookup.
+    # cat-file reports the *unfiltered* size: match each echoed request, file and terminator
+    # directly, including embedded NULs, and require the entire response to match.
+    config = checkout_config(root)
+    for start in range(0, len(candidates), 1024):
+        batch = candidates[start:start + 1024]
+        stream = io.BytesIO(git(root, *config, "cat-file", "--filters", "--buffer", "-Z",
+                                "--batch=%(objectname) %(rest)", data=b"".join(q for q, _ in batch)))
+        for request, name in batch:
+            data = regular(root / name).read_bytes()
+            need(stream.read(len(request)) == request and stream.read(len(data)) == data
+                 and stream.read(1) == b"\0", f"unexpected checkout bytes: {root / name}")
+        need(not stream.read(1), f"extra checkout bytes: {root}")
+
+
+def inspect(repo, state):
+    """Read-only receiving check, run from the package against a separate S checkout before building."""
+    need(ROOT.name == "Overlay" and ROOT != repo, "run inspect from the external package")
+    src = repo / SOURCE
+    for root, commit in ((repo, S), (src, PIN)):
+        need(Path(text(root, "rev-parse", "--show-toplevel")) == root and
+             text(root, "rev-parse", "HEAD") == commit, f"expected {root} at {commit}")
+        git(root, "diff-index", "--cached", "--quiet", commit, "--")
+    sums = {p: h for h, p in (line.split("  ", 1) for line in (ROOT.parent / "SHA256SUMS").read_text().splitlines())}
+    report = json.loads(read(ROOT.parent / "report.json", sums["report.json"]))
+    overlay = {}
+    for p, h in sums.items():
+        if p.startswith("Overlay/"):
+            name = p.removeprefix("Overlay/")
+            need(not Path(name).anchor and ".." not in Path(name).parts, name)
+            overlay[name] = read(regular(repo / name), h)
+    need(sha(manifest(overlay)) == report["overlay_manifest_sha256"], "wrong receiving overlay")
+
+    check_checkout(repo, overlay)
+    outer = relpaths(git(repo, "ls-files", "--others", "--exclude-standard", "-z"))
+    need(outer <= overlay.keys(), f"unexpected Kundows edits: {sorted(outer - overlay.keys())[:3]}")
+    pin = report["projection"]["pin_sha256"]
+    expected = report["projection"][state + "_sha256"]
+    for p, h in expected.items():
+        read(regular(src / p), h)
+    check_checkout(src, expected)
+    others = relpaths(git(src, "ls-files", "--others", "-z"))
+    need(others == expected.keys() - pin.keys(), "unexpected ReactOS edits")
+    need(others == relpaths(git(src, "ls-files", "--others", "--exclude-standard", "-z")), "ignored OEM input")
+    print("PASS receiving checkout:", state, report["pin_tree" if state == "pin" else "target_tree"])
+
+
+def main():
+    cli = argparse.ArgumentParser(description=__doc__)
+    cli.add_argument("--repo", type=Path, default=Path.cwd(), help="Kundows Git object source (default: cwd)")
+    cli.add_argument("--scratch", type=Path, default=Path(os.environ["LOCALAPPDATA"]) / "Temp/opencode")
+    commands = cli.add_subparsers(dest="command", required=True)
+    commands.add_parser("verify", help="recompute and exercise the delivered overlay without writing it")
+    check = commands.add_parser("inspect", help="check a separate overlaid S checkout specified by --repo")
+    check.add_argument("state", choices=("pin", "target"))
+    pack = commands.add_parser("pack", help="create a new verified package, optionally extending the source ledger")
+    pack.add_argument("dest", type=Path)
+    pack.add_argument("admissions", type=Path, nargs="*")
+    args = cli.parse_args()
+    if args.command == "inspect":
+        inspect(args.repo.resolve(), args.state)
+        return
+    saved = args.command == "verify"
+    if not saved:
+        need(not args.dest.exists(), "destination must be new")
+    with tempfile.TemporaryDirectory(dir=args.scratch.resolve(), prefix="fm-r2-") as scratch:
+        ENV.update(TMP=scratch, TEMP=scratch)
+        files, report = verify(args.repo.resolve(), Path(scratch), [] if saved else args.admissions, saved)
+    package = {"Overlay/" + n: data for n, data in files.items()}
+    package["report.json"] = encode(report)
+    if saved:
+        sums = ROOT.parent / "SHA256SUMS"
+        if ROOT.name == "Overlay" and sums.exists():
+            original = json.loads((ROOT.parent / "report.json").read_bytes())
+            need(dict(report, git=original["git"]) == original, "receipt mismatch")
+            package["report.json"] = encode(original)
+            need(manifest(package) == sums.read_bytes(), "package digest mismatch")
+    else:
+        args.dest.mkdir()
+        for name, data in package.items():
+            put(args.dest / name, data)
+        put(args.dest / "SHA256SUMS", manifest(package))
+    print(f"PASS {report['target_tree']}: i386/amd64 List/Apply/Apply; identical bytes, zero reapply; reversed to pin")
+    print("Overlay manifest SHA-256:", report["overlay_manifest_sha256"])
+
+
+if __name__ == "__main__":
+    main()

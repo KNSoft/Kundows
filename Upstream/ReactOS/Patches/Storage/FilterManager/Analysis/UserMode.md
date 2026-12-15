@@ -1,6 +1,6 @@
 # FltLib: which calls a public filter listing makes
 
-The registered-filter search and named query come from [050](../050-FltLibFilterQuery.patch), using the open/query contract supplied by [030](Management.md). The load/unload HRESULT mapper and its separate provenance from ReactOS PR #5100 are described in [045](FltLibStatus.md). The unmerged PR did **not** implement enumeration.
+The registered-filter search and named query come from [050](../Development/Layers/024-050-FltLibFilterQuery.diff), using the open/query contract supplied by [030](Management.md). The load/unload HRESULT mapper and its separate provenance from ReactOS PR #5100 are described in [045](FltLibStatus.md). The unmerged PR did **not** implement enumeration.
 
 The Windows observations below used IDA disassembly and decompilation on AMD64 Windows 11 build `26300.9974`. Native `fltLib.dll` (fixed PE `10.0.26100.1150`), SHA-256 `c66bf3450aae154d5602e92c95fe49d81f3848c9113db607ff2abcaaa4b3bb24`, CodeView `fltLib.pdb` GUID `6D469B43-CB6B-5944-A4CB-D9A691A6B7BE`, age 1. Native `fltMC.exe` (fixed PE `10.0.26100.9549`), SHA-256 `a760fb38c2762cabb55eed536826b938a3120cccadf4b9920f7f02f6890de7bf`, CodeView `fltMC.pdb` GUID `97C7C5B6-DB1B-25B3-10B8-56657CB578CB`, age 1. Positions are module-relative RVAs. This was a user-mode comparison; see the [separate guest observations](Runtime.md).
 

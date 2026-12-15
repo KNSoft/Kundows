@@ -1,0 +1,10 @@
+{
+  "origin": "InstanceFirstOrderR4.patch",
+  "before_tree": "a625574ba4f6af25b437f12b0eedde3b9d7286fa",
+  "after_tree": "b30d9452e2138b9a96b350a232edeb61a5f83258",
+  "sha256": "648b7b301fa58985edd671d5f6b191a145f487b03ece168caba2527669a2a10f",
+  "credit": "Copyright (c) 2026 Kundows contributors, MIT (dll/win32/fltlib/management.c).",
+  "scope": "WS03 SP1 R3 FilterInstanceFindFirst, classes 0-2: leave the output count untouched on open/bind failure for valid filter names. Preserve manager error priority for paths, zero counts for invalid inputs and volume failures, and the first-row contract.",
+  "review": "InstanceFirstOrderR4.md",
+  "review_sha256": "2c44a5f8ace342dd529e8af75ce4cb56d1bfcd89987d05080d863d289769a36b"
+}

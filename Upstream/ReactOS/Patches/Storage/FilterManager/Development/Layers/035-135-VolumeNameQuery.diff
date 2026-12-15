@@ -1,0 +1,196 @@
+diff --git a/drivers/filters/fltmgr/CMakeLists.txt b/drivers/filters/fltmgr/CMakeLists.txt
+index b4fe87ec54ea5fa7cebebd380ef1b282f0250772..245f750cc55af4c6dd51d8555fa1657b8dd884c7 100644
+--- a/drivers/filters/fltmgr/CMakeLists.txt
++++ b/drivers/filters/fltmgr/CMakeLists.txt
+@@ -20,6 +20,7 @@ list(APPEND SOURCE
+     Unload.c
+     Volume.c
+     VolumeDetach.c
++    VolumeName.c
+     fltmgr.h)
+ 
+ add_library(fltmgr MODULE
+diff --git a/drivers/filters/fltmgr/VolumeName.c b/drivers/filters/fltmgr/VolumeName.c
+new file mode 100644
+index 0000000000000000000000000000000000000000..1f7a7d87de2774d08a8e33a7ce03649c33ae7f9f
+--- /dev/null
++++ b/drivers/filters/fltmgr/VolumeName.c
+@@ -0,0 +1,166 @@
++/*
++ * PROJECT:     Filesystem Filter Manager
++ * LICENSE:     GPL - See COPYING in the top level directory
++ * PURPOSE:     Read-only name lookup for a published filesystem volume
++ */
++
++#include "fltmgr.h"
++#include "fltmgrint.h"
++
++#define VOLUME_DOS_PREFIX L"\\??\\"
++#define VOLUME_DRIVE_CHARS 2
++#define VOLUME_DOS_CHARS (RTL_NUMBER_OF(VOLUME_DOS_PREFIX) - 1 + VOLUME_DRIVE_CHARS)
++
++/* Only the native partition name and single-letter DOS volume forms are
++ * covered here. Reject file and directory path syntax. The object manager
++ * resolves the name; this check does not identify any particular volume. */
++static BOOLEAN
++FltpMakeVolumeOpenName(
++    _In_ PCUNICODE_STRING Name,
++    _Out_writes_(VOLUME_DOS_CHARS) PWCHAR DosPath,
++    _Out_ PUNICODE_STRING OpenName)
++{
++    static const UNICODE_STRING Native = RTL_CONSTANT_STRING(L"\\Device\\HarddiskVolume");
++    static const UNICODE_STRING Dos = RTL_CONSTANT_STRING(VOLUME_DOS_PREFIX);
++    static const UNICODE_STRING DosDevices = RTL_CONSTANT_STRING(L"\\DosDevices\\");
++    USHORT Offset = 0;
++    SIZE_T Index;
++    WCHAR Letter;
++
++    if (!Name->Buffer || !Name->Length ||
++        Name->Length % sizeof(WCHAR) || Name->Length > Name->MaximumLength ||
++        Name->Length > Native.Length + 10 * sizeof(WCHAR))
++        return FALSE;
++
++    *OpenName = *Name;
++    if (Name->Length > Native.Length && RtlPrefixUnicodeString(&Native, Name, TRUE))
++    {
++        /* partmgr names are numbered with an unsigned 32-bit identifier.
++         * Don't interpret the digits or use them as a lookup key. */
++        for (Index = Native.Length / sizeof(WCHAR); Index < Name->Length / sizeof(WCHAR); ++Index)
++        {
++            if (Name->Buffer[Index] < L'0' || Name->Buffer[Index] > L'9')
++                return FALSE;
++        }
++        return TRUE;
++    }
++
++    if (RtlPrefixUnicodeString(&Dos, Name, TRUE))
++        Offset = Dos.Length;
++    else if (RtlPrefixUnicodeString(&DosDevices, Name, TRUE))
++        Offset = DosDevices.Length;
++    if (Name->Length != Offset + VOLUME_DRIVE_CHARS * sizeof(WCHAR))
++        return FALSE;
++
++    Index = Offset / sizeof(WCHAR);
++    Letter = Name->Buffer[Index];
++    if (!((Letter >= L'A' && Letter <= L'Z') || (Letter >= L'a' && Letter <= L'z')) ||
++        Name->Buffer[Index + 1] != L':')
++        return FALSE;
++
++    if (!Offset)
++    {
++        /* A bare D: means the DOS volume object, not D:\ or a relative
++         * filename. Keep the current context's object-manager device map. */
++        RtlCopyMemory(DosPath, Dos.Buffer, Dos.Length);
++        RtlCopyMemory(DosPath + Dos.Length / sizeof(WCHAR), Name->Buffer, Name->Length);
++        OpenName->Buffer = DosPath;
++        OpenName->Length = sizeof(WCHAR) * VOLUME_DOS_CHARS;
++        OpenName->MaximumLength = OpenName->Length;
++    }
++    return TRUE;
++}
++
++/* 130 validates the opened FO's own VDO/storage/VPB association and pins
++ * the published volume. Check its real FltMgr -> FSD edge, too. The volume
++ * pins both ends of the only edge we inspect; don't walk an unowned stack. */
++static NTSTATUS
++FltpReferenceOpenedVolume(
++    _In_ PFLT_FILTER Filter,
++    _In_ PFILE_OBJECT FileObject,
++    _Outptr_ PFLT_VOLUME *RetVolume)
++{
++    PDEVICE_OBJECT Lower;
++    PFLT_VOLUME Volume;
++    NTSTATUS Status;
++
++    if ((FileObject->Flags & (FO_VOLUME_OPEN | FO_DIRECT_DEVICE_OPEN)) != FO_VOLUME_OPEN)
++        return STATUS_FLT_VOLUME_NOT_FOUND;
++
++    Status = FltGetVolumeFromFileObject(Filter, FileObject, &Volume);
++    if (!NT_SUCCESS(Status))
++        return Status == STATUS_INVALID_PARAMETER ? STATUS_FLT_VOLUME_NOT_FOUND : Status;
++
++    Lower = IoGetLowerDeviceObject(Volume->DeviceObject);
++    if (!Lower)
++        Status = STATUS_FLT_DELETING_OBJECT;
++    else
++    {
++        if (Lower != Volume->FileSystemDeviceObject)
++            Status = STATUS_FLT_VOLUME_NOT_FOUND;
++        ObDereferenceObject(Lower);
++    }
++
++    if (NT_SUCCESS(Status))
++        *RetVolume = Volume;
++    else
++        FltObjectDereference(Volume);
++    return Status;
++}
++
++_IRQL_requires_max_(PASSIVE_LEVEL)
++CODE_SEG("PAGE")
++NTSTATUS
++FLTAPI
++FltGetVolumeFromName(
++    _In_ PFLT_FILTER Filter,
++    _In_ PCUNICODE_STRING VolumeName,
++    _Outptr_ PFLT_VOLUME *RetVolume)
++{
++    WCHAR DosPath[VOLUME_DOS_CHARS];
++    UNICODE_STRING OpenName;
++    OBJECT_ATTRIBUTES Attributes;
++    IO_STATUS_BLOCK IoStatusBlock;
++    HANDLE Handle;
++    PFILE_OBJECT FileObject;
++    PFLT_VOLUME Volume;
++    NTSTATUS Status;
++
++    PAGED_CODE();
++    FLT_ASSERT(KeGetCurrentIrql() == PASSIVE_LEVEL);
++    if (!RetVolume)
++        return STATUS_INVALID_PARAMETER;
++    *RetVolume = NULL;
++    if (!Filter || !VolumeName || !FltpMakeVolumeOpenName(VolumeName, DosPath, &OpenName))
++        return STATUS_INVALID_PARAMETER;
++    /* The synchronous open/close requires special kernel APCs enabled.
++     * This query is for an ordinary call, not filesystem reentry. */
++    if (KeAreAllApcsDisabled())
++        return STATUS_INVALID_DEVICE_STATE;
++
++    /* The buffers are kernel-owned; skipping user parameter probing does
++     * not opt out of access checks. Force them in both Ob and the I/O path. */
++    InitializeObjectAttributes(&Attributes, &OpenName,
++                               OBJ_CASE_INSENSITIVE | OBJ_KERNEL_HANDLE | OBJ_FORCE_ACCESS_CHECK,
++                               NULL, NULL);
++    Status = IoCreateFile(&Handle, FILE_READ_DATA | SYNCHRONIZE, &Attributes,
++                          &IoStatusBlock, NULL, 0,
++                          FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
++                          FILE_OPEN, FILE_SYNCHRONOUS_IO_NONALERT, NULL, 0,
++                          CreateFileTypeNone, NULL,
++                          IO_NO_PARAMETER_CHECKING | IO_FORCE_ACCESS_CHECK);
++    if (!NT_SUCCESS(Status))
++        return Status == STATUS_OBJECT_NAME_NOT_FOUND ? STATUS_FLT_VOLUME_NOT_FOUND : Status;
++
++    Status = ObReferenceObjectByHandle(Handle, 0, *IoFileObjectType, KernelMode,
++                                       (PVOID *)&FileObject, NULL);
++    if (NT_SUCCESS(Status))
++    {
++        Status = FltpReferenceOpenedVolume(Filter, FileObject, &Volume);
++        ObDereferenceObject(FileObject);
++    }
++    ZwClose(Handle);
++    if (NT_SUCCESS(Status))
++        *RetVolume = Volume;
++    return Status;
++}
+diff --git a/drivers/filters/fltmgr/fltmgr.spec b/drivers/filters/fltmgr/fltmgr.spec
+index 40b704ce7afbaaece0e8321f5755a199c1418f05..4a20df11a32a4b694ff9afdba449337e1eee3f4d 100644
+--- a/drivers/filters/fltmgr/fltmgr.spec
++++ b/drivers/filters/fltmgr/fltmgr.spec
+@@ -7,6 +7,7 @@
+  @ stdcall FltFreeSecurityDescriptor(ptr)
+  @ stdcall FltGetDiskDeviceObject(ptr ptr)
+  @ stdcall FltGetVolumeProperties(ptr ptr long ptr)
++74 stdcall FltGetVolumeFromName(ptr ptr ptr)
+  @ stdcall FltObjectDereference(ptr)
+ 64 stdcall FltInitializePushLock(ptr)
+ 65 stdcall FltAcquirePushLockExclusive(ptr)

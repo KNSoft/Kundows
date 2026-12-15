@@ -1,0 +1,147 @@
+diff --git a/drivers/filters/fltmgr/CMakeLists.txt b/drivers/filters/fltmgr/CMakeLists.txt
+index 41d81ae0dadb4a8b226f75449cda57fa34cacc08..076dcba7ba8e65a729a12f8302b2dd60850e2d81 100644
+--- a/drivers/filters/fltmgr/CMakeLists.txt
++++ b/drivers/filters/fltmgr/CMakeLists.txt
+@@ -14,6 +14,7 @@ list(APPEND SOURCE
+     InstanceContext.c
+     Interface.c
+     Lib.c
++    PushLockEx.c
+     Messaging.c
+     Misc.c
+     Object.c
+diff --git a/drivers/filters/fltmgr/PushLockEx.c b/drivers/filters/fltmgr/PushLockEx.c
+new file mode 100644
+index 0000000000000000000000000000000000000000..7a6750d048e7deb1a01bb7e85a4155d25eb3778a
+--- /dev/null
++++ b/drivers/filters/fltmgr/PushLockEx.c
+@@ -0,0 +1,72 @@
++/*
++ * Copyright (c) 2026 Kundows contributors
++ * SPDX-License-Identifier: MIT
++ *
++ * Permission is hereby granted, free of charge, to any person obtaining a copy
++ * of this software and associated documentation files (the "Software"), to deal
++ * in the Software without restriction, including without limitation the rights
++ * to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
++ * copies of the Software, and to permit persons to whom the Software is
++ * furnished to do so, subject to the following conditions:
++ *
++ * The above copyright notice and this permission notice shall be included in all
++ * copies or substantial portions of the Software.
++ *
++ * THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
++ * IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
++ * FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
++ * AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
++ * LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
++ * OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
++ * SOFTWARE.
++ */
++
++#include "fltmgr.h"
++
++/*
++ * FIXME: The legacy push-lock backend does not track holders for AutoBoost
++ * or apply and remove its priority floor. Unlike Windows, Flags == 0 does
++ * not enable that mitigation here, so a higher-priority waiter may remain
++ * blocked by priority inversion. Both the default and explicit disable
++ * modes use the legacy shared/exclusive lock and its normal kernel APC
++ * pairing. The acquiring thread must release with the same AutoBoost mode.
++ */
++
++_Acquires_lock_(_Global_critical_region_)
++_IRQL_requires_max_(APC_LEVEL)
++VOID
++FLTAPI
++FltAcquirePushLockExclusiveEx(
++    _Inout_ _Requires_lock_not_held_(*_Curr_) _Acquires_lock_(*_Curr_) PEX_PUSH_LOCK PushLock,
++    _In_ ULONG Flags)
++{
++    FLT_ASSERT((Flags & ~FLT_PUSH_LOCK_VALID_FLAGS) == 0);
++    UNREFERENCED_PARAMETER(Flags);
++    FltAcquirePushLockExclusive(PushLock);
++}
++
++_Acquires_lock_(_Global_critical_region_)
++_IRQL_requires_max_(APC_LEVEL)
++VOID
++FLTAPI
++FltAcquirePushLockSharedEx(
++    _Inout_ _Requires_lock_not_held_(*_Curr_) _Acquires_lock_(*_Curr_) PEX_PUSH_LOCK PushLock,
++    _In_ ULONG Flags)
++{
++    FLT_ASSERT((Flags & ~FLT_PUSH_LOCK_VALID_FLAGS) == 0);
++    UNREFERENCED_PARAMETER(Flags);
++    FltAcquirePushLockShared(PushLock);
++}
++
++_Releases_lock_(_Global_critical_region_)
++_IRQL_requires_max_(APC_LEVEL)
++VOID
++FLTAPI
++FltReleasePushLockEx(
++    _Inout_ _Requires_lock_held_(*_Curr_) _Releases_lock_(*_Curr_) PEX_PUSH_LOCK PushLock,
++    _In_ ULONG Flags)
++{
++    FLT_ASSERT((Flags & ~FLT_PUSH_LOCK_VALID_FLAGS) == 0);
++    UNREFERENCED_PARAMETER(Flags);
++    FltReleasePushLock(PushLock);
++}
+diff --git a/drivers/filters/fltmgr/fltmgr.spec b/drivers/filters/fltmgr/fltmgr.spec
+index 7ee14e9d23353198f50b0ed3816014f56c58f967..126c4b5725c9bf3f10e3c44ae233353ba38ce94f 100644
+--- a/drivers/filters/fltmgr/fltmgr.spec
++++ b/drivers/filters/fltmgr/fltmgr.spec
+@@ -17,6 +17,10 @@
+  @ stdcall FltSendMessage(ptr ptr ptr long ptr ptr ptr)
+  @ stdcall FltEnumerateVolumes(ptr ptr long ptr)
+  @ stdcall FltGetFileNameInformationUnsafe(ptr ptr long ptr)
++# Backport these three WinBlue entry points to the Kundows 0x600 export set.
++69 stdcall -version=0x600+ FltAcquirePushLockExclusiveEx(ptr long)
++70 stdcall -version=0x600+ FltAcquirePushLockSharedEx(ptr long)
++71 stdcall -version=0x600+ FltReleasePushLockEx(ptr long)
+  @ stdcall FltCloseClientPort(ptr ptr)
+  @ stdcall FltClose(ptr)
+  @ stdcall FltCreateFileEx(ptr ptr ptr ptr long ptr ptr ptr long long long long ptr long long)
+diff --git a/sdk/include/ddk/fltkernel.h b/sdk/include/ddk/fltkernel.h
+index 01d751afcf565c597c693cc94cf646884a19426e..8bc797fcf15a426047fd055c587bc1a6a47e117f 100644
+--- a/sdk/include/ddk/fltkernel.h
++++ b/sdk/include/ddk/fltkernel.h
+@@ -2207,6 +2207,37 @@ FLTAPI
+ FltReleasePushLock(
+     _Inout_ _Requires_lock_held_(*_Curr_) _Releases_lock_(*_Curr_) PEX_PUSH_LOCK PushLock);
+ 
++/* Explicit Ex calls for the Kundows 0x600+ FltMgr export set.
++ * This backport uses legacy push locks without AutoBoost and does not
++ * redirect the one-argument calls above. */
++#define FLT_PUSH_LOCK_ENABLE_AUTO_BOOST  (0x1) /* Deprecated */
++#define FLT_PUSH_LOCK_DISABLE_AUTO_BOOST (0x2)
++#define FLT_PUSH_LOCK_VALID_FLAGS        (0x3)
++
++_Acquires_lock_(_Global_critical_region_)
++_IRQL_requires_max_(APC_LEVEL)
++VOID
++FLTAPI
++FltAcquirePushLockExclusiveEx(
++    _Inout_ _Requires_lock_not_held_(*_Curr_) _Acquires_lock_(*_Curr_) PEX_PUSH_LOCK PushLock,
++    _In_ ULONG Flags);
++
++_Acquires_lock_(_Global_critical_region_)
++_IRQL_requires_max_(APC_LEVEL)
++VOID
++FLTAPI
++FltAcquirePushLockSharedEx(
++    _Inout_ _Requires_lock_not_held_(*_Curr_) _Acquires_lock_(*_Curr_) PEX_PUSH_LOCK PushLock,
++    _In_ ULONG Flags);
++
++_Releases_lock_(_Global_critical_region_)
++_IRQL_requires_max_(APC_LEVEL)
++VOID
++FLTAPI
++FltReleasePushLockEx(
++    _Inout_ _Requires_lock_held_(*_Curr_) _Releases_lock_(*_Curr_) PEX_PUSH_LOCK PushLock,
++    _In_ ULONG Flags);
++
+ BOOLEAN
+ FLTAPI
+ FltIsOperationSynchronous(

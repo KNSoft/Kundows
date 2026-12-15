@@ -1,13 +1,13 @@
 # 090：默认端口安全描述符与五个基线锁入口
 
-> 下文的专题短序列、树及 23 → 28 个导出专指 `294b3788`；合流配置见[专题索引](../README.md)。
+> 下文的专题短序列、树及 23 → 28 个导出专指 `294b3788`；合流配置见[专题索引](../README-S.md)。
 
 两份 090 改的是三个 FltMgr 源文件，不改内核。默认安全描述符原本是两个有名无实的出口；旧式 push lock 则是部分函数已有实现、客户端却无法按名链接。两份补丁可以独立应用。此分支在 005、045 后按下表顺序登记：
 
 | 补丁 | SHA-256 | 作用 |
 |---|---|---|
-| [090-DefaultPortSecurity.patch](../090-DefaultPortSecurity.patch) | `ba3d3f97a5b6a86e2accadedf7e4a739eb0e3dfee111822fe8164f5db6f275d4` | `Misc.c`：实现既有的 `FltBuildDefaultSecurityDescriptor` 和 `FltFreeSecurityDescriptor`。 |
-| [090-PublicPushLocks.patch](../090-PublicPushLocks.patch) | `eba0473134e766208cb00e24f97dabcb87b83116ff95bafaeb4af21419570662` | `Object.c`：补初始化、删除；`fltmgr.spec`：导出五个基线名字。 |
+| [090-DefaultPortSecurity.patch](../Development/Layers/026-090-DefaultPortSecurity.diff) | `ba3d3f97a5b6a86e2accadedf7e4a739eb0e3dfee111822fe8164f5db6f275d4` | `Misc.c`：实现既有的 `FltBuildDefaultSecurityDescriptor` 和 `FltFreeSecurityDescriptor`。 |
+| [090-PublicPushLocks.patch](../Development/Layers/027-090-PublicPushLocks.diff) | `eba0473134e766208cb00e24f97dabcb87b83116ff95bafaeb4af21419570662` | `Object.c`：补初始化、删除；`fltmgr.spec`：导出五个基线名字。 |
 
 在 [ReactOS pin `4fbbefd614b218afd3f0cbf09aa32998ea3ad7a6`][pin] 上叠加本分支默认 amd64 清单，源树为 `d290392735050bd3e2ba62f29d4267be8a598cc1`。`Misc.c`、`Object.c` 的原 GPL 许可和 Ged Murphy 署名保留。测试目录中的 MIT 许可只适用于原创夹具。
 

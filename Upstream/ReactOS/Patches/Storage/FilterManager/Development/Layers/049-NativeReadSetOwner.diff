@@ -1,0 +1,100 @@
+diff --git a/drivers/filters/fltmgr/ReadSetCompletion.c b/drivers/filters/fltmgr/ReadSetCompletion.c
+new file mode 100644
+--- /dev/null
++++ b/drivers/filters/fltmgr/ReadSetCompletion.c
+@@ -0,0 +1,45 @@
++/* SPDX-License-Identifier: MIT */
++#include "ReadSetCompletion.h"
++
++static VOID
++ReturnReadSetRecord(PFLTP_READ_SET_RECORD Record, IO_STATUS_BLOCK Iosb)
++{
++    PEX_RUNDOWN_REF Rundown = Record->Rundown;
++
++    if (Record->Post)
++        Record->Post(Record->Context, Iosb);
++    ExFreePoolWithTag(Record, FLTP_READ_SET_POST_TAG);
++    ExReleaseRundownProtection(Rundown);
++}
++
++static NTSTATUS NTAPI
++ReadSetLowerCompletion(PDEVICE_OBJECT DeviceObject, PIRP Irp, PVOID Context)
++{
++    UNREFERENCED_PARAMETER(DeviceObject);
++
++    /* Preserve lower's pending bit in the current (upper) slot. In this
++     * leg there is no second completion and no STATUS_PENDING synthesis. */
++    if (Irp->PendingReturned)
++        IoMarkIrpPending(Irp);
++    ReturnReadSetRecord(Context, Irp->IoStatus);
++    return STATUS_CONTINUE_COMPLETION;
++}
++
++NTSTATUS
++FltpForwardReadSet(PDEVICE_OBJECT Lower, PIRP Irp, PFLTP_READ_SET_RECORD Upper)
++{
++    IoCopyCurrentIrpStackLocationToNext(Irp);
++    IoSetCompletionRoutine(Irp, ReadSetLowerCompletion, Upper, TRUE, TRUE, TRUE);
++    return IoCallDriver(Lower, Irp);
++}
++
++NTSTATUS
++FltpDenyReadSet(PIRP Irp, PFLTP_READ_SET_RECORD Upper)
++{
++    Irp->IoStatus.Status = STATUS_ACCESS_DENIED;
++    Irp->IoStatus.Information = 0;
++    if (Upper)
++        ReturnReadSetRecord(Upper, Irp->IoStatus);
++    IoCompleteRequest(Irp, IO_NO_INCREMENT);
++    return STATUS_ACCESS_DENIED;
++}
+diff --git a/drivers/filters/fltmgr/ReadSetCompletion.h b/drivers/filters/fltmgr/ReadSetCompletion.h
+new file mode 100644
+--- /dev/null
++++ b/drivers/filters/fltmgr/ReadSetCompletion.h
+@@ -0,0 +1,45 @@
++/* SPDX-License-Identifier: MIT */
++#pragma once
++
++#include <ntifs.h>
++
++#define FLTP_READ_SET_POST_TAG 'srMF'
++
++/* Internal completion leg, not a registration ABI. The caller must already
++ * own a producer-bound, unpended READ or SET_INFORMATION at the current
++ * top stack slot. This type cannot establish provenance or publish a client.
++ *
++ * Post covers only actions already owed by upper layers. It receives the
++ * terminal kernel IOSB by value, not ownership of an IRP or any buffer.
++ * The action and context must be resident, nonblocking at <= DISPATCH_LEVEL;
++ * no pend, parameter/result edits, synchronized/thread-context promise,
++ * self-unregister, buffer retention or I/O completion from the action.
++ *
++ * Transfer a nonpaged record (tag below) and one acquired rundown reference
++ * to either branch exactly once. Rundown storage is external to the record
++ * and must cover the action and its context. The frame/driver executing this
++ * leg must independently remain live through completion unwind. Rundown here
++ * does not own the caller, the IRP, or the physical edge.
++ */
++typedef VOID (NTAPI *PFLTP_READ_SET_POST)(_In_opt_ PVOID Context,
++                                          _In_ IO_STATUS_BLOCK KernelIosb);
++
++typedef struct _FLTP_READ_SET_RECORD
++{
++    PEX_RUNDOWN_REF Rundown;
++    PFLTP_READ_SET_POST Post;
++    PVOID Context;
++} FLTP_READ_SET_RECORD, *PFLTP_READ_SET_RECORD;
++
++/* Requires a spare lower slot. Leaves both send status and I/O-manager
++ * termination unchanged; does not access the IRP after calling down. */
++NTSTATUS
++FltpForwardReadSet(_In_ PDEVICE_OBJECT Lower,
++                   _Inout_ PIRP Irp,
++                   _In_ PFLTP_READ_SET_RECORD Upper);
++
++/* An explicit policy denial before any lower send. Only an already owed
++ * upper post is passed here, never the denying layer's own post. */
++NTSTATUS
++FltpDenyReadSet(_Inout_ PIRP Irp,
++               _In_opt_ PFLTP_READ_SET_RECORD Upper);

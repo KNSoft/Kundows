@@ -1,6 +1,6 @@
 # 012：在调用者的合法 IRQL 注册，由专用 PASSIVE reader 准备配置
 
-[`FltRegisterFilter`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/fltkernel/nf-fltkernel-fltregisterfilter) 是同步的公开 DDI，调用上限 APC_LEVEL。服务键的打开、查询及关闭须在 PASSIVE；不能为了读取配置而降低调用者 IRQL。[012](../012-RegistrationIrql.patch) 与 [010](../010-FilterLifetime.patch) 在 `PrepareRegistration(Filter)` 处衔接，**读取与发布分属不同阶段**。
+[`FltRegisterFilter`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/fltkernel/nf-fltkernel-fltregisterfilter) 是同步的公开 DDI，调用上限 APC_LEVEL。服务键的打开、查询及关闭须在 PASSIVE；不能为了读取配置而降低调用者 IRQL。[012](../Development/Layers/020-012-RegistrationIrql.diff) 与 [010](../Development/Layers/019-010-FilterLifetime.diff) 在 `PrepareRegistration(Filter)` 处衔接，**读取与发布分属不同阶段**。
 
 | 阶段 | 责任与失败边界 |
 |---|---|

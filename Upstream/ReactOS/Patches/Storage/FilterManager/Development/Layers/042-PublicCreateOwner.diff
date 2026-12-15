@@ -1,0 +1,842 @@
+diff --git a/drivers/filters/fltmgr/CMakeLists.txt b/drivers/filters/fltmgr/CMakeLists.txt
+index c251e6c4f8764beafd95dd34d8a9622ad8f0b86c..198f9fd124871ead3acaaadec7f48a19f5cd5145 100644
+--- a/drivers/filters/fltmgr/CMakeLists.txt
++++ b/drivers/filters/fltmgr/CMakeLists.txt
+@@ -8,6 +8,7 @@ spec2def(fltmgr.sys fltmgr.spec ADD_IMPORTLIB)
+ list(APPEND SOURCE
+     Aggregate.c
+     Context.c
++    CreateOwner.c
+     Dispatch.c
+     Filter.c
+     InstanceContext.c
+diff --git a/drivers/filters/fltmgr/CreateOwner.c b/drivers/filters/fltmgr/CreateOwner.c
+new file mode 100644
+index 0000000000000000000000000000000000000000..c5e307c568fadb78e5e805b29899cc522265e289
+--- /dev/null
++++ b/drivers/filters/fltmgr/CreateOwner.c
+@@ -0,0 +1,405 @@
++/*
++ * Copyright (c) 2026 Kundows contributors
++ * SPDX-License-Identifier: MIT
++ *
++ * The forward cursor / per-layer subscription / reverse unwind are adapted
++ * from Kundows MIT Modules/FilterManager/Dispatcher/src/dispatcher.c
++ * (subscribe, decide_pre, descend, unwind). The provider, WDK handback and
++ * serialization below are not the KFD protocol or its diagnostic adapter.
++ *
++ * Permission is hereby granted, free of charge, to any person obtaining a copy
++ * of this software and associated documentation files (the "Software"), to deal
++ * in the Software without restriction, including without limitation the rights
++ * to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
++ * copies of the Software, and to permit persons to whom the Software is
++ * furnished to do so, subject to the following conditions:
++ *
++ * The above copyright notice and this permission notice shall be included in all
++ * copies or substantial portions of the Software.
++ *
++ * THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
++ * IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
++ * FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
++ * AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
++ * LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
++ * OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
++ * SOFTWARE.
++ */
++#include "fltmgr.h"
++#include "fltmgrint.h"
++#include "CreateOwner.h"
++
++#define CREATE_IRP_FLAGS (IRP_CREATE_OPERATION | IRP_SYNCHRONOUS_API | IRP_DEFER_IO_COMPLETION)
++#define CREATE_FIXED_OPTIONS (FILE_SYNCHRONOUS_IO_NONALERT | FILE_NON_DIRECTORY_FILE)
++#define CREATE_OPTION_MASK (CREATE_FIXED_OPTIONS | FILE_SEQUENTIAL_ONLY | FILE_RANDOM_ACCESS)
++
++static BOOLEAN
++OwnedDisposition(ULONG Options)
++{
++    ULONG Disposition = Options >> 24;
++    return Disposition == FILE_OPEN || Disposition == FILE_CREATE || Disposition == FILE_OPEN_IF;
++}
++
++/* Only the known pin IopParseDevice lane, not authentication of arbitrary
++ * lookalike kernel IRPs. The unchanged parse call frame owns FO, VPB,
++ * AccessState, SecurityContext and kernel IOSB until we return. */
++static BOOLEAN
++CreateInput(PDEVICE_OBJECT Frame, PIRP Irp, PFLT_IO_PARAMETER_BLOCK Block)
++{
++    PIO_STACK_LOCATION Sp = IoGetCurrentIrpStackLocation(Irp);
++    PFILE_OBJECT File = Sp->FileObject;
++    ULONG Options = Sp->Parameters.Create.Options;
++
++    if (KeGetCurrentIrql() != PASSIVE_LEVEL || KeAreAllApcsDisabled() || IoGetTopLevelIrp() ||
++        Irp->RequestorMode != UserMode || Irp->Tail.Overlay.Thread != PsGetCurrentThread() ||
++        Irp->CurrentLocation != Irp->StackCount || Irp->CurrentLocation < 2 ||
++        Sp->DeviceObject != Frame || Sp->MajorFunction != IRP_MJ_CREATE || Sp->MinorFunction ||
++        (Sp->Flags & ~SL_CASE_SENSITIVE) || Sp->Control || Sp->CompletionRoutine ||
++        Irp->Flags != CREATE_IRP_FLAGS || !Irp->UserIosb || Irp->UserEvent || Irp->PendingReturned ||
++        Irp->AssociatedIrp.SystemBuffer || Sp->Parameters.Create.EaLength ||
++        Irp->MdlAddress || Irp->Tail.Overlay.AuxiliaryBuffer || Irp->CancelRoutine ||
++        !File || File != Irp->Tail.Overlay.OriginalFileObject || File->Vpb || File->FsContext ||
++        File->RelatedFileObject || !File->FileName.Length ||
++        (File->Flags & (FO_SYNCHRONOUS_IO | FO_ALERTABLE_IO | FO_DIRECT_DEVICE_OPEN |
++                        FO_VOLUME_OPEN | FO_HANDLE_CREATED | FO_FILE_OPEN_CANCELLED)) != FO_SYNCHRONOUS_IO ||
++        !Sp->Parameters.Create.SecurityContext || !Sp->Parameters.Create.SecurityContext->AccessState ||
++        !OwnedDisposition(Options) || ((Options & 0xffffff) & ~CREATE_OPTION_MASK) ||
++        (Options & CREATE_FIXED_OPTIONS) != CREATE_FIXED_OPTIONS)
++        return FALSE;
++
++    RtlZeroMemory(Block, sizeof(*Block));
++    Block->IrpFlags = Irp->Flags;
++    Block->MajorFunction = IRP_MJ_CREATE;
++    Block->OperationFlags = Sp->Flags;
++    Block->TargetFileObject = File;
++    Block->Parameters.Create.SecurityContext = Sp->Parameters.Create.SecurityContext;
++    Block->Parameters.Create.Options = Options;
++    Block->Parameters.Create.FileAttributes = Sp->Parameters.Create.FileAttributes;
++    Block->Parameters.Create.ShareAccess = Sp->Parameters.Create.ShareAccess;
++    Block->Parameters.Create.AllocationSize = Irp->Overlay.AllocationSize;
++    return TRUE;
++}
++
++VOID FLTAPI
++FltSetCallbackDataDirty(PFLT_CALLBACK_DATA Data)
++{
++    SetFlag(Data->Flags, FLTFL_CALLBACK_DATA_DIRTY);
++}
++
++VOID FLTAPI
++FltClearCallbackDataDirty(PFLT_CALLBACK_DATA Data)
++{
++    ClearFlag(Data->Flags, FLTFL_CALLBACK_DATA_DIRTY);
++}
++
++BOOLEAN FLTAPI
++FltIsCallbackDataDirty(PFLT_CALLBACK_DATA Data)
++{
++    return BooleanFlagOn(Data->Flags, FLTFL_CALLBACK_DATA_DIRTY);
++}
++
++static VOID
++PublishReply(PFLT_CALLBACK_DATA Data, FLTP_CREATE_WINDOW Window,
++             FLT_PREOP_CALLBACK_STATUS Status, PVOID Context)
++{
++    /* The only pendeable CBDs produced by this provider are its live layers.
++     * As with the DDI contract, a call after handback has no CBD lifetime. */
++    FLTP_CREATE_LAYER *Layer = CONTAINING_RECORD(Data, FLTP_CREATE_LAYER, Data);
++    KIRQL Irql;
++
++    KeAcquireSpinLock(&Layer->ReplyLock, &Irql);
++    if (Layer->Window == Window && !Layer->Replied)
++    {
++        Layer->PreResult = Status;
++        Layer->ReplyContext = Context;
++        Layer->Replied = TRUE;
++        KeSetEvent(&Layer->ReplyEvent, IO_NO_INCREMENT, FALSE);
++    }
++    KeReleaseSpinLock(&Layer->ReplyLock, Irql);
++}
++
++VOID FLTAPI
++FltCompletePendedPreOperation(PFLT_CALLBACK_DATA Data, FLT_PREOP_CALLBACK_STATUS Status, PVOID Context)
++{
++    if (Status == FLT_PREOP_COMPLETE || Status == FLT_PREOP_SUCCESS_NO_CALLBACK ||
++        Status == FLT_PREOP_SUCCESS_WITH_CALLBACK)
++        PublishReply(Data, CreatePreWindow, Status, Context);
++}
++
++VOID FLTAPI
++FltCompletePendedPostOperation(PFLT_CALLBACK_DATA Data)
++{
++    PublishReply(Data, CreatePostWindow, FLT_PREOP_SUCCESS_NO_CALLBACK, NULL);
++}
++
++static VOID
++OpenWindow(FLTP_CREATE_LAYER *Layer, FLTP_CREATE_WINDOW Window)
++{
++    /* Before the client gets Data for this turn, no valid completer exists.
++     * The preceding turn joined its final publisher via ReplyLock. */
++    KeClearEvent(&Layer->ReplyEvent);
++    Layer->Replied = FALSE;
++    Layer->Window = Window;
++}
++
++static VOID
++CloseWindow(FLTP_CREATE_LAYER *Layer, BOOLEAN Wait,
++            FLT_PREOP_CALLBACK_STATUS *Status, PVOID *Context)
++{
++    KIRQL Irql;
++
++    if (Wait)
++        KeWaitForSingleObject(&Layer->ReplyEvent, Executive, KernelMode, FALSE, NULL);
++    KeAcquireSpinLock(&Layer->ReplyLock, &Irql);
++    if (Wait && Status)
++    {
++        *Status = Layer->PreResult;
++        *Context = Layer->ReplyContext;
++    }
++    Layer->Window = CreateNoWindow;
++    KeReleaseSpinLock(&Layer->ReplyLock, Irql);
++}
++
++static VOID
++InitializeLayer(FLTP_CREATE_OWNER *Owner, FLTP_CREATE_LAYER *Layer, PFLT_IO_PARAMETER_BLOCK Effective)
++{
++    FLT_CALLBACK_DATA Data = { FLTFL_CALLBACK_DATA_IRP_OPERATION, Owner->Irp->Tail.Overlay.Thread, &Layer->Block };
++
++    Layer->Input = *Effective;
++    Layer->Input.TargetInstance = Layer->Instance;
++    Layer->Block = Layer->Input;
++    Data.RequestorMode = Owner->Irp->RequestorMode;
++    Data.IoStatus = Owner->Irp->IoStatus;
++    RtlCopyMemory(&Layer->Data, &Data, sizeof(Data));  /* Thread and Iopb are const fields. */
++    KeInitializeSpinLock(&Layer->ReplyLock);
++    KeInitializeEvent(&Layer->ReplyEvent, NotificationEvent, FALSE);
++}
++
++/* This backend has the real transport for these dirty changes. The public
++ * gate remains closed for the full contract: target/EA replacement, security
++ * replacement and options affecting parse-owned FO/VPB state are not supplied. */
++static BOOLEAN
++CommitPre(FLTP_CREATE_LAYER *Layer, PFLT_IO_PARAMETER_BLOCK Effective)
++{
++    const FLT_IO_PARAMETER_BLOCK *New = &Layer->Block, *In = &Layer->Input;
++
++    if (!FltIsCallbackDataDirty(&Layer->Data))
++        return TRUE;
++    if (New->TargetInstance != In->TargetInstance || New->TargetFileObject != In->TargetFileObject ||
++        New->IrpFlags != In->IrpFlags || New->MajorFunction != In->MajorFunction ||
++        New->MinorFunction != In->MinorFunction || New->OperationFlags != In->OperationFlags ||
++        New->Parameters.Create.SecurityContext != In->Parameters.Create.SecurityContext ||
++        New->Parameters.Create.EaBuffer || New->Parameters.Create.EaLength ||
++        !OwnedDisposition(New->Parameters.Create.Options) ||
++        ((New->Parameters.Create.Options ^ In->Parameters.Create.Options) & 0xffffff))
++        return FALSE;
++    Effective->Parameters.Create = New->Parameters.Create;
++    return TRUE;
++}
++
++static VOID
++Subscribe(FLTP_CREATE_LAYER *Layer, PVOID Context)
++{
++    Layer->PostContext = Context;
++    Layer->PostOwed = TRUE;
++}
++
++static BOOLEAN
++CreateCancelled(PIRP Irp)
++{
++    KIRQL Irql;
++    BOOLEAN Cancelled;
++
++    IoAcquireCancelSpinLock(&Irql);
++    Cancelled = Irp->Cancel;
++    IoReleaseCancelSpinLock(Irql);
++    return Cancelled;
++}
++
++static IO_STATUS_BLOCK
++LocalStatus(NTSTATUS Status)
++{
++    IO_STATUS_BLOCK Io = {0};
++    Io.Status = Status;
++    return Io;
++}
++
++static BOOLEAN
++Descend(FLTP_CREATE_OWNER *Owner, PFLT_IO_PARAMETER_BLOCK Effective, PIO_STATUS_BLOCK Final)
++{
++    ULONG Index;
++    for (Index = 0; Index < Owner->Count; ++Index)
++    {
++        FLTP_CREATE_LAYER *Layer = &Owner->Layer[Index];
++        PFLT_INSTANCE I = Layer->Instance;
++        FLT_RELATED_OBJECTS Objects = { sizeof(Objects), 0, I->Filter, I->Volume, I,
++                                       Effective->TargetFileObject, NULL };
++        FLT_PREOP_CALLBACK_STATUS Status;
++        PVOID Context = NULL;
++
++        if (CreateCancelled(Owner->Irp))
++            break;
++        if (!FltpEnterCreateCall(I))
++            continue; /* This layer never received pre or subscribed. */
++        InitializeLayer(Owner, Layer, Effective);
++        if (!Layer->Operation->PreOperation)
++        {
++            Subscribe(Layer, NULL);
++            ExReleaseRundownProtection(&I->CreateCalls);
++            continue;
++        }
++
++        OpenWindow(Layer, CreatePreWindow);
++        Status = Layer->Operation->PreOperation(&Layer->Data, &Objects, &Context);
++        /* Call execution is quiescent; do NOT hold CreateCalls over pend.
++         * A teardown start on another thread may be the legal handback. */
++        ExReleaseRundownProtection(&I->CreateCalls);
++        CloseWindow(Layer, Status == FLT_PREOP_PENDING, &Status, &Context);
++        if (Status == FLT_PREOP_COMPLETE)
++        {
++            /* No open was performed. In this owned subset the client supplies
++             * the full failure IOSB. Successful opens and synthesized reparses
++             * require a different resource protocol; never fabricate them. */
++            *Final = !NT_SUCCESS(Layer->Data.IoStatus.Status) ?
++                     Layer->Data.IoStatus : LocalStatus(STATUS_NOT_SUPPORTED);
++            return FALSE;
++        }
++        if ((Status != FLT_PREOP_SUCCESS_NO_CALLBACK &&
++             Status != FLT_PREOP_SUCCESS_WITH_CALLBACK && Status != FLT_PREOP_SYNCHRONIZE) ||
++            !CommitPre(Layer, Effective))
++        {
++            *Final = LocalStatus(STATUS_NOT_SUPPORTED); /* never a public admitted case here */
++            /* A valid WITH_CALLBACK still transferred its context to us. */
++            if ((Status == FLT_PREOP_SUCCESS_WITH_CALLBACK || Status == FLT_PREOP_SYNCHRONIZE) &&
++                Layer->Operation->PostOperation)
++                Subscribe(Layer, Context);
++            return FALSE;
++        }
++        if ((Status == FLT_PREOP_SUCCESS_WITH_CALLBACK || Status == FLT_PREOP_SYNCHRONIZE) &&
++            Layer->Operation->PostOperation)
++            Subscribe(Layer, Context);
++    }
++    /* No local cancellation of a CBD that is still owned by a client.
++     * Before send this is our cancellation point; after send only the
++     * original lower owner's cancel routine/terminal completion can win. */
++    if (CreateCancelled(Owner->Irp))
++    {
++        *Final = LocalStatus(STATUS_CANCELLED);
++        return FALSE;
++    }
++    return TRUE;
++}
++
++static NTSTATUS NTAPI
++CaptureLower(PDEVICE_OBJECT Device, PIRP Irp, PVOID Context)
++{
++    FLTP_CREATE_OWNER *Owner = Context;
++    UNREFERENCED_PARAMETER(Device);
++    UNREFERENCED_PARAMETER(Irp);
++
++    /* Last shared access. The original parse thread alone resumes unwind.
++     * The pin completion loop will not touch Irp again on this return arm. */
++    KeSetEvent(&Owner->LowerDone, IO_NO_INCREMENT, FALSE);
++    return STATUS_MORE_PROCESSING_REQUIRED;
++}
++
++static IO_STATUS_BLOCK
++SendCreate(FLTP_CREATE_OWNER *Owner, PFLT_IO_PARAMETER_BLOCK Effective)
++{
++    PIRP Irp = Owner->Irp;
++    PIO_STACK_LOCATION Next;
++
++    KeInitializeEvent(&Owner->LowerDone, NotificationEvent, FALSE);
++    IoCopyCurrentIrpStackLocationToNext(Irp);
++    Next = IoGetNextIrpStackLocation(Irp);
++    Next->Parameters.Create.Options = Effective->Parameters.Create.Options;
++    Next->Parameters.Create.FileAttributes = Effective->Parameters.Create.FileAttributes;
++    Next->Parameters.Create.ShareAccess = Effective->Parameters.Create.ShareAccess;
++    Irp->Overlay.AllocationSize = Effective->Parameters.Create.AllocationSize;
++    IoSetCompletionRoutine(Irp, CaptureLower, Owner, TRUE, TRUE, TRUE);
++    (VOID)IoCallDriver(Owner->Lower, Irp);
++    KeWaitForSingleObject(&Owner->LowerDone, Executive, KernelMode, FALSE, NULL);
++    return Irp->IoStatus;
++}
++
++static VOID
++RunPosts(FLTP_CREATE_OWNER *Owner, PIO_STATUS_BLOCK Final)
++{
++    ULONG Index = Owner->Count;
++
++    while (Index)
++    {
++        FLTP_CREATE_LAYER *Layer = &Owner->Layer[--Index];
++        PFLT_INSTANCE I = Layer->Instance;
++        FLT_POSTOP_CALLBACK_STATUS Status;
++
++        if (Layer->PostOwed)
++        {
++            FLT_RELATED_OBJECTS Objects = { sizeof(Objects), 0, I->Filter, I->Volume, I,
++                                           Layer->Input.TargetFileObject, NULL };
++            Layer->PostOwed = FALSE;
++            /* The pre's outbound edits are NOT its own post's inputs. */
++            Layer->Block = Layer->Input;
++            Layer->Data.Flags = FLTFL_CALLBACK_DATA_IRP_OPERATION | FLTFL_CALLBACK_DATA_POST_OPERATION;
++            Layer->Data.IoStatus = *Final;
++            if (!FltpEnterCreateCall(I))
++            {
++                FLT_IO_PARAMETER_BLOCK Input = Layer->Input;
++                FLT_CALLBACK_DATA Copy = { Layer->Data.Flags, Layer->Data.Thread, &Input };
++                Copy.RequestorMode = Layer->Data.RequestorMode;
++                Copy.IoStatus = *Final;
++                RtlCopyMemory(Copy.FilterContext, Layer->Data.FilterContext, sizeof(Copy.FilterContext));
++                /* Late drain: never grant the copy ownership or use its IOSB. */
++                (VOID)Layer->Operation->PostOperation(&Copy, &Objects, Layer->PostContext,
++                                                       FLTFL_POST_OPERATION_DRAINING);
++                continue;
++            }
++            OpenWindow(Layer, CreatePostWindow);
++            Status = Layer->Operation->PostOperation(&Layer->Data, &Objects, Layer->PostContext, 0);
++            ExReleaseRundownProtection(&I->CreateCalls);
++            CloseWindow(Layer, Status == FLT_POSTOP_MORE_PROCESSING_REQUIRED, NULL, NULL);
++            /* Accept IOSB edits without DIRTY, as long as the same file-open
++             * state and reparse ownership remain true. Cancel-open, reissue
++             * and manufacture of a new reparse are NOT admitted publicly. */
++            if (Layer->Data.IoStatus.Status != STATUS_PENDING &&
++                (Final->Status == STATUS_REPARSE ?
++                 (Layer->Data.IoStatus.Status == STATUS_REPARSE &&
++                  Layer->Data.IoStatus.Information == Final->Information) :
++                 (Layer->Data.IoStatus.Status != STATUS_REPARSE &&
++                  !!NT_SUCCESS(Layer->Data.IoStatus.Status) == !!NT_SUCCESS(Final->Status))))
++                *Final = Layer->Data.IoStatus;
++        }
++    }
++}
++
++BOOLEAN
++FltpDispatchOwnedCreate(PDEVICE_OBJECT Frame, PIRP Irp, PNTSTATUS Result)
++{
++    FLTP_CREATE_OWNER *Owner;
++    FLT_IO_PARAMETER_BLOCK Effective;
++    IO_STATUS_BLOCK Final;
++    NTSTATUS Selection;
++
++    if (!CreateInput(Frame, Irp, &Effective))
++        return FALSE;
++    Selection = FltpSnapshotCreate(Frame, Irp, &Owner);
++    if (Selection == STATUS_NOT_FOUND)
++        return FALSE;
++    if (!NT_SUCCESS(Selection))
++        Final = LocalStatus(Selection);
++    else
++    {
++        if (Descend(Owner, &Effective, &Final))
++            Final = SendCreate(Owner, &Effective);
++        RunPosts(Owner, &Final);
++    }
++
++    *Result = Final.Status;
++    Irp->IoStatus = Final;
++    /* The top slot did not pend. Resume from the original top once;
++     * IopParseDevice still owns its original inline defer/reparse path. */
++    IoCompleteRequest(Irp, IO_NO_INCREMENT);
++    if (NT_SUCCESS(Selection))
++        FltpReleaseCreate(Owner);
++    return TRUE;
++}
+diff --git a/drivers/filters/fltmgr/CreateOwner.h b/drivers/filters/fltmgr/CreateOwner.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..ae2c3e59195ee6e23499b46ee761d08b15b7a616
+--- /dev/null
++++ b/drivers/filters/fltmgr/CreateOwner.h
+@@ -0,0 +1,53 @@
++/* Copyright (c) 2026 Kundows contributors. SPDX-License-Identifier: MIT. */
++#pragma once
++
++typedef enum _FLTP_CREATE_WINDOW
++{
++    CreateNoWindow,
++    CreatePreWindow,
++    CreatePostWindow
++} FLTP_CREATE_WINDOW;
++
++typedef struct _FLTP_CREATE_LAYER
++{
++    /* The membership snapshot owns a CreateOwners lease, not just storage. */
++    PFLT_INSTANCE Instance;
++    const FLT_OPERATION_REGISTRATION *Operation;
++    BOOLEAN PostOwed;
++    PVOID PostContext;
++
++    FLT_IO_PARAMETER_BLOCK Input;
++    FLT_IO_PARAMETER_BLOCK Block;
++    FLT_CALLBACK_DATA Data;
++
++    /* Callback completion can race the return of the callback itself.
++     * Only the origin pumps; a DDI caller publishes one reply, never an IRP. */
++    KSPIN_LOCK ReplyLock;
++    KEVENT ReplyEvent;
++    FLTP_CREATE_WINDOW Window;
++    BOOLEAN Replied;
++    FLT_PREOP_CALLBACK_STATUS PreResult;
++    PVOID ReplyContext;
++} FLTP_CREATE_LAYER;
++
++typedef struct _FLTP_CREATE_OWNER
++{
++    PFLTMGR_DEVICE_EXTENSION Edge;
++    PDEVICE_OBJECT Lower;
++    PIRP Irp;
++    KEVENT LowerDone;
++    ULONG Count;
++    FLTP_CREATE_LAYER Layer[ANYSIZE_ARRAY];
++} FLTP_CREATE_OWNER;
++
++NTSTATUS
++FltpSnapshotCreate(PDEVICE_OBJECT Frame, PIRP Irp, FLTP_CREATE_OWNER **Owner);
++
++VOID
++FltpReleaseCreate(FLTP_CREATE_OWNER *Owner);
++
++BOOLEAN
++FltpEnterCreateCall(PFLT_INSTANCE Instance);
++
++BOOLEAN
++FltpDispatchOwnedCreate(PDEVICE_OBJECT Frame, PIRP Irp, PNTSTATUS Result);
+diff --git a/drivers/filters/fltmgr/DiskLifecycle.c b/drivers/filters/fltmgr/DiskLifecycle.c
+index d836f2ed483cac21bd6d1cabf01b4bb9026edb38..43c8327aadd00bcbdb2a06f398775cb889886dbd 100644
+--- a/drivers/filters/fltmgr/DiskLifecycle.c
++++ b/drivers/filters/fltmgr/DiskLifecycle.c
+@@ -23,10 +23,12 @@
+  */
+ #include "fltmgr.h"
+ #include "fltmgrint.h"
++#include "CreateOwner.h"
+ 
+ #define TAG_VOLUME   'ovMF'
+ #define TAG_INSTANCE 'siMF'
+ #define TAG_ARRAY    'arMF'
++#define TAG_CREATE   'crMF'
+ 
+ extern DRIVER_DATA DriverData;
+ static ULONGLONG LastStartId;
+@@ -123,12 +125,16 @@ FinishTeardown(PFLT_INSTANCE I, FLT_INSTANCE_TEARDOWN_FLAGS Reason)
+ {
+     FLT_RELATED_OBJECTS Objects = {sizeof(Objects), 0, I->Filter, I->Volume, I, NULL, NULL};
+ 
+-    /* Only an admitted manual query can be in client code. Instance storage
+-     * refs do NOT delay the teardown callbacks. No I/O ops are admitted. */
++    /* Membership is already closed. Join Query and executing normal calls,
++     * but let Start hand back client-owned pends before waiting for owners. */
+     ExWaitForRundownProtectionRelease(&I->Base.RundownRef);
+     ExRundownCompleted(&I->Base.RundownRef);
++    ExWaitForRundownProtectionRelease(&I->CreateCalls);
++    ExRundownCompleted(&I->CreateCalls);
+     if (I->Filter->InstanceTeardownStart)
+         I->Filter->InstanceTeardownStart(&Objects, Reason);
++    ExWaitForRundownProtectionRelease(&I->CreateOwners);
++    ExRundownCompleted(&I->CreateOwners);
+     if (I->Filter->InstanceTeardownComplete)
+         I->Filter->InstanceTeardownComplete(&Objects, Reason);
+     LockLifecycle();
+@@ -232,6 +238,8 @@ AttachOne(PFLT_FILTER F, PFLT_VOLUME V, PCUNICODE_STRING Name,
+                 I->Base.Flags = FLT_OBFL_TYPE_INSTANCE;
+                 I->Base.PointerCount = 1;
+                 ExInitializeRundownProtection(&I->Base.RundownRef);
++                ExInitializeRundownProtection(&I->CreateCalls);
++                ExInitializeRundownProtection(&I->CreateOwners);
+                 KeInitializeSpinLock(&I->ContextLock);
+                 I->Flags = INSFL_INITING;
+                 I->Filter = F;
+@@ -786,6 +794,136 @@ RetireDiskVolume(PFLT_VOLUME V)
+  * not have committed VPB_MOUNTED yet. Never open a disk to force a mount. */
+ enum { DiskIdle, DiskArmed, DiskPublishing, DiskPublished, DiskClosed };
+ 
++BOOLEAN
++FltpEnterCreateCall(PFLT_INSTANCE Instance)
++{
++    BOOLEAN Enter;
++
++    KeEnterCriticalRegion();
++    ExAcquireResourceSharedLite(&FilterListLock, TRUE);
++    Enter = !FlagOn(Instance->Base.Flags, FLT_OBFL_DRAINING) &&
++            !FlagOn(Instance->Filter->Base.Flags, FLT_OBFL_DRAINING) &&
++            ExAcquireRundownProtection(&Instance->CreateCalls);
++    ExReleaseResourceLite(&FilterListLock);
++    KeLeaveCriticalRegion();
++    return Enter;
++}
++
++static const FLT_OPERATION_REGISTRATION *
++CreateOperation(PFLT_INSTANCE Instance)
++{
++    const FLT_OPERATION_REGISTRATION *Op = Instance->Filter->Operations;
++    if (FlagOn(Instance->Filter->Base.Flags, FLT_OBFL_DRAINING) || !Op ||
++        Op->MajorFunction != IRP_MJ_CREATE || Op->Flags ||
++        (!Op->PreOperation && !Op->PostOperation))
++        return NULL;
++    return Op;
++}
++
++static BOOLEAN
++SameMountedCreate(PFLT_VOLUME Volume, PFILE_OBJECT File)
++{
++    PDEVICE_OBJECT Disk = Volume->DiskDeviceObject;
++    KIRQL Irql;
++    BOOLEAN Same;
++    PVPB Vpb;
++
++    if (File->DeviceObject != Disk) return FALSE;
++    /* Compare, don't borrow an extra VPB lifetime. The original parse
++     * reference keeps the mounted FAT VCB alive for this ordinary source. */
++    IoAcquireVpbSpinLock(&Irql);
++    Vpb = Disk->Vpb;
++    Same = Vpb && Vpb->RealDevice == Disk && Vpb->DeviceObject == Volume->FileSystemDeviceObject &&
++           (Vpb->Flags & (VPB_MOUNTED | VPB_REMOVE_PENDING | VPB_RAW_MOUNT)) == VPB_MOUNTED;
++    IoReleaseVpbSpinLock(Irql);
++    return Same;
++}
++
++VOID
++FltpReleaseCreate(FLTP_CREATE_OWNER *Owner)
++{
++    PFLTMGR_DEVICE_EXTENSION Edge = Owner->Edge;
++    while (Owner->Count)
++    {
++        PFLT_INSTANCE Instance = Owner->Layer[--Owner->Count].Instance;
++        ExReleaseRundownProtection(&Instance->CreateOwners);
++    }
++    ExFreePoolWithTag(Owner, TAG_CREATE);
++    ExReleaseRundownProtection(&Edge->DiskAdmission);
++}
++
++/* Select from the actual 080 descending instance list only once. No partial
++ * chain, no callback under lock, and no reliance on the raw VPB after match. */
++NTSTATUS
++FltpSnapshotCreate(PDEVICE_OBJECT Frame, PIRP Irp, FLTP_CREATE_OWNER **Result)
++{
++    PFLTMGR_DEVICE_EXTENSION Edge = Frame->DeviceExtension;
++    FLTP_CREATE_OWNER *Owner = NULL;
++    NTSTATUS Status = STATUS_NOT_FOUND;
++    PFLT_VOLUME V;
++    PLIST_ENTRY Head, Link;
++    SIZE_T Count = 0, Bytes;
++
++    *Result = NULL;
++    if (!Edge || !Edge->IsFastFatVolume || ReadAcquire(&Edge->Detaching) ||
++        ReadAcquire(&Edge->DiskState) != DiskPublished || !ExAcquireRundownProtection(&Edge->DiskAdmission))
++        return Status;
++
++    KeEnterCriticalRegion();
++    ExAcquireResourceSharedLite(&FilterListLock, TRUE);
++    V = Edge->DiskOwner;
++    if (ReadAcquire(&Edge->DiskState) != DiskPublished || !V || VolumeLeaving(V) ||
++        Edge->DiskSawMount || V->DeviceObject != Frame ||
++        Edge->AttachedToDeviceObject != V->FileSystemDeviceObject || Edge->DiskFsVolume != V->FileSystemDeviceObject)
++        goto Unlock;
++    Head = &V->InstanceList.rList;
++    for (Link = Head->Flink; Link != Head; Link = Link->Flink)
++        if (CreateOperation(CONTAINING_RECORD(Link, FLT_INSTANCE, Base.PrimaryLink)))
++            ++Count;
++    if (!Count || !SameMountedCreate(V, IoGetCurrentIrpStackLocation(Irp)->FileObject))
++        goto Unlock;
++    if (Count > MAXULONG || Count > (MAXULONG_PTR - FIELD_OFFSET(FLTP_CREATE_OWNER, Layer)) / sizeof(FLTP_CREATE_LAYER))
++    {
++        Status = STATUS_INSUFFICIENT_RESOURCES;
++        goto Unlock;
++    }
++    Bytes = FIELD_OFFSET(FLTP_CREATE_OWNER, Layer) + Count * sizeof(FLTP_CREATE_LAYER);
++    Owner = ExAllocatePoolWithTag(NonPagedPool, Bytes, TAG_CREATE);
++    if (!Owner)
++    {
++        Status = STATUS_INSUFFICIENT_RESOURCES;
++        goto Unlock;
++    }
++    RtlZeroMemory(Owner, Bytes);
++    Owner->Edge = Edge;
++    Owner->Lower = Edge->DiskFsVolume;
++    Owner->Irp = Irp;
++    for (Link = Head->Flink; Link != Head; Link = Link->Flink)
++    {
++        PFLT_INSTANCE Instance = CONTAINING_RECORD(Link, FLT_INSTANCE, Base.PrimaryLink);
++        const FLT_OPERATION_REGISTRATION *Op = CreateOperation(Instance);
++        if (!Op) continue;
++        if (!ExAcquireRundownProtection(&Instance->CreateOwners))
++        {
++            Status = STATUS_FLT_DELETING_OBJECT;
++            goto Unlock;
++        }
++        Owner->Layer[Owner->Count].Instance = Instance;
++        Owner->Layer[Owner->Count++].Operation = Op;
++    }
++    *Result = Owner;
++    Status = STATUS_SUCCESS;
++
++Unlock:
++    ExReleaseResourceLite(&FilterListLock);
++    KeLeaveCriticalRegion();
++    if (!Owner)
++        ExReleaseRundownProtection(&Edge->DiskAdmission);
++    else if (!NT_SUCCESS(Status))
++        FltpReleaseCreate(Owner);
++    return Status;
++}
++
+ NTSTATUS
+ FltpPrepareDiskBinding(PDEVICE_OBJECT Frame, PDEVICE_OBJECT Cdo, PDEVICE_OBJECT Disk,
+                        const ULONGLONG *MountCut, PDEVICE_OBJECT *FsVolume)
+@@ -835,7 +973,8 @@ FltpPrepareDiskBinding(PDEVICE_OBJECT Frame, PDEVICE_OBJECT Cdo, PDEVICE_OBJECT
+ 
+ /* Existing volume: invoke after safe attach, outside attach lock. Newly
+  * mounted: the real volume CREATE path invokes this after VPB commit. Other
+- * and reentrant opens need not wait: no mini I/O callbacks are supported. */
++ * and reentrant opens do not wait for publication. CREATE only selects the
++ * completed published binding, not the activation in progress. */
+ VOID
+ FltpActivateDiskBinding(PDEVICE_OBJECT Frame)
+ {
+@@ -870,8 +1009,8 @@ FltpActivateDiskBinding(PDEVICE_OBJECT Frame)
+ }
+ 
+ /* The single stack owner calls this on attach failure as well as ordered
+- * removal, before detaching/deleting Frame. DiskAdmission protects creation
+- * of the logical volume; it is NOT rundown of the physical I/O stack. */
++ * removal. DiskAdmission pins publication and the logical CREATE borrow.
++ * The physical edge and VPB lifetime still belong to the 070/082 owner. */
+ VOID
+ FltpCloseDiskBinding(PDEVICE_OBJECT Frame)
+ {
+diff --git a/drivers/filters/fltmgr/Filter.c b/drivers/filters/fltmgr/Filter.c
+index b638506125a68535c41eab251fa3662471017be9..426b1a22eabf7a497fcb8407e4e4c496ae576de6 100644
+--- a/drivers/filters/fltmgr/Filter.c
++++ b/drivers/filters/fltmgr/Filter.c
+@@ -110,7 +110,13 @@ FltpCaptureRegistration(_In_ const FLT_REGISTRATION *Input,
+     Captured->Version = FLT_REGISTRATION_VERSION_0200;
+     Captured->Flags = Flags;
+     Captured->ContextRegistration = Context;
+-    Captured->OperationRegistration = Operations;
++    /* The CREATE owner is not the whole public CREATE contract. Neither
++     * 2.00 table syntax nor a particular Pre/Post pair can restrict the
++     * client's legal operations to what this backend implements. Keep
++     * active registration closed before allocation, config or publication. */
++    if (Operations && Operations->MajorFunction != IRP_MJ_OPERATION_END)
++        return STATUS_NOT_SUPPORTED;
++    Captured->OperationRegistration = NULL; /* 2.00 END-only is passive. */
+     READ_REGISTRATION_FIELD(FilterUnloadCallback, Captured->FilterUnloadCallback);
+     READ_REGISTRATION_FIELD(InstanceSetupCallback, Captured->InstanceSetupCallback);
+     READ_REGISTRATION_FIELD(InstanceQueryTeardownCallback, Captured->InstanceQueryTeardownCallback);
+@@ -212,12 +218,9 @@ FltRegisterFilter(_In_ PDRIVER_OBJECT DriverObject,
+                   _Out_ PFLT_FILTER *RetFilter)
+ {
+     FLT_REGISTRATION Captured;
+-    PFLT_OPERATION_REGISTRATION Callbacks;
+     PFLT_FILTER Filter;
+     PLIST_ENTRY Link, Before;
+-    ULONG CallbackBufferSize;
+     ULONG FilterBufferSize;
+-    ULONG Count = 0;
+     PCHAR Ptr;
+     NTSTATUS Status;
+ 
+@@ -238,26 +241,7 @@ FltRegisterFilter(_In_ PDRIVER_OBJECT DriverObject,
+         return STATUS_INVALID_PARAMETER;
+     }
+ 
+-    /* Count the number of operations that were requested */
+-    Callbacks = (PFLT_OPERATION_REGISTRATION)Registration->OperationRegistration;
+-    while (Callbacks)
+-    {
+-        Count++;
+-
+-        /* Bail when we find the last one */
+-        if (Callbacks->MajorFunction == IRP_MJ_OPERATION_END)
+-            break;
+-
+-        /* MajorFunction is a byte; a documented table has at most one
+-         * entry for each operation, plus its terminator. */
+-        if (Count >= 256) return STATUS_INVALID_PARAMETER;
+-        Callbacks++;
+-    }
+-
+-    /* Calculate the buffer sizes */
+-    CallbackBufferSize = Count * sizeof(FLT_OPERATION_REGISTRATION);
+     FilterBufferSize = sizeof(FLT_FILTER) +
+-                       CallbackBufferSize +
+                        2u * DriverObject->DriverExtension->ServiceKeyName.Length;
+ 
+     /* Allocate a buffer to hold our filter data */
+@@ -327,35 +311,6 @@ FltRegisterFilter(_In_ PDRIVER_OBJECT DriverObject,
+         }
+     }
+ 
+-    /* Check if the caller is registering any callbacks */
+-    if (Registration->OperationRegistration)
+-    {
+-        /* The callback data comes after the fixed struct */
+-        Filter->Operations = (PFLT_OPERATION_REGISTRATION)Ptr;
+-        Ptr += (Count * sizeof(FLT_OPERATION_REGISTRATION));
+-
+-        /* Tag the operation data onto the end of the filter data */
+-        RtlCopyMemory(Filter->Operations, Registration->OperationRegistration, CallbackBufferSize);
+-
+-        /* walk through the requested callbacks */
+-        for (Callbacks = Filter->Operations;
+-             Callbacks->MajorFunction != IRP_MJ_OPERATION_END;
+-             Callbacks++)
+-        {
+-            // http://fsfilters.blogspot.co.uk/2011/03/how-file-system-filters-attach-to_17.html
+-            /* Check if this is an attach to a volume */
+-            if (Callbacks->MajorFunction == IRP_MJ_VOLUME_MOUNT)
+-            {
+-                Filter->PreVolumeMount = Callbacks->PreOperation;
+-                Filter->PostVolumeMount = Callbacks->PostOperation;
+-            }
+-            else if (Callbacks->MajorFunction == IRP_MJ_SHUTDOWN)
+-            {
+-                Callbacks->PostOperation = NULL;
+-            }
+-        }
+-    }
+-
+     /* Add the filter name buffer onto the end of the data and fill in the string */
+     Filter->Name.Length = 0;
+     Filter->Name.MaximumLength = DriverObject->DriverExtension->ServiceKeyName.Length;
+diff --git a/drivers/filters/fltmgr/Interface.c b/drivers/filters/fltmgr/Interface.c
+index b437756a49b92a28202ee9326a7d1ec02882bad4..669d3c143f0cc1a70d2148ce700d956575a0ebc4 100644
+--- a/drivers/filters/fltmgr/Interface.c
++++ b/drivers/filters/fltmgr/Interface.c
+@@ -10,6 +10,7 @@
+ 
+ #include "fltmgr.h"
+ #include "fltmgrint.h"
++#include "CreateOwner.h"
+ 
+ //#define NDEBUG
+ #include <debug.h>
+@@ -283,6 +284,7 @@ FltpCreate(_In_ PDEVICE_OBJECT DeviceObject,
+            _Inout_ PIRP Irp)
+ {
+     PFLTMGR_DEVICE_EXTENSION DeviceExtension;
++    NTSTATUS Status;
+ 
+     PAGED_CODE();
+ 
+@@ -314,7 +316,11 @@ FltpCreate(_In_ PDEVICE_OBJECT DeviceObject,
+     DPRINT1("Received create from %wZ (%lu)\n", &DeviceExtension->DeviceName, PsGetCurrentProcessId());
+ 
+     if (DeviceExtension->DiskState && IoGetCurrentIrpStackLocation(Irp)->MajorFunction == IRP_MJ_CREATE)
++    {
+         FltpActivateDiskBinding(DeviceObject);
++        if (FltpDispatchOwnedCreate(DeviceObject, Irp, &Status))
++            return Status;
++    }
+ 
+     /* Just pass the IRP down the stack */
+     IoSkipCurrentIrpStackLocation(Irp);
+diff --git a/drivers/filters/fltmgr/fltmgr.spec b/drivers/filters/fltmgr/fltmgr.spec
+index eecc42bba4042be84fea5bac98f52f4bbb34075d..f46b8d9b2ab1a7d04b1886aac093d5490ef3fff6 100644
+--- a/drivers/filters/fltmgr/fltmgr.spec
++++ b/drivers/filters/fltmgr/fltmgr.spec
+@@ -60,4 +60,11 @@
+ 101 stdcall FltDeleteInstanceContext(ptr ptr)
+ 150 stdcall FltSetVolumeContext(ptr long ptr ptr)
+ 151 stdcall FltGetVolumeContext(ptr ptr ptr)
+-152 stdcall FltDeleteVolumeContext(ptr ptr ptr)
++ 152 stdcall FltDeleteVolumeContext(ptr ptr ptr)
++
++# Additive named CREATE owner DDIs. Do not renumber existing exports.
++ 153 stdcall FltSetCallbackDataDirty(ptr)
++ 154 stdcall FltClearCallbackDataDirty(ptr)
++ 155 stdcall FltIsCallbackDataDirty(ptr)
++ 156 stdcall FltCompletePendedPreOperation(ptr long ptr)
++ 157 stdcall FltCompletePendedPostOperation(ptr)
+diff --git a/drivers/filters/fltmgr/fltmgrint.h b/drivers/filters/fltmgr/fltmgrint.h
+index 77882e02342d0d668dc32f37c7bcc1bbbf269fa2..5a63ec881abe6d7b242307f948998db8751f75e2 100644
+--- a/drivers/filters/fltmgr/fltmgrint.h
++++ b/drivers/filters/fltmgr/fltmgrint.h
+@@ -156,6 +156,8 @@ typedef struct _FLT_INSTANCE   // size = 0x144 (324)
+     LIST_ENTRY DiskSlot;
+     BOOLEAN Querying;
+     KSPIN_LOCK ContextLock; /* Slot and FLT_OBFL_DRAINING transition. */
++    EX_RUNDOWN_REF CreateCalls;  /* Executing callbacks, not pended ownership. */
++    EX_RUNDOWN_REF CreateOwners; /* Selected CREATEs through posts/continuation. */
+     PFLT_CONTEXT Context;
+     PVOID TrackCompletionNodes; //PRACK_COMPLETION_NODES
+     PVOID CallbackNodes[50]; //PCALLBACK_NODE

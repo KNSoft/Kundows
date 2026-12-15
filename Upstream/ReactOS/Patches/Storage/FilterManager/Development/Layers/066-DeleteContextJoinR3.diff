@@ -1,0 +1,408 @@
+diff --git a/drivers/filters/fltmgr/DiskLifecycle.c b/drivers/filters/fltmgr/DiskLifecycle.c
+index 3eb840e605447d533f39a38b1cfd8106b6b30614..14646e6da4ac3c807ab61dd0dea22f76f770fd8d 100644
+--- a/drivers/filters/fltmgr/DiskLifecycle.c
++++ b/drivers/filters/fltmgr/DiskLifecycle.c
+@@ -124,17 +124,14 @@ FltpReleaseDiskInstance(PFLT_INSTANCE I)
+ {
+     if (!InterlockedDecrement((PLONG)&I->Base.PointerCount))
+     {
+-        PFLT_CONTEXT Context = I->Context;
+         FLT_ASSERT(FlagOn(I->Base.Flags, FLT_OBFL_DRAINING));
+         FLT_ASSERT(IsListEmpty(&I->DiskStreamLinks));
+ #ifdef FLTMGR_NATIVE_FAT_VOLUME
+         FLT_ASSERT(IsListEmpty(&I->DiskHandleLinks));
+ #endif
+-        /* The last storage ref is exclusive. Keep the slot readable through
+-         * teardown callbacks and any outstanding instance references. This
+-         * path also retires an unpublished instance after setup declines. */
+-        I->Context = NULL;
+-        if (Context) FltReleaseContext(Context);
++        /* A context holder can still delete by identity after teardown.
++         * Disconnect both directions before returning either parent. */
++        FltpRetireInstanceContext(I);
+         FltObjectDereference(I->Volume);
+         FltObjectDereference(I->Filter);
+         ExFreePoolWithTag(I, TAG_INSTANCE);
+@@ -230,10 +227,10 @@ static VOID
+ MarkInstanceDeleting(PFLT_INSTANCE I)
+ {
+     KIRQL Irql;
+-    KeAcquireSpinLock(&I->ContextLock, &Irql);
++    KeAcquireSpinLock(&I->Filter->InstanceContextLock, &Irql);
+     InterlockedOr((PLONG)&I->Base.Flags, FLT_OBFL_DRAINING);
+     I->Flags = INSFL_DELETING;
+-    KeReleaseSpinLock(&I->ContextLock, Irql);
++    KeReleaseSpinLock(&I->Filter->InstanceContextLock, Irql);
+ }
+ 
+ static LONG
+@@ -467,7 +464,6 @@ AttachInstance(PFLT_FILTER F, PFLT_VOLUME V, PCUNICODE_STRING Name,
+                     ExInitializeRundownProtection(&I->SetOwners);
+                 }
+ #endif
+-                KeInitializeSpinLock(&I->ContextLock);
+                 InitializeListHead(&I->DiskStreamLinks);
+ #ifdef FLTMGR_NATIVE_FAT_VOLUME
+                 InitializeListHead(&I->DiskHandleLinks);
+diff --git a/drivers/filters/fltmgr/Filter.c b/drivers/filters/fltmgr/Filter.c
+index 707f347c2b738f3914c396ba7a846862df486499..44bc6895da7d2a74d2408bba20887883bf2849f7 100644
+--- a/drivers/filters/fltmgr/Filter.c
++++ b/drivers/filters/fltmgr/Filter.c
+@@ -347,6 +347,7 @@ FltRegisterFilter(_In_ PDRIVER_OBJECT DriverObject,
+     InitializeListHead(&Filter->InstanceList.rList);
+     Filter->InstanceList.rCount = 0;
+     InitializeListHead(&Filter->DiskVolumeContexts);
++    KeInitializeSpinLock(&Filter->InstanceContextLock);
+ 
+     ExInitializeFastMutex(&Filter->ActiveOpens.mLock);
+     InitializeListHead(&Filter->ActiveOpens.mList);
+diff --git a/drivers/filters/fltmgr/InstanceContext.c b/drivers/filters/fltmgr/InstanceContext.c
+index 0cf84a20e183d4e528cbcf1e3a258aa6937d9e7a..aff00728dd1a8d1a35046c4375557d7d3aac73cc 100644
+--- a/drivers/filters/fltmgr/InstanceContext.c
++++ b/drivers/filters/fltmgr/InstanceContext.c
+@@ -39,7 +39,11 @@ typedef struct DECLSPEC_ALIGN(MEMORY_ALLOCATION_ALIGNMENT) _FLTP_CONTEXT_HEADER
+     FLT_CONTEXT_TYPE Type;
+     PFLT_FILTER Filter;
+     PFLT_CONTEXT_CLEANUP_CALLBACK Cleanup;
+-    WORK_QUEUE_ITEM Work;
++    union
++    {
++        PVOID Owner; /* Non-volume slot owner, borrowed only under its lock. */
++        WORK_QUEUE_ITEM Work; /* Only after the last reference. */
++    };
+     /* Aligned client payload starts at Header + 1. */
+ } FLTP_CONTEXT_HEADER, *PFLTP_CONTEXT_HEADER;
+ 
+@@ -268,6 +272,65 @@ FltReleaseContext(_In_ PFLT_CONTEXT Context)
+         DestroyContext(Header);
+ }
+ 
++/* Non-volume slots have a reverse edge only while installed. All changes
++ * take the slot lock, including replacement and the owner's final unlink.
++ * A retired link may still owe a payload return, but is no longer a slot. */
++static VOID
++UnbindContext(PFLT_CONTEXT Context)
++{
++    ((PFLTP_CONTEXT_HEADER)Context - 1)->Owner = NULL;
++}
++
++static VOID
++BindContext(PFLTP_CONTEXT_HEADER Header, PVOID Owner, PFLT_CONTEXT Previous)
++{
++    if (Previous)
++        UnbindContext(Previous);
++    Header->Used = 1;
++    Header->Owner = Owner;
++    FltReferenceContext(Header + 1);
++}
++
++/* Delete also closes a never-published allocation to subsequent setters. */
++static PVOID
++OwnerForDelete(PFLTP_CONTEXT_HEADER Header)
++{
++    if (!Header->Used)
++    {
++        Header->Used = 1;
++        Header->Owner = NULL;
++    }
++    return Header->Owner;
++}
++
++/* The allocation pins its filter, not its instance. Use the filter's spin
++ * lock before following Owner, even after the instance has left all lists. */
++static PFLT_CONTEXT
++UnlinkInstanceContext(PFLT_INSTANCE Instance)
++{
++    PFLT_CONTEXT Previous = Instance->Context;
++    if (Previous)
++    {
++        UnbindContext(Previous);
++        Instance->Context = NULL;
++    }
++    return Previous;
++}
++
++_IRQL_requires_max_(DISPATCH_LEVEL)
++VOID
++FltpRetireInstanceContext(PFLT_INSTANCE Instance)
++{
++    PFLT_CONTEXT Previous;
++    KIRQL Irql;
++
++    KeAcquireSpinLock(&Instance->Filter->InstanceContextLock, &Irql);
++    Previous = UnlinkInstanceContext(Instance);
++    KeReleaseSpinLock(&Instance->Filter->InstanceContextLock, Irql);
++    if (Previous)
++        FltReleaseContext(Previous);
++}
++
+ _IRQL_requires_max_(APC_LEVEL)
+ NTSTATUS
+ FLTAPI
+@@ -286,11 +349,11 @@ FltGetInstanceContext(_In_ PFLT_INSTANCE Instance,
+ 
+     /* A valid borrowed (callback) or owned instance pointer pins the slot.
+      * Reads remain legal in teardown, even though writes are closed. */
+-    KeAcquireSpinLock(&Instance->ContextLock, &Irql);
++    KeAcquireSpinLock(&Instance->Filter->InstanceContextLock, &Irql);
+     Current = Instance->Context;
+     if (Current)
+         FltReferenceContext(Current);
+-    KeReleaseSpinLock(&Instance->ContextLock, Irql);
++    KeReleaseSpinLock(&Instance->Filter->InstanceContextLock, Irql);
+     *Context = Current;
+     return Current ? STATUS_SUCCESS : STATUS_NOT_FOUND;
+ }
+@@ -318,7 +381,7 @@ FltSetInstanceContext(_In_ PFLT_INSTANCE Instance,
+     if (Header->Type != FLT_INSTANCE_CONTEXT || Header->Filter != Instance->Filter)
+         return STATUS_INVALID_PARAMETER;
+ 
+-    KeAcquireSpinLock(&Instance->ContextLock, &Irql);
++    KeAcquireSpinLock(&Instance->Filter->InstanceContextLock, &Irql);
+     if (FlagOn(Instance->Base.Flags, FLT_OBFL_DRAINING))
+         Status = STATUS_FLT_DELETING_OBJECT;
+     else if (Operation == FLT_SET_CONTEXT_KEEP_IF_EXISTS && Instance->Context)
+@@ -330,18 +393,18 @@ FltSetInstanceContext(_In_ PFLT_INSTANCE Instance,
+             FltReferenceContext(Previous);
+         }
+     }
+-    else if (InterlockedCompareExchange(&Header->Used, 1, 0) != 0)
++    else if (Header->Used)
+         Status = STATUS_FLT_CONTEXT_ALREADY_LINKED;
+     else
+     {
+         /* Consume a new slot reference, not the caller's. The old slot
+          * reference goes to the caller or is released after dropping the lock. */
+-        FltReferenceContext(NewContext);
+         Previous = Instance->Context;
++        BindContext(Header, Instance, Previous);
+         Instance->Context = NewContext;
+         Status = STATUS_SUCCESS;
+     }
+-    KeReleaseSpinLock(&Instance->ContextLock, Irql);
++    KeReleaseSpinLock(&Instance->Filter->InstanceContextLock, Irql);
+ 
+     if (OldContext)
+         *OldContext = Previous;
+@@ -567,10 +630,27 @@ FltIsDirectory(_In_ PFILE_OBJECT FileObject,
+ static VOID
+ UntrackStreamLink(_Inout_ PFLTP_STREAM_LINK Link)
+ {
++    UnbindContext(Link->Payload);
+     RemoveEntryList(&Link->InstanceLink);
+     Link->Stream = NULL;
+ }
+ 
++/* Remove matches only OwnerId at this pin. Check the exact entry first.
++ * FilterListLock excludes another install between lookup and removal;
++ * FsRtl can still win, in which case its callback owes the reference. */
++static BOOLEAN
++TakeStreamLink(PFLTP_STREAM_LINK Link)
++{
++    PFSRTL_PER_STREAM_CONTEXT Removed = NULL;
++    PVOID Owner = Link->FsRtl.OwnerId;
++
++    if (FsRtlLookupPerStreamContext(Link->Stream, Owner, NULL) == &Link->FsRtl)
++        Removed = FsRtlRemovePerStreamContext(Link->Stream, Owner, NULL);
++    FLT_ASSERT(!Removed || Removed == &Link->FsRtl);
++    UntrackStreamLink(Link);
++    return Removed != NULL;
++}
++
+ static VOID NTAPI
+ ReleaseStreamLink(_In_ PVOID Parameter)
+ {
+@@ -611,17 +691,13 @@ FltpRetireStreamContexts(_Inout_ PFLT_INSTANCE Instance)
+ {
+     LIST_ENTRY Retired;
+     PFLTP_STREAM_LINK Link;
+-    PFSRTL_PER_STREAM_CONTEXT Removed;
+ 
+     InitializeListHead(&Retired);
+     LockStreamContexts();
+     while (!IsListEmpty(&Instance->DiskStreamLinks))
+     {
+         Link = CONTAINING_RECORD(Instance->DiskStreamLinks.Flink, FLTP_STREAM_LINK, InstanceLink);
+-        Removed = FsRtlRemovePerStreamContext(Link->Stream, Instance, NULL);
+-        FLT_ASSERT(!Removed || Removed == &Link->FsRtl);
+-        UntrackStreamLink(Link);
+-        if (Removed)
++        if (TakeStreamLink(Link))
+             InsertTailList(&Retired, &Link->InstanceLink);
+     }
+     UnlockStreamContexts();
+@@ -676,7 +752,6 @@ FltSetStreamContext(_In_ PFLT_INSTANCE Instance,
+         Status = STATUS_FLT_CONTEXT_ALREADY_DEFINED;
+         goto Unlock;
+     }
+-    /* Only this type's setters touch Used, all under FilterListLock. */
+     if (Header->Used)
+     {
+         Status = STATUS_FLT_CONTEXT_ALREADY_LINKED;
+@@ -705,8 +780,7 @@ FltSetStreamContext(_In_ PFLT_INSTANCE Instance,
+         Link->Stream = Stream;
+         InsertTailList(&Instance->DiskStreamLinks, &Link->InstanceLink);
+     }
+-    Header->Used = 1;
+-    FltReferenceContext(NewContext);
++    BindContext(Header, Link, Previous);
+     Link->Payload = NewContext;
+ 
+ Unlock:
+@@ -834,6 +908,7 @@ FindHandleLink(PROS_FAT_HANDLE_LIST List, PFLT_INSTANCE Instance)
+ static VOID
+ UntrackHandleLink(PFLTP_HANDLE_LINK Link)
+ {
++    UnbindContext(Link->Payload);
+     RemoveEntryList(&Link->InstanceLink);
+     Link->Entry.Context.OwnerId = NULL;
+ }
+@@ -1023,8 +1098,7 @@ AccessHandleContext(PFLT_INSTANCE Instance, PFILE_OBJECT FileObject, HANDLE_ACTI
+             InsertTailList(&Instance->DiskHandleLinks, &Link->InstanceLink);
+             InsertTailList(&List->Entries, &Link->Entry.Context.Links);
+         }
+-        Header->Used = 1;
+-        FltReferenceContext(NewContext);
++        BindContext(Header, Link, Previous);
+         Link->Payload = NewContext;
+     }
+ 
+@@ -1094,16 +1168,15 @@ FltDeleteInstanceContext(_In_ PFLT_INSTANCE Instance,
+     if (!Instance)
+         return STATUS_INVALID_PARAMETER;
+ 
+-    KeAcquireSpinLock(&Instance->ContextLock, &Irql);
++    KeAcquireSpinLock(&Instance->Filter->InstanceContextLock, &Irql);
+     if (FlagOn(Instance->Base.Flags, FLT_OBFL_DRAINING))
+         Status = STATUS_FLT_DELETING_OBJECT;
+     else
+     {
+-        Previous = Instance->Context;
+-        Instance->Context = NULL;
++        Previous = UnlinkInstanceContext(Instance);
+         Status = Previous ? STATUS_SUCCESS : STATUS_NOT_FOUND;
+     }
+-    KeReleaseSpinLock(&Instance->ContextLock, Irql);
++    KeReleaseSpinLock(&Instance->Filter->InstanceContextLock, Irql);
+ 
+     if (OldContext)
+         *OldContext = Previous;
+@@ -1163,6 +1236,78 @@ UnlinkVolumeContext(PFLTP_VOLUME_CONTEXT Node)
+     Node->Volume = NULL;
+ }
+ 
++/* The caller owns a reference. Only the winner of a live slot can drop
++ * its additional reference; neither a stale key nor a fresh lookup is used. */
++_IRQL_requires_max_(APC_LEVEL)
++VOID
++FLTAPI
++FltDeleteContext(_In_ PFLT_CONTEXT Context)
++{
++    PFLTP_CONTEXT_HEADER Header = (PFLTP_CONTEXT_HEADER)Context - 1;
++    BOOLEAN Taken = FALSE;
++
++    PAGED_CODE();
++    if (Header->Type == FLT_INSTANCE_CONTEXT)
++    {
++        PFLT_INSTANCE Instance;
++        KIRQL Irql;
++
++        KeAcquireSpinLock(&Header->Filter->InstanceContextLock, &Irql);
++        Instance = OwnerForDelete(Header);
++        if (Instance && Instance->Context == Context)
++        {
++            UnlinkInstanceContext(Instance);
++            Taken = TRUE;
++        }
++        KeReleaseSpinLock(&Header->Filter->InstanceContextLock, Irql);
++    }
++    else if (Header->Type == FLT_VOLUME_CONTEXT)
++    {
++        PFLTP_VOLUME_CONTEXT Node = CONTAINING_RECORD(Header, FLTP_VOLUME_CONTEXT, Header);
++
++        LockVolumeContexts();
++        Header->Used = 1;
++        /* A node without a volume may already be on a private retire list. */
++        if (Node->Volume)
++        {
++            UnlinkVolumeContext(Node);
++            Taken = TRUE;
++        }
++        UnlockVolumeContexts();
++    }
++    else if (Header->Type == FLT_STREAM_CONTEXT)
++    {
++        PFLTP_STREAM_LINK Link;
++
++        LockStreamContexts();
++        Link = OwnerForDelete(Header);
++        if (Link && Link->Payload == Context)
++            Taken = TakeStreamLink(Link);
++        UnlockStreamContexts();
++        if (Taken)
++            ExFreePoolWithTag(Link, TAG_STREAM_CONTEXT_LINK);
++    }
++#ifdef FLTMGR_NATIVE_FAT_VOLUME
++    else if (Header->Type == FLT_STREAMHANDLE_CONTEXT)
++    {
++        PFLTP_HANDLE_LINK Link;
++
++        LockStreamContexts();
++        Link = OwnerForDelete(Header);
++        if (Link && Link->Payload == Context)
++            Taken = TakeHandleLink(Link);
++        UnlockStreamContexts();
++        if (Taken)
++            FreeHandleLink(Link);
++    }
++#endif
++    else
++        FLT_ASSERT(FALSE);
++
++    if (Taken)
++        FltReleaseContext(Context);
++}
++
+ /* Exactly one owner is closing. Caller holds FilterListLock for both the
+  * draining transition and this unlink. Transfer slot refs to its local list;
+  * callbacks, drops and rundown waits must happen after releasing the locks. */
+diff --git a/drivers/filters/fltmgr/fltmgr.spec b/drivers/filters/fltmgr/fltmgr.spec
+index d000a1e3f846af639430caa9b1542ae7dcbe0e51..697b4b1bd609201c4ab24c41f17864064df82e1c 100644
+--- a/drivers/filters/fltmgr/fltmgr.spec
++++ b/drivers/filters/fltmgr/fltmgr.spec
+@@ -82,6 +82,7 @@
+  155 stdcall FltIsCallbackDataDirty(ptr)
+  156 stdcall FltCompletePendedPreOperation(ptr long ptr)
+  157 stdcall FltCompletePendedPostOperation(ptr)
++186 stdcall FltDeleteContext(ptr)
+ 158 stdcall FltSupportsStreamContexts(ptr)
+ 159 stdcall FltSetStreamContext(ptr ptr long ptr ptr)
+ 160 stdcall FltGetStreamContext(ptr ptr ptr)
+diff --git a/drivers/filters/fltmgr/fltmgrint.h b/drivers/filters/fltmgr/fltmgrint.h
+index da7c6726740498c9099e1a4990b7d07ab8970d27..716da8bc7a67b0dfebc66f0f8b1b1f1a1364667c 100644
+--- a/drivers/filters/fltmgr/fltmgrint.h
++++ b/drivers/filters/fltmgr/fltmgrint.h
+@@ -136,6 +136,7 @@ typedef struct _FLT_FILTER   // size = 0x120
+     ULONG DiskInstanceFlags;
+     ULONGLONG DiskStartId;
+     LIST_ENTRY DiskVolumeContexts; /* Protected by FilterListLock. */
++    KSPIN_LOCK InstanceContextLock; /* Slots, reverse owners and instance draining. */
+ }  FLT_FILTER, *PFLT_FILTER;
+ 
+ typedef enum _FLT_INSTANCE_FLAGS
+@@ -161,7 +162,6 @@ typedef struct _FLT_INSTANCE   // size = 0x144 (324)
+     LIST_ENTRY DiskSlot;
+     LIST_ENTRY RetireLink;      /* Unlink winner's private batch, not public membership. */
+     BOOLEAN Querying;
+-    KSPIN_LOCK ContextLock; /* Slot and FLT_OBFL_DRAINING transition. */
+     EX_RUNDOWN_REF CreateCalls;  /* Executing callbacks, not pended ownership. */
+     EX_RUNDOWN_REF CreateOwners; /* Selected CREATEs through posts/continuation. */
+     KEVENT CreateStartDone;      /* Start has returned (or was NULL); late drain may run. */
+@@ -390,6 +390,7 @@ NTSTATUS FltpStartDiskInstances(PFLT_FILTER Filter);
+ VOID FltpRetireFilterInstances(PFLT_FILTER Filter);
+ LONG FltpCompareDiskAltitudes(PFLT_FILTER Left, PFLT_FILTER Right);
+ VOID FltpReleaseDiskInstance(PFLT_INSTANCE Instance);
++_IRQL_requires_max_(DISPATCH_LEVEL) VOID FltpRetireInstanceContext(PFLT_INSTANCE Instance);
+ 
+ #ifdef FLTMGR_NATIVE_FAT_VOLUME
+ _IRQL_requires_max_(APC_LEVEL) VOID FltpRetireHandleContexts(_Inout_ PFLT_INSTANCE Instance);

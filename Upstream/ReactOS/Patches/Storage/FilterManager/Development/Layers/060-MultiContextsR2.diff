@@ -1,0 +1,195 @@
+diff --git a/drivers/filters/fltmgr/DiskLifecycle.c b/drivers/filters/fltmgr/DiskLifecycle.c
+index 06f78d285ba3fda7e7019f0b94c35cdd8acc8b15..2a4893d8db6e0a6f463c3e4e444003762daadfd3 100644
+--- a/drivers/filters/fltmgr/DiskLifecycle.c
++++ b/drivers/filters/fltmgr/DiskLifecycle.c
+@@ -94,12 +94,9 @@ LifecycleOnly(PFLT_FILTER F)
+         return F->DiskInstanceName.Buffer && FltpSupportsDiskInstanceContexts(F) &&
+                !F->GenerateFileName && !F->NormalizeNameComponent && !F->NormalizeContextCleanup;
+ #endif
+-    BOOLEAN PerOpenOrStream = FltpSupportsDiskStreamContext(F);
+-#ifdef FLTMGR_NATIVE_FAT_VOLUME
+-    PerOpenOrStream = PerOpenOrStream || FltpSupportsDiskHandleContext(F);
+-#endif
+-    return (FltpSupportsDiskInstanceContexts(F) || FltpSupportsDiskVolumeContext(F) ||
+-            (FltpDiskSourceAvailable() && PerOpenOrStream)) &&
++    FLT_CONTEXT_TYPE Types = FltpDiskContextTypes(F);
++    return (!F->SupportedContextsListHead || Types) &&
++           (!(Types & (FLT_STREAM_CONTEXT | FLT_STREAMHANDLE_CONTEXT)) || FltpDiskSourceAvailable()) &&
+            (!F->Operations || F->Operations->MajorFunction == IRP_MJ_OPERATION_END) &&
+            !F->GenerateFileName && !F->NormalizeNameComponent && !F->NormalizeContextCleanup;
+ }
+@@ -176,10 +173,12 @@ StartTeardown(PFLT_INSTANCE I, FLT_INSTANCE_TEARDOWN_FLAGS Reason)
+ {
+     FLT_RELATED_OBJECTS Objects = {sizeof(Objects), 0, I->Filter, I->Volume, I, NULL, NULL};
+ 
+-    if (FltpSupportsDiskStreamContext(I->Filter))
++    /* Immutable registration slots outlive the instance. Drain both owners
++     * independently, without re-evaluating admission during rundown. */
++    if (I->Filter->SupportedContexts[3]) /* FLT_STREAM_CONTEXT */
+         FltpRetireStreamContexts(I);
+ #ifdef FLTMGR_NATIVE_FAT_VOLUME
+-    if (FltpSupportsDiskHandleContext(I->Filter))
++    if (I->Filter->SupportedContexts[4]) /* FLT_STREAMHANDLE_CONTEXT */
+         FltpRetireHandleContexts(I);
+ #endif
+     ExWaitForRundownProtectionRelease(&I->Base.RundownRef);
+diff --git a/drivers/filters/fltmgr/InstanceContext.c b/drivers/filters/fltmgr/InstanceContext.c
+index 181f4f83f5d8065059ab27720df3fa1d1a8d91c0..0cf84a20e183d4e528cbcf1e3a258aa6937d9e7a 100644
+--- a/drivers/filters/fltmgr/InstanceContext.c
++++ b/drivers/filters/fltmgr/InstanceContext.c
+@@ -1,5 +1,5 @@
+ /*
+- * Nonpaged, fixed-size instance, volume, stream and stream-handle contexts.
++ * Nonpaged instance, volume, stream and stream-handle contexts.
+  * Copyright (c) 2026 Kundows contributors
+  * SPDX-License-Identifier: MIT
+  *
+@@ -74,31 +74,49 @@ FltpSupportsDiskInstanceContexts(_In_ PFLT_FILTER Filter)
+            IsFixedRegistration(Filter->SupportedContextsListHead, FLT_INSTANCE_CONTEXT);
+ }
+ 
+-BOOLEAN
+-FltpSupportsDiskVolumeContext(_In_ PFLT_FILTER Filter)
+-{
+-    /* The volume definition is lifecycle-only, not 138's fixed instance
+-     * capability or an opt-in to any data-plane callback. */
+-    return (!Filter->Operations || Filter->Operations->MajorFunction == IRP_MJ_OPERATION_END) &&
+-           Filter->SupportedContextsListHead &&
+-           IsFixedRegistration(Filter->SupportedContextsListHead, FLT_VOLUME_CONTEXT);
+-}
+-
+-BOOLEAN
+-FltpSupportsDiskStreamContext(_In_ PFLT_FILTER Filter)
++/* FltpRegisterContexts owns immutable, single-bit rows. Validate the WHOLE
++ * list before using its first-per-type index. Zero means absent or unsupported;
++ * only the lifecycle caller may accept an actually empty list. */
++FLT_CONTEXT_TYPE
++FltpDiskContextTypes(_In_ PFLT_FILTER Filter)
+ {
+-    return Filter->SupportedContextsListHead &&
+-           IsFixedRegistration(Filter->SupportedContextsListHead, FLT_STREAM_CONTEXT);
+-}
++    const ALLOCATE_CONTEXT_HEADER *Entry = Filter->SupportedContextsListHead;
++    FLT_CONTEXT_TYPE Allowed = FLT_VOLUME_CONTEXT | FLT_INSTANCE_CONTEXT | FLT_STREAM_CONTEXT;
++    FLT_CONTEXT_TYPE Type;
+ 
++    if (!Entry) return 0;
+ #ifdef FLTMGR_NATIVE_FAT_VOLUME
+-BOOLEAN
+-FltpSupportsDiskHandleContext(_In_ PFLT_FILTER Filter)
+-{
+-    return Filter->SupportedContextsListHead &&
+-           IsFixedRegistration(Filter->SupportedContextsListHead, FLT_STREAMHANDLE_CONTEXT);
+-}
++    Allowed |= FLT_STREAMHANDLE_CONTEXT;
++    /* Passive 2.00 END-only tables were normalized to NULL at capture. */
++    if (!Filter->Operations && !Filter->SetOperation && !Filter->GenerateFileName &&
++        !Filter->NormalizeNameComponent && !Filter->NormalizeContextCleanup)
++    {
++        FLT_CONTEXT_TYPE Seen = 0;
++        for (; Entry; Entry = Entry->Next)
++        {
++            PCFLT_CONTEXT_REGISTRATION Reg = &Entry->Registration;
++            Type = Reg->ContextType;
++            /* FIXME: same-type size selection and custom allocation/free
++             * require their own matching and lifetime contracts. */
++            if (!(Type & Allowed) || (Seen & Type) ||
++                Reg->ContextAllocateCallback || Reg->ContextFreeCallback ||
++                (Reg->Flags & ~FLTFL_CONTEXT_REGISTRATION_NO_EXACT_SIZE_MATCH) ||
++                !Reg->Size || (Reg->Size > MAXUSHORT && Reg->Size != FLT_VARIABLE_SIZED_CONTEXTS))
++                return 0;
++            Seen |= Type;
++        }
++        return Seen;
++    }
+ #endif
++    /* Keep the original single fixed definition for stock and other paths.
++     * SET admission still uses FltpSupportsDiskInstanceContexts directly. */
++    Type = Entry->Registration.ContextType;
++    if (!(Type & Allowed) || !IsFixedRegistration(Entry, Type) ||
++        (Type == FLT_VOLUME_CONTEXT && Filter->Operations &&
++         Filter->Operations->MajorFunction != IRP_MJ_OPERATION_END))
++        return 0;
++    return Type;
++}
+ 
+ _IRQL_requires_max_(APC_LEVEL)
+ NTSTATUS
+@@ -124,6 +142,8 @@ FltAllocateContext(_In_ PFLT_FILTER Filter,
+         return STATUS_INVALID_PARAMETER;
+     if (ContextSize > MAXUSHORT)
+         return STATUS_INVALID_BUFFER_SIZE;
++    /* FIXME: DISPATCH references and deferred destruction need a resident
++     * header independent of any pageable payload. */
+     if (PoolType != NonPagedPool)
+         return STATUS_NOT_SUPPORTED;
+     switch (ContextType)
+@@ -143,26 +163,29 @@ FltAllocateContext(_In_ PFLT_FILTER Filter,
+     if (!NT_SUCCESS(Status))
+         return Status;
+ 
+-    Entry = Filter->SupportedContextsListHead;
+     /* FltpRegisterContexts indexes by the context type's bit position. */
+-    if (!Filter->SupportedContexts[Slot])
++    Entry = Filter->SupportedContexts[Slot];
++    if (!Entry)
+         Status = STATUS_FLT_CONTEXT_ALLOCATION_NOT_FOUND;
+-    else if (ContextType == FLT_VOLUME_CONTEXT ? !FltpSupportsDiskVolumeContext(Filter) :
+-                                                !IsFixedRegistration(Entry, ContextType))
++    else if (!(FltpDiskContextTypes(Filter) & ContextType) ||
++             Entry->Registration.ContextType != ContextType)
+         Status = STATUS_NOT_SUPPORTED;
+     else
+     {
++        SIZE_T Size;
+         Reg = &Entry->Registration;
+-        if (ContextSize > Reg->Size ||
+-            (ContextSize != Reg->Size &&
+-             !(Reg->Flags & FLTFL_CONTEXT_REGISTRATION_NO_EXACT_SIZE_MATCH)))
++        /* Never add the variable-size sentinel to the allocation prefix.
++         * Both effective sizes are bounded by MAXUSHORT. */
++        Size = Reg->Size == FLT_VARIABLE_SIZED_CONTEXTS ? ContextSize : Reg->Size;
++        if (ContextSize > Size ||
++            (ContextSize != Size && !(Reg->Flags & FLTFL_CONTEXT_REGISTRATION_NO_EXACT_SIZE_MATCH)))
+             Status = STATUS_FLT_CONTEXT_ALLOCATION_NOT_FOUND;
+         else
+         {
+             if (ContextType == FLT_VOLUME_CONTEXT)
+             {
+                 PFLTP_VOLUME_CONTEXT Node =
+-                    ExAllocatePoolWithTag(NonPagedPool, sizeof(*Node) + Reg->Size, Reg->PoolTag);
++                    ExAllocatePoolWithTag(NonPagedPool, sizeof(*Node) + Size, Reg->PoolTag);
+ 
+                 Header = Node ? &Node->Header : NULL;
+                 if (Node)
+@@ -173,7 +196,7 @@ FltAllocateContext(_In_ PFLT_FILTER Filter,
+                 }
+             }
+             else
+-                Header = ExAllocatePoolWithTag(NonPagedPool, sizeof(*Header) + Reg->Size, Reg->PoolTag);
++                Header = ExAllocatePoolWithTag(NonPagedPool, sizeof(*Header) + Size, Reg->PoolTag);
+             if (Header)
+             {
+                 Header->References = 1;
+diff --git a/drivers/filters/fltmgr/fltmgrint.h b/drivers/filters/fltmgr/fltmgrint.h
+index 8ca2e46c81fe70d2051036150f1cb3671641e14c..da7c6726740498c9099e1a4990b7d07ab8970d27 100644
+--- a/drivers/filters/fltmgr/fltmgrint.h
++++ b/drivers/filters/fltmgr/fltmgrint.h
+@@ -381,8 +381,7 @@ NTSTATUS FltpPrepareDiskBinding(PDEVICE_OBJECT Frame, PDEVICE_OBJECT Cdo, PDEVIC
+ VOID FltpActivateDiskBinding(PDEVICE_OBJECT Frame);
+ VOID FltpCloseDiskBinding(PDEVICE_OBJECT Frame);
+ BOOLEAN FltpSupportsDiskInstanceContexts(_In_ PFLT_FILTER Filter);
+-BOOLEAN FltpSupportsDiskVolumeContext(_In_ PFLT_FILTER Filter);
+-BOOLEAN FltpSupportsDiskStreamContext(_In_ PFLT_FILTER Filter);
++FLT_CONTEXT_TYPE FltpDiskContextTypes(_In_ PFLT_FILTER Filter);
+ _IRQL_requires_max_(APC_LEVEL) VOID FltpRetireStreamContexts(_Inout_ PFLT_INSTANCE Instance);
+ NTSTATUS FltpCheckDiskVolumeContext(PFLT_FILTER Filter, PFLT_VOLUME Volume);
+ VOID FltpUnlinkVolumeContexts(PFLT_FILTER Filter, PFLT_VOLUME Volume, PLIST_ENTRY Retired);
+@@ -393,7 +392,6 @@ LONG FltpCompareDiskAltitudes(PFLT_FILTER Left, PFLT_FILTER Right);
+ VOID FltpReleaseDiskInstance(PFLT_INSTANCE Instance);
+ 
+ #ifdef FLTMGR_NATIVE_FAT_VOLUME
+-BOOLEAN FltpSupportsDiskHandleContext(_In_ PFLT_FILTER Filter);
+ _IRQL_requires_max_(APC_LEVEL) VOID FltpRetireHandleContexts(_Inout_ PFLT_INSTANCE Instance);
+ NTSTATUS FltpCheckDirectoryVolume(PFLT_VOLUME Volume); /* FilterListLock held */
+ #endif

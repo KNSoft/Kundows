@@ -1,0 +1,143 @@
+diff --git a/drivers/filters/fltmgr/Filter.c b/drivers/filters/fltmgr/Filter.c
+index 10fb91a29f165fd3a2449e9b6d3ce4331834c2ff..fb82a36070742521d98255bd8ff91f5bc18b5bb2 100644
+--- a/drivers/filters/fltmgr/Filter.c
++++ b/drivers/filters/fltmgr/Filter.c
+@@ -23,6 +23,106 @@ ERESOURCE FilterListLock;
+ static FLTP_FRAME FrameZero;
+ static LONG RegistrationReady;
+ 
++/* Public 2.03 appends three native-width callback slots to the 2.00
++ * prefix. The WS03 SP1 header does not expose these fields. No address
++ * from this tail is stored or called by this implementation. */
++typedef struct _FLTP_REGISTRATION_0203_TAIL
++{
++    ULONG_PTR TransactionNotificationCallback;
++    ULONG_PTR NormalizeNameComponentExCallback;
++    ULONG_PTR SectionNotificationCallback;
++} FLTP_REGISTRATION_0203_TAIL;
++
++C_ASSERT(FLT_REGISTRATION_VERSION == FLT_REGISTRATION_VERSION_0200);
++C_ASSERT(FLT_MAJOR_VERSION == FLT_REGISTRATION_VERSION_0200);
++C_ASSERT(sizeof(FLT_REGISTRATION) == 8 + 10 * sizeof(PVOID));
++C_ASSERT(FIELD_OFFSET(FLT_REGISTRATION, NormalizeContextCleanupCallback) + sizeof(PVOID) ==
++         sizeof(FLT_REGISTRATION));
++C_ASSERT(sizeof(FLTP_REGISTRATION_0203_TAIL) == 3 * sizeof(PVOID));
++
++static
++NTSTATUS
++FltpCaptureRegistration(_In_ const FLT_REGISTRATION *Input,
++                        _Out_ PFLT_REGISTRATION Captured)
++{
++    const UCHAR *Bytes = (const UCHAR *)Input;
++    USHORT Size, Version;
++    FLT_REGISTRATION_FLAGS Flags;
++    FLTP_REGISTRATION_0203_TAIL Tail;
++    const FLT_CONTEXT_REGISTRATION *Context;
++    const FLT_OPERATION_REGISTRATION *Operations;
++    PFLT_GENERATE_FILE_NAME GenerateName;
++    PFLT_NORMALIZE_NAME_COMPONENT NormalizeName;
++    PFLT_NORMALIZE_CONTEXT_CLEANUP NormalizeCleanup;
++
++    /* Read fields as bytes, not as a larger struct or through a differently
++     * typed callback pointer. The native caller supplies the whole record. */
++#define READ_REGISTRATION_FIELD(Field, Dest)                               \
++    RtlCopyMemory(&(Dest), Bytes + FIELD_OFFSET(FLT_REGISTRATION, Field), sizeof(Dest))
++    READ_REGISTRATION_FIELD(Size, Size);
++    if (Size < sizeof(FLT_REGISTRATION))
++        return STATUS_INVALID_PARAMETER;
++    READ_REGISTRATION_FIELD(Version, Version);
++    switch (Version)
++    {
++        case FLT_REGISTRATION_VERSION_0200:
++            if (Size != sizeof(FLT_REGISTRATION))
++                return STATUS_NOT_SUPPORTED;
++            break;
++#if defined(_AMD64_) || defined(_X86_)
++        case FLT_REGISTRATION_VERSION_0203:
++            if (Size != sizeof(FLT_REGISTRATION) + sizeof(Tail))
++                return STATUS_NOT_SUPPORTED;
++            break;
++#endif
++        default:
++            return STATUS_NOT_SUPPORTED;
++    }
++
++    READ_REGISTRATION_FIELD(Flags, Flags);
++    if (Flags & ~FLTFL_REGISTRATION_DO_NOT_SUPPORT_SERVICE_STOP)
++        return STATUS_NOT_SUPPORTED;
++
++    READ_REGISTRATION_FIELD(ContextRegistration, Context);
++    READ_REGISTRATION_FIELD(OperationRegistration, Operations);
++    READ_REGISTRATION_FIELD(GenerateFileNameCallback, GenerateName);
++    READ_REGISTRATION_FIELD(NormalizeNameComponentCallback, NormalizeName);
++    READ_REGISTRATION_FIELD(NormalizeContextCleanupCallback, NormalizeCleanup);
++
++    if (Version == FLT_REGISTRATION_VERSION_0203)
++    {
++        /* Full 2.03 length has been checked, including the section slot.
++         * Support only the existing lifecycle shape; even an END-only
++         * operation table is outside this modern profile. */
++        if (Context || Operations || GenerateName || NormalizeName || NormalizeCleanup)
++            return STATUS_NOT_SUPPORTED;
++        RtlCopyMemory(&Tail, Bytes + sizeof(FLT_REGISTRATION), sizeof(Tail));
++        if (Tail.TransactionNotificationCallback ||
++            Tail.NormalizeNameComponentExCallback ||
++            Tail.SectionNotificationCallback)
++            return STATUS_NOT_SUPPORTED;
++    }
++
++    /* Pass only the supported prefix to the old registration path. In
++     * particular, neither the caller's Size nor its tail sizes any copy
++     * into the allocated filter. The local header describes the local copy. */
++    Captured->Size = sizeof(*Captured);
++    Captured->Version = FLT_REGISTRATION_VERSION_0200;
++    Captured->Flags = Flags;
++    Captured->ContextRegistration = Context;
++    Captured->OperationRegistration = Operations;
++    READ_REGISTRATION_FIELD(FilterUnloadCallback, Captured->FilterUnloadCallback);
++    READ_REGISTRATION_FIELD(InstanceSetupCallback, Captured->InstanceSetupCallback);
++    READ_REGISTRATION_FIELD(InstanceQueryTeardownCallback, Captured->InstanceQueryTeardownCallback);
++    READ_REGISTRATION_FIELD(InstanceTeardownStartCallback, Captured->InstanceTeardownStartCallback);
++    READ_REGISTRATION_FIELD(InstanceTeardownCompleteCallback, Captured->InstanceTeardownCompleteCallback);
++    Captured->GenerateFileNameCallback = GenerateName;
++    Captured->NormalizeNameComponentCallback = NormalizeName;
++    Captured->NormalizeContextCleanupCallback = NormalizeCleanup;
++#undef READ_REGISTRATION_FIELD
++    return STATUS_SUCCESS;
++}
++
+ /* Unload.c arbitrates callback delivery and ordinary unregistration. */
+ BOOLEAN FltpUnlinkFilter(_In_ PFLT_FILTER Filter);
+ 
+@@ -111,6 +211,7 @@ FltRegisterFilter(_In_ PDRIVER_OBJECT DriverObject,
+                   _In_ const FLT_REGISTRATION *Registration,
+                   _Out_ PFLT_FILTER *RetFilter)
+ {
++    FLT_REGISTRATION Captured;
+     PFLT_OPERATION_REGISTRATION Callbacks;
+     PFLT_FILTER Filter;
+     PLIST_ENTRY Link, Before;
+@@ -126,20 +227,9 @@ FltRegisterFilter(_In_ PDRIVER_OBJECT DriverObject,
+     if (!FltpRegistrationReady())
+         return STATUS_FLT_NOT_INITIALIZED;
+ 
+-    /* The WS03 SP1 build understands this callback prefix only. In
+-     * particular, don't admit a newer trailing callback by ignoring it. */
+-    if (Registration->Size < sizeof(*Registration))
+-        return STATUS_INVALID_PARAMETER;
+-    if (Registration->Size != sizeof(*Registration) ||
+-        Registration->Version != FLT_REGISTRATION_VERSION ||
+-        (Registration->Flags & ~FLTFL_REGISTRATION_DO_NOT_SUPPORT_SERVICE_STOP))
+-        return STATUS_NOT_SUPPORTED;
+-
+-    /* Make sure we're targeting the correct major revision */
+-    if ((Registration->Version & 0xFF00) != FLT_MAJOR_VERSION)
+-    {
+-        return STATUS_INVALID_PARAMETER;
+-    }
++    Status = FltpCaptureRegistration(Registration, &Captured);
++    if (!NT_SUCCESS(Status)) return Status;
++    Registration = &Captured;
+ 
+     /* Make sure our namespace callbacks are valid */
+     if ((!Registration->GenerateFileNameCallback && Registration->NormalizeNameComponentCallback) ||

@@ -1,0 +1,554 @@
+diff --git a/drivers/filters/fltmgr/DiskLifecycle.c b/drivers/filters/fltmgr/DiskLifecycle.c
+index eb04dc078c383bfe74767c8a1c2ab354c12fec88..944f2481ae43eb1bb5133b96bfa35c0261f66e82 100644
+--- a/drivers/filters/fltmgr/DiskLifecycle.c
++++ b/drivers/filters/fltmgr/DiskLifecycle.c
+@@ -65,7 +65,8 @@ FltpCaptureDiskMount(VOID)
+ static BOOLEAN
+ LifecycleOnly(PFLT_FILTER F)
+ {
+-    return (FltpSupportsDiskInstanceContexts(F) || FltpSupportsDiskVolumeContext(F)) &&
++    return (FltpSupportsDiskInstanceContexts(F) || FltpSupportsDiskVolumeContext(F) ||
++            (FltpDiskSourceAvailable() && FltpSupportsDiskStreamContext(F))) &&
+            (!F->Operations || F->Operations->MajorFunction == IRP_MJ_OPERATION_END) &&
+            !F->GenerateFileName && !F->NormalizeNameComponent && !F->NormalizeContextCleanup;
+ }
+@@ -95,6 +96,7 @@ FltpReleaseDiskInstance(PFLT_INSTANCE I)
+     {
+         PFLT_CONTEXT Context = I->Context;
+         FLT_ASSERT(FlagOn(I->Base.Flags, FLT_OBFL_DRAINING));
++        FLT_ASSERT(IsListEmpty(&I->DiskStreamLinks));
+         /* The last storage ref is exclusive. Keep the slot readable through
+          * teardown callbacks and any outstanding instance references. This
+          * path also retires an unpublished instance after setup declines. */
+@@ -130,6 +132,8 @@ StartTeardown(PFLT_INSTANCE I, FLT_INSTANCE_TEARDOWN_FLAGS Reason)
+ {
+     FLT_RELATED_OBJECTS Objects = {sizeof(Objects), 0, I->Filter, I->Volume, I, NULL, NULL};
+ 
++    if (FltpSupportsDiskStreamContext(I->Filter))
++        FltpRetireStreamContexts(I);
+     ExWaitForRundownProtectionRelease(&I->Base.RundownRef);
+     ExRundownCompleted(&I->Base.RundownRef);
+     ExWaitForRundownProtectionRelease(&I->CreateCalls);
+@@ -260,6 +264,7 @@ AttachOne(PFLT_FILTER F, PFLT_VOLUME V, PCUNICODE_STRING Name,
+                 ExInitializeRundownProtection(&I->CreateOwners);
+                 KeInitializeEvent(&I->CreateStartDone, NotificationEvent, FALSE);
+                 KeInitializeSpinLock(&I->ContextLock);
++                InitializeListHead(&I->DiskStreamLinks);
+                 I->Flags = INSFL_INITING;
+                 I->Filter = F;
+                 I->Volume = V;
+diff --git a/drivers/filters/fltmgr/InstanceContext.c b/drivers/filters/fltmgr/InstanceContext.c
+index 6a27ebbbacfcc8812e477a79681a3895679d5d70..ea28121940999e627deb3720d68a10d5a91c7cd5 100644
+--- a/drivers/filters/fltmgr/InstanceContext.c
++++ b/drivers/filters/fltmgr/InstanceContext.c
+@@ -25,6 +25,8 @@
+ #include "fltmgr.h"
+ #include "fltmgrint.h"
+ 
++#define TAG_STREAM_CONTEXT_LINK 'csMF'
++
+ typedef struct DECLSPEC_ALIGN(MEMORY_ALLOCATION_ALIGNMENT) _FLTP_CONTEXT_HEADER
+ {
+     LONG References;
+@@ -78,6 +80,13 @@ FltpSupportsDiskVolumeContext(_In_ PFLT_FILTER Filter)
+            IsFixedRegistration(Filter->SupportedContextsListHead, FLT_VOLUME_CONTEXT);
+ }
+ 
++BOOLEAN
++FltpSupportsDiskStreamContext(_In_ PFLT_FILTER Filter)
++{
++    return Filter->SupportedContextsListHead &&
++           IsFixedRegistration(Filter->SupportedContextsListHead, FLT_STREAM_CONTEXT);
++}
++
+ _IRQL_requires_max_(APC_LEVEL)
+ NTSTATUS
+ FLTAPI
+@@ -91,6 +100,7 @@ FltAllocateContext(_In_ PFLT_FILTER Filter,
+     PCFLT_CONTEXT_REGISTRATION Reg;
+     PFLTP_CONTEXT_HEADER Header;
+     NTSTATUS Status;
++    ULONG Slot;
+ 
+     PAGED_CODE();
+     if (!ReturnedContext)
+@@ -101,9 +111,15 @@ FltAllocateContext(_In_ PFLT_FILTER Filter,
+         return STATUS_INVALID_PARAMETER;
+     if (ContextSize > MAXUSHORT)
+         return STATUS_INVALID_BUFFER_SIZE;
+-    if ((ContextType != FLT_INSTANCE_CONTEXT && ContextType != FLT_VOLUME_CONTEXT) ||
+-        PoolType != NonPagedPool)
++    if (PoolType != NonPagedPool)
+         return STATUS_NOT_SUPPORTED;
++    switch (ContextType)
++    {
++        case FLT_VOLUME_CONTEXT: Slot = 0; break;
++        case FLT_INSTANCE_CONTEXT: Slot = 1; break;
++        case FLT_STREAM_CONTEXT: Slot = 3; break;
++        default: return STATUS_NOT_SUPPORTED;
++    }
+ 
+     /* The allocation, not its slot, owns this rundown reference
+      * until after the final cleanup callback and pool free. */
+@@ -112,11 +128,11 @@ FltAllocateContext(_In_ PFLT_FILTER Filter,
+         return Status;
+ 
+     Entry = Filter->SupportedContextsListHead;
+-    /* The copied registration table indexes volume/instance at bit 0/1. */
+-    if (!Filter->SupportedContexts[ContextType == FLT_INSTANCE_CONTEXT ? 1 : 0])
++    /* FltpRegisterContexts indexes by the context type's bit position. */
++    if (!Filter->SupportedContexts[Slot])
+         Status = STATUS_FLT_CONTEXT_ALLOCATION_NOT_FOUND;
+-    else if (ContextType == FLT_INSTANCE_CONTEXT ? !IsFixedRegistration(Entry, ContextType) :
+-                                                 !FltpSupportsDiskVolumeContext(Filter))
++    else if (ContextType == FLT_VOLUME_CONTEXT ? !FltpSupportsDiskVolumeContext(Filter) :
++                                                !IsFixedRegistration(Entry, ContextType))
+         Status = STATUS_NOT_SUPPORTED;
+     else
+     {
+@@ -295,6 +311,408 @@ FltSetInstanceContext(_In_ PFLT_INSTANCE Instance,
+     return Status;
+ }
+ 
++/* The FSD's public FSRTL list is the only stream lookup table. InstanceLink
++ * is an enumeration for detach, never an alternate stream key. An installed
++ * link owns exactly one payload reference and no FileObject or volume ref.
++ */
++typedef struct _FLTP_STREAM_LINK
++{
++    FSRTL_PER_STREAM_CONTEXT FsRtl;
++    LIST_ENTRY InstanceLink;
++    PFSRTL_ADVANCED_FCB_HEADER Stream; /* Set only while on the instance list. */
++    PFLT_CONTEXT Payload;
++    WORK_QUEUE_ITEM Work;
++} FLTP_STREAM_LINK, *PFLTP_STREAM_LINK;
++
++static VOID
++LockStreamContexts(VOID)
++{
++    KeEnterCriticalRegion();
++    ExAcquireResourceExclusiveLite(&FilterListLock, TRUE);
++}
++
++static VOID
++UnlockStreamContexts(VOID)
++{
++    ExReleaseResourceLite(&FilterListLock);
++    KeLeaveCriticalRegion();
++}
++
++/* Called with FilterListLock; FileObject is a live, completed open held by
++ * the caller, never a pre-create or an IRP_MJ_CLOSE borrow. Do not keep a VPB.
++ * Compare its current native FAT mount before interpreting any FsRtl header.
++ */
++static BOOLEAN
++StreamVolumeMatches(_In_ PFLT_VOLUME Volume, _In_ PFILE_OBJECT FileObject)
++{
++    KIRQL Irql;
++    PVPB Vpb;
++    BOOLEAN Match;
++
++    /* Restrict this lane to the storage-origin FILE_OBJECT from ordinary
++     * IopParseDevice (relative opens inherit that origin), not a direct
++     * device/control open or an FO supplied by an arbitrary stack. */
++    if (Volume->FileSystemType != FLT_FSTYPE_FAT || !Volume->DeviceObject ||
++        FileObject->DeviceObject != Volume->DiskDeviceObject ||
++        FlagOn(Volume->Base.Flags, FLT_OBFL_DRAINING) ||
++        ReadAcquire(&((PFLTMGR_DEVICE_EXTENSION)Volume->DeviceObject->DeviceExtension)->Detaching))
++        return FALSE;
++    IoAcquireVpbSpinLock(&Irql);
++    Vpb = FileObject->Vpb;
++    Match = Vpb && Vpb == Volume->DiskDeviceObject->Vpb &&
++            Vpb->DeviceObject == Volume->FileSystemDeviceObject &&
++            Vpb->RealDevice == Volume->DiskDeviceObject &&
++            (Vpb->Flags & (VPB_MOUNTED | VPB_REMOVE_PENDING | VPB_RAW_MOUNT)) == VPB_MOUNTED;
++    IoReleaseVpbSpinLock(Irql);
++    return Match;
++}
++
++static BOOLEAN
++IsStreamOpen(_In_ PFILE_OBJECT FileObject)
++{
++    ULONG Flags;
++
++    if (!FileObject || FileObject->Type != IO_TYPE_FILE ||
++        FileObject->Size != sizeof(FILE_OBJECT))
++        return FALSE;
++
++    /* The ordinary root and existing-directory opens do not populate
++     * SectionObjectPointer. It is not a stream capability. Before reading
++     * the public header, exclude raw opens independently of the I/O
++     * manager's FO_VOLUME_OPEN tagging: FatOpenVolume always sets
++     * FO_NO_INTERMEDIATE_BUFFERING. Do not admit nonbuffered opens here. */
++    Flags = FileObject->Flags;
++    return FlagOn(Flags, FO_HANDLE_CREATED) &&
++           !FlagOn(Flags, FO_DIRECT_DEVICE_OPEN | FO_VOLUME_OPEN |
++                          FO_STREAM_FILE | FO_FILE_OPEN_CANCELLED |
++                          FO_NO_INTERMEDIATE_BUFFERING);
++}
++
++static PFSRTL_ADVANCED_FCB_HEADER
++SupportedStream(_In_ PFILE_OBJECT FileObject)
++{
++    PFSRTL_ADVANCED_FCB_HEADER Header = FsRtlGetPerStreamContextPointer(FileObject);
++
++    /* The pinned FsRtlSupportsPerStreamContexts macro has an unmatched
++     * parenthesis. Use the same public capability flag, not a private FCB. */
++    if (!Header || !FlagOn(Header->Flags, FSRTL_FLAG_ADVANCED_HEADER) ||
++        !FlagOn(Header->Flags2, FSRTL_FLAG2_SUPPORTS_FILTER_CONTEXTS) ||
++        FlagOn(Header->Flags2, FSRTL_FLAG2_IS_PAGING_FILE))
++        return NULL;
++    return Header;
++}
++
++_IRQL_requires_max_(APC_LEVEL)
++BOOLEAN FLTAPI
++FltSupportsStreamContexts(_In_ PFILE_OBJECT FileObject)
++{
++    PLIST_ENTRY Head, Link;
++    BOOLEAN Supported = FALSE;
++
++    PAGED_CODE();
++    if (!IsStreamOpen(FileObject) || !FltpRegistrationReady())
++        return FALSE;
++    LockStreamContexts();
++    Head = &FltpDiskFrame()->AttachedVolumes.rList;
++    for (Link = Head->Flink; Link != Head; Link = Link->Flink)
++    {
++        PFLT_VOLUME Volume = CONTAINING_RECORD(Link, FLT_VOLUME, Base.PrimaryLink);
++        if (StreamVolumeMatches(Volume, FileObject))
++        {
++            Supported = SupportedStream(FileObject) != NULL;
++            break;
++        }
++    }
++    UnlockStreamContexts();
++    return Supported;
++}
++
++static NTSTATUS
++CheckStreamInstance(_In_ PFLT_INSTANCE Instance, _In_ PFILE_OBJECT FileObject,
++                    _Outptr_ PFSRTL_ADVANCED_FCB_HEADER *Stream)
++{
++    if (FlagOn(Instance->Base.Flags | Instance->Filter->Base.Flags |
++               Instance->Volume->Base.Flags, FLT_OBFL_DRAINING))
++        return STATUS_FLT_DELETING_OBJECT;
++    if (Instance->Flags || !IsStreamOpen(FileObject) ||
++        !StreamVolumeMatches(Instance->Volume, FileObject))
++        return STATUS_NOT_SUPPORTED;
++    *Stream = SupportedStream(FileObject);
++    return *Stream ? STATUS_SUCCESS : STATUS_NOT_SUPPORTED;
++}
++
++static VOID
++UntrackStreamLink(_Inout_ PFLTP_STREAM_LINK Link)
++{
++    RemoveEntryList(&Link->InstanceLink);
++    Link->Stream = NULL;
++}
++
++static VOID NTAPI
++ReleaseStreamLink(_In_ PVOID Parameter)
++{
++    PFLTP_STREAM_LINK Link = Parameter;
++    PFLT_CONTEXT Context = Link->Payload;
++
++    ExFreePoolWithTag(Link, TAG_STREAM_CONTEXT_LINK);
++    FltReleaseContext(Context);
++}
++
++/* FsRtl removed the link and dropped the header FastMutex before calling us.
++ * FastFAT can still hold its close resources. Return the slot on a worker;
++ * never enter mini-filter cleanup on the FSD's stack or hold a foreign FO.
++ */
++static VOID NTAPI
++ReturnStreamFromFsd(_In_ PVOID Context)
++{
++    PFLTP_STREAM_LINK Link = CONTAINING_RECORD(Context, FLTP_STREAM_LINK, FsRtl);
++
++    LockStreamContexts();
++    if (Link->Stream)
++        UntrackStreamLink(Link);
++    UnlockStreamContexts();
++
++    ExInitializeWorkItem(&Link->Work, ReleaseStreamLink, Link);
++    ExQueueWorkItem(&Link->Work, CriticalWorkQueue);
++}
++
++/* After 080 marks the instance draining. While on the instance list, the
++ * header is live: either it still owns our link, or its teardown cannot finish
++ * until our FSRTL callback acquires this lock and returns. A NULL remove
++ * means FsRtl already took the link; let its callback return the reference.
++ * This lock is never held while waiting for that callback or for rundown.
++ */
++_IRQL_requires_max_(APC_LEVEL)
++VOID
++FltpRetireStreamContexts(_Inout_ PFLT_INSTANCE Instance)
++{
++    LIST_ENTRY Retired;
++    PFLTP_STREAM_LINK Link;
++    PFSRTL_PER_STREAM_CONTEXT Removed;
++
++    InitializeListHead(&Retired);
++    LockStreamContexts();
++    while (!IsListEmpty(&Instance->DiskStreamLinks))
++    {
++        Link = CONTAINING_RECORD(Instance->DiskStreamLinks.Flink, FLTP_STREAM_LINK, InstanceLink);
++        Removed = FsRtlRemovePerStreamContext(Link->Stream, Instance, NULL);
++        FLT_ASSERT(!Removed || Removed == &Link->FsRtl);
++        UntrackStreamLink(Link);
++        if (Removed)
++            InsertTailList(&Retired, &Link->InstanceLink);
++    }
++    UnlockStreamContexts();
++
++    while (!IsListEmpty(&Retired))
++    {
++        Link = CONTAINING_RECORD(RemoveHeadList(&Retired), FLTP_STREAM_LINK, InstanceLink);
++        ReleaseStreamLink(Link);
++    }
++}
++
++_IRQL_requires_max_(APC_LEVEL)
++NTSTATUS FLTAPI
++FltSetStreamContext(_In_ PFLT_INSTANCE Instance,
++                    _In_ PFILE_OBJECT FileObject,
++                    _In_ FLT_SET_CONTEXT_OPERATION Operation,
++                    _In_ PFLT_CONTEXT NewContext,
++                    _Outptr_opt_result_maybenull_ PFLT_CONTEXT *OldContext)
++{
++    PFSRTL_ADVANCED_FCB_HEADER Stream;
++    PFSRTL_PER_STREAM_CONTEXT Entry;
++    PFLTP_STREAM_LINK Link;
++    PFLTP_CONTEXT_HEADER Header;
++    PFLT_CONTEXT Previous = NULL;
++    NTSTATUS Status;
++
++    PAGED_CODE();
++    if (OldContext)
++        *OldContext = NULL;
++    if (!Instance || !FileObject || !NewContext ||
++        (Operation != FLT_SET_CONTEXT_KEEP_IF_EXISTS && Operation != FLT_SET_CONTEXT_REPLACE_IF_EXISTS))
++        return STATUS_INVALID_PARAMETER;
++    Header = (PFLTP_CONTEXT_HEADER)NewContext - 1;
++    if (Header->Type != FLT_STREAM_CONTEXT || Header->Filter != Instance->Filter)
++        return STATUS_INVALID_PARAMETER;
++
++    LockStreamContexts();
++    Status = CheckStreamInstance(Instance, FileObject, &Stream);
++    if (!NT_SUCCESS(Status))
++        goto Unlock;
++
++    /* FsRtl matches OwnerId alone at this pin, even if InstanceId is supplied.
++     * Use the live instance itself as the unique, non-wildcard OwnerId. */
++    Entry = FsRtlLookupPerStreamContext(Stream, Instance, NULL);
++    if (Entry && Operation == FLT_SET_CONTEXT_KEEP_IF_EXISTS)
++    {
++        if (OldContext)
++        {
++            Previous = CONTAINING_RECORD(Entry, FLTP_STREAM_LINK, FsRtl)->Payload;
++            FltReferenceContext(Previous);
++        }
++        Status = STATUS_FLT_CONTEXT_ALREADY_DEFINED;
++        goto Unlock;
++    }
++    /* Only this type's setters touch Used, all under FilterListLock. */
++    if (Header->Used)
++    {
++        Status = STATUS_FLT_CONTEXT_ALREADY_LINKED;
++        goto Unlock;
++    }
++    if (Entry)
++    {
++        Link = CONTAINING_RECORD(Entry, FLTP_STREAM_LINK, FsRtl);
++        Previous = Link->Payload; /* transfer the reference, not the link */
++    }
++    else
++    {
++        Link = ExAllocatePoolWithTag(NonPagedPool, sizeof(*Link), TAG_STREAM_CONTEXT_LINK);
++        if (!Link)
++        {
++            Status = STATUS_INSUFFICIENT_RESOURCES;
++            goto Unlock;
++        }
++        FsRtlInitPerStreamContext(&Link->FsRtl, Instance, NULL, ReturnStreamFromFsd);
++        Status = FsRtlInsertPerStreamContext(Stream, &Link->FsRtl);
++        if (!NT_SUCCESS(Status))
++        {
++            ExFreePoolWithTag(Link, TAG_STREAM_CONTEXT_LINK);
++            goto Unlock;
++        }
++        Link->Stream = Stream;
++        InsertTailList(&Instance->DiskStreamLinks, &Link->InstanceLink);
++    }
++    Header->Used = 1;
++    FltReferenceContext(NewContext);
++    Link->Payload = NewContext;
++
++Unlock:
++    UnlockStreamContexts();
++    if (OldContext)
++        *OldContext = Previous;
++    else if (Previous)
++        FltReleaseContext(Previous);
++    return Status;
++}
++
++static NTSTATUS
++ReadStreamContext(_In_ PFLT_INSTANCE Instance, _In_ PFILE_OBJECT FileObject,
++                  _Out_opt_ PFLT_CONTEXT *Context, _In_ BOOLEAN Delete)
++{
++    PFSRTL_ADVANCED_FCB_HEADER Stream;
++    PFSRTL_PER_STREAM_CONTEXT Entry;
++    PFLTP_STREAM_LINK Link = NULL;
++    PFLT_CONTEXT Payload = NULL;
++    NTSTATUS Status;
++
++    PAGED_CODE();
++    if (Context)
++        *Context = NULL;
++    if (!Instance || !FileObject)
++        return STATUS_INVALID_PARAMETER;
++    LockStreamContexts();
++    Status = CheckStreamInstance(Instance, FileObject, &Stream);
++    if (NT_SUCCESS(Status))
++    {
++        Entry = Delete ? FsRtlRemovePerStreamContext(Stream, Instance, NULL) :
++                         FsRtlLookupPerStreamContext(Stream, Instance, NULL);
++        if (!Entry)
++            Status = STATUS_NOT_FOUND;
++        else
++        {
++            Link = CONTAINING_RECORD(Entry, FLTP_STREAM_LINK, FsRtl);
++            Payload = Link->Payload;
++            if (Delete)
++                UntrackStreamLink(Link);
++            else
++                FltReferenceContext(Payload);
++        }
++    }
++    UnlockStreamContexts();
++
++    if (Delete && Link)
++        ExFreePoolWithTag(Link, TAG_STREAM_CONTEXT_LINK);
++    if (Context)
++        *Context = Payload;
++    else if (Payload)
++        FltReleaseContext(Payload);
++    return Status;
++}
++
++_IRQL_requires_max_(APC_LEVEL)
++NTSTATUS FLTAPI
++FltGetStreamContext(_In_ PFLT_INSTANCE Instance, _In_ PFILE_OBJECT FileObject,
++                    _Outptr_ PFLT_CONTEXT *Context)
++{
++    if (!Context)
++        return STATUS_INVALID_PARAMETER;
++    return ReadStreamContext(Instance, FileObject, Context, FALSE);
++}
++
++_IRQL_requires_max_(APC_LEVEL)
++NTSTATUS FLTAPI
++FltDeleteStreamContext(_In_ PFLT_INSTANCE Instance, _In_ PFILE_OBJECT FileObject,
++                       _Outptr_opt_result_maybenull_ PFLT_CONTEXT *OldContext)
++{
++    return ReadStreamContext(Instance, FileObject, OldContext, TRUE);
++}
++
++/* The public per-FO record has no return callback. At this pin IopDeleteFile
++ * only expects the FsRtl per-FO list to be empty; it does not return entries.
++ * No close observer owns the missing remove. Never insert a handle context. */
++_IRQL_requires_max_(APC_LEVEL)
++BOOLEAN FLTAPI
++FltSupportsStreamHandleContexts(_In_ PFILE_OBJECT FileObject)
++{
++    UNREFERENCED_PARAMETER(FileObject);
++    return FALSE;
++}
++
++static NTSTATUS
++UnsupportedStreamHandle(_In_ PFLT_INSTANCE Instance, _In_ PFILE_OBJECT FileObject,
++                        _Out_opt_ PFLT_CONTEXT *OldContext)
++{
++    if (OldContext)
++        *OldContext = NULL;
++    return Instance && FileObject ? STATUS_NOT_SUPPORTED : STATUS_INVALID_PARAMETER;
++}
++
++_IRQL_requires_max_(APC_LEVEL)
++NTSTATUS FLTAPI
++FltSetStreamHandleContext(_In_ PFLT_INSTANCE Instance,
++                          _In_ PFILE_OBJECT FileObject,
++                          _In_ FLT_SET_CONTEXT_OPERATION Operation,
++                          _In_ PFLT_CONTEXT NewContext,
++                          _Outptr_opt_result_maybenull_ PFLT_CONTEXT *OldContext)
++{
++    if (!NewContext ||
++        (Operation != FLT_SET_CONTEXT_KEEP_IF_EXISTS && Operation != FLT_SET_CONTEXT_REPLACE_IF_EXISTS))
++    {
++        if (OldContext)
++            *OldContext = NULL;
++        return STATUS_INVALID_PARAMETER;
++    }
++    return UnsupportedStreamHandle(Instance, FileObject, OldContext);
++}
++
++_IRQL_requires_max_(APC_LEVEL)
++NTSTATUS FLTAPI
++FltGetStreamHandleContext(_In_ PFLT_INSTANCE Instance, _In_ PFILE_OBJECT FileObject,
++                          _Outptr_ PFLT_CONTEXT *Context)
++{
++    if (!Context)
++        return STATUS_INVALID_PARAMETER;
++    return UnsupportedStreamHandle(Instance, FileObject, Context);
++}
++
++_IRQL_requires_max_(APC_LEVEL)
++NTSTATUS FLTAPI
++FltDeleteStreamHandleContext(_In_ PFLT_INSTANCE Instance, _In_ PFILE_OBJECT FileObject,
++                             _Outptr_opt_result_maybenull_ PFLT_CONTEXT *OldContext)
++{
++    return UnsupportedStreamHandle(Instance, FileObject, OldContext);
++}
++
+ _IRQL_requires_max_(APC_LEVEL)
+ NTSTATUS
+ FLTAPI
+diff --git a/drivers/filters/fltmgr/fltmgr.spec b/drivers/filters/fltmgr/fltmgr.spec
+index f46b8d9b2ab1a7d04b1886aac093d5490ef3fff6..a3494c26b42ab58fe6e66700da3de3e448fcded8 100644
+--- a/drivers/filters/fltmgr/fltmgr.spec
++++ b/drivers/filters/fltmgr/fltmgr.spec
+@@ -68,3 +68,11 @@
+  155 stdcall FltIsCallbackDataDirty(ptr)
+  156 stdcall FltCompletePendedPreOperation(ptr long ptr)
+  157 stdcall FltCompletePendedPostOperation(ptr)
++158 stdcall FltSupportsStreamContexts(ptr)
++159 stdcall FltSetStreamContext(ptr ptr long ptr ptr)
++160 stdcall FltGetStreamContext(ptr ptr ptr)
++161 stdcall FltDeleteStreamContext(ptr ptr ptr)
++162 stdcall FltSupportsStreamHandleContexts(ptr)
++163 stdcall FltSetStreamHandleContext(ptr ptr long ptr ptr)
++164 stdcall FltGetStreamHandleContext(ptr ptr ptr)
++165 stdcall FltDeleteStreamHandleContext(ptr ptr ptr)
+diff --git a/drivers/filters/fltmgr/fltmgrint.h b/drivers/filters/fltmgr/fltmgrint.h
+index 75f152543c7b20b49516bb8e93e048e581d7d26e..c41e359d31255e18100cfea874e105cb3b986c7b 100644
+--- a/drivers/filters/fltmgr/fltmgrint.h
++++ b/drivers/filters/fltmgr/fltmgrint.h
+@@ -163,6 +163,7 @@ typedef struct _FLT_INSTANCE   // size = 0x144 (324)
+     PFLT_CONTEXT Context;
+     PVOID TrackCompletionNodes; //PRACK_COMPLETION_NODES
+     PVOID CallbackNodes[50]; //PCALLBACK_NODE
++    LIST_ENTRY DiskStreamLinks; /* Detach enumeration, protected by FilterListLock. */
+ 
+ } FLT_INSTANCE, *PFLT_INSTANCE;
+ 
+@@ -362,6 +363,8 @@ VOID FltpActivateDiskBinding(PDEVICE_OBJECT Frame);
+ VOID FltpCloseDiskBinding(PDEVICE_OBJECT Frame);
+ BOOLEAN FltpSupportsDiskInstanceContexts(_In_ PFLT_FILTER Filter);
+ BOOLEAN FltpSupportsDiskVolumeContext(_In_ PFLT_FILTER Filter);
++BOOLEAN FltpSupportsDiskStreamContext(_In_ PFLT_FILTER Filter);
++_IRQL_requires_max_(APC_LEVEL) VOID FltpRetireStreamContexts(_Inout_ PFLT_INSTANCE Instance);
+ NTSTATUS FltpCheckDiskVolumeContext(PFLT_FILTER Filter, PFLT_VOLUME Volume);
+ VOID FltpUnlinkVolumeContexts(PFLT_FILTER Filter, PFLT_VOLUME Volume, PLIST_ENTRY Retired);
+ _IRQL_requires_max_(APC_LEVEL) VOID FltpReleaseVolumeContexts(PLIST_ENTRY Retired);

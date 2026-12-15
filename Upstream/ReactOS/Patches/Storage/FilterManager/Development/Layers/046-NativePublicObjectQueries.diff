@@ -1,0 +1,389 @@
+diff --git a/drivers/filters/fltmgr/CreateOwner.c b/drivers/filters/fltmgr/CreateOwner.c
+index 7d01ae1b269695c98ab2a38a904787954aa16391..1302e8a7dc04d56d54666af65fe184650e1d94dd 100644
+--- a/drivers/filters/fltmgr/CreateOwner.c
++++ b/drivers/filters/fltmgr/CreateOwner.c
+@@ -80,6 +80,61 @@ CreateInput(PDEVICE_OBJECT Frame, PIRP Irp, PFLT_IO_PARAMETER_BLOCK Block)
+     return TRUE;
+ }
+ 
++static BOOLEAN
++CaptureCreateQuery(FLTP_CREATE_OWNER *Owner)
++{
++    PIRP Irp = Owner->Irp;
++    PEPROCESS Process = IoGetRequestorProcess(Irp);
++
++    /* CreateInput has tied the original IRP to this running parse thread.
++     * Its active attachment must agree with the IRP's APC environment.
++     * A foreign thread's transient attachment is not safe to reference. */
++    if (!Process || Process != IoGetCurrentProcess())
++        return FALSE;
++
++    ObReferenceObject(Process);
++    Owner->Query.Process = Process;
++    Owner->Query.ProcessId = IoGetRequestorProcessId(Irp);
++    /* At this point the current IRP stack slot still belongs to the top
++     * CREATE; the pin helper needs that slot. It is not callable on an
++     * unwound stack slot or on an IOPB whose fields the client can edit. */
++    Owner->Query.Synchronous = IoIsOperationSynchronous(Irp);
++    return TRUE;
++}
++
++static FORCEINLINE const FLTP_CREATE_QUERY *
++CreateQuery(_In_ PFLT_CALLBACK_DATA Data)
++{
++    /* DDI input is a live manager-issued CBD, not a caller-built lookalike.
++     * Both producers use FLTP_CREATE_CBD. The query lives in the nonpaged
++     * owner until the last valid invocation/handback ends; no IRP read,
++     * lock or extra reference is necessary at the consumer's IRQL. */
++    return CONTAINING_RECORD(Data, FLTP_CREATE_CBD, Data)->Query;
++}
++
++_IRQL_requires_max_(DISPATCH_LEVEL)
++PEPROCESS FLTAPI
++FltGetRequestorProcess(_In_ PFLT_CALLBACK_DATA Data)
++{
++    /* Borrowed for the CBD's lifetime; not a reference for the caller. */
++    return CreateQuery(Data)->Process;
++}
++
++_IRQL_requires_max_(DISPATCH_LEVEL)
++ULONG FLTAPI
++FltGetRequestorProcessId(_In_ PFLT_CALLBACK_DATA Data)
++{
++    return CreateQuery(Data)->ProcessId;
++}
++
++BOOLEAN FLTAPI
++FltIsOperationSynchronous(_In_ PFLT_CALLBACK_DATA Data)
++{
++    /* CREATE is the only produced IRP class. No inference from FO flags,
++     * caller changes to the IOPB, or FLT_PREOP_SYNCHRONIZE. */
++    return !FLT_IS_IRP_OPERATION(Data) || CreateQuery(Data)->Synchronous;
++}
++
+ VOID FLTAPI
+ FltSetCallbackDataDirty(PFLT_CALLBACK_DATA Data)
+ {
+@@ -104,7 +159,7 @@ PublishReply(PFLT_CALLBACK_DATA Data, FLTP_CREATE_WINDOW Window,
+ {
+     /* The only pendeable CBDs produced by this provider are its live layers.
+      * As with the DDI contract, a call after handback has no CBD lifetime. */
+-    FLTP_CREATE_LAYER *Layer = CONTAINING_RECORD(Data, FLTP_CREATE_LAYER, Data);
++    FLTP_CREATE_LAYER *Layer = CONTAINING_RECORD(Data, FLTP_CREATE_LAYER, Callback.Data);
+     KIRQL Irql;
+ 
+     KeAcquireSpinLock(&Layer->ReplyLock, &Irql);
+@@ -170,7 +225,8 @@ InitializeLayer(FLTP_CREATE_OWNER *Owner, FLTP_CREATE_LAYER *Layer, PFLT_IO_PARA
+     Layer->Block = Layer->Input;
+     Data.RequestorMode = Owner->Irp->RequestorMode;
+     Data.IoStatus = Owner->Irp->IoStatus;
+-    RtlCopyMemory(&Layer->Data, &Data, sizeof(Data));  /* Thread and Iopb are const fields. */
++    RtlCopyMemory(&Layer->Callback.Data, &Data, sizeof(Data)); /* Thread and Iopb are const fields. */
++    Layer->Callback.Query = &Owner->Query;
+     KeInitializeSpinLock(&Layer->ReplyLock);
+     KeInitializeEvent(&Layer->ReplyEvent, NotificationEvent, FALSE);
+ }
+@@ -183,7 +239,7 @@ CommitPre(FLTP_CREATE_LAYER *Layer, PFLT_IO_PARAMETER_BLOCK Effective)
+ {
+     const FLT_IO_PARAMETER_BLOCK *New = &Layer->Block, *In = &Layer->Input;
+ 
+-    if (!FltIsCallbackDataDirty(&Layer->Data))
++    if (!FltIsCallbackDataDirty(&Layer->Callback.Data))
+         return TRUE;
+     if (New->TargetInstance != In->TargetInstance || New->TargetFileObject != In->TargetFileObject ||
+         New->IrpFlags != In->IrpFlags || New->MajorFunction != In->MajorFunction ||
+@@ -250,7 +306,7 @@ Descend(FLTP_CREATE_OWNER *Owner, PFLT_IO_PARAMETER_BLOCK Effective, PIO_STATUS_
+         }
+ 
+         OpenWindow(Layer, CreatePreWindow);
+-        Status = Layer->Operation->PreOperation(&Layer->Data, &Objects, &Context);
++        Status = Layer->Operation->PreOperation(&Layer->Callback.Data, &Objects, &Context);
+         /* Call execution is quiescent; do NOT hold CreateCalls over pend.
+          * A teardown start on another thread may be the legal handback. */
+         ExReleaseRundownProtection(&I->CreateCalls);
+@@ -260,8 +316,8 @@ Descend(FLTP_CREATE_OWNER *Owner, PFLT_IO_PARAMETER_BLOCK Effective, PIO_STATUS_
+             /* No open was performed. In this owned subset the client supplies
+              * the full failure IOSB. Successful opens and synthesized reparses
+              * require a different resource protocol; never fabricate them. */
+-            *Final = !NT_SUCCESS(Layer->Data.IoStatus.Status) ?
+-                     Layer->Data.IoStatus : LocalStatus(STATUS_NOT_SUPPORTED);
++            *Final = !NT_SUCCESS(Layer->Callback.Data.IoStatus.Status) ?
++                     Layer->Callback.Data.IoStatus : LocalStatus(STATUS_NOT_SUPPORTED);
+             return FALSE;
+         }
+         if ((Status != FLT_PREOP_SUCCESS_NO_CALLBACK &&
+@@ -340,27 +396,28 @@ RunPosts(FLTP_CREATE_OWNER *Owner, PIO_STATUS_BLOCK Final)
+             Layer->PostOwed = FALSE;
+             /* The pre's outbound edits are NOT its own post's inputs. */
+             Layer->Block = Layer->Input;
+-            Layer->Data.Flags = FLTFL_CALLBACK_DATA_IRP_OPERATION | FLTFL_CALLBACK_DATA_POST_OPERATION;
+-            Layer->Data.IoStatus = *Final;
++            Layer->Callback.Data.Flags = FLTFL_CALLBACK_DATA_IRP_OPERATION | FLTFL_CALLBACK_DATA_POST_OPERATION;
++            Layer->Callback.Data.IoStatus = *Final;
+             if (!FltpEnterCreateCall(I))
+             {
+                 FLT_IO_PARAMETER_BLOCK Input = Layer->Input;
+-                FLT_CALLBACK_DATA Copy = { Layer->Data.Flags | FLTFL_CALLBACK_DATA_DRAINING_IO,
+-                                           Layer->Data.Thread, &Input };
+-                Copy.RequestorMode = Layer->Data.RequestorMode;
+-                Copy.IoStatus = *Final;
+-                RtlCopyMemory(Copy.FilterContext, Layer->Data.FilterContext, sizeof(Copy.FilterContext));
++                FLTP_CREATE_CBD Copy = {{ Layer->Callback.Data.Flags | FLTFL_CALLBACK_DATA_DRAINING_IO,
++                                          Layer->Callback.Data.Thread, &Input }, &Owner->Query };
++                Copy.Data.RequestorMode = Layer->Callback.Data.RequestorMode;
++                Copy.Data.IoStatus = *Final;
++                RtlCopyMemory(Copy.Data.FilterContext, Layer->Callback.Data.FilterContext,
++                              sizeof(Copy.Data.FilterContext));
+                 /* Normal admission was lost to close. Keep the snapshot lease
+                  * but no execution lease while Start gets to return pends.
+                  * This is late cleanup, not an independent early drain. */
+                 KeWaitForSingleObject(&I->CreateStartDone, Executive, KernelMode, FALSE, NULL);
+                 /* Never grant the copy ownership or use its IOSB. */
+-                (VOID)Layer->Operation->PostOperation(&Copy, &Objects, Layer->PostContext,
++                (VOID)Layer->Operation->PostOperation(&Copy.Data, &Objects, Layer->PostContext,
+                                                        FLTFL_POST_OPERATION_DRAINING);
+                 continue;
+             }
+             OpenWindow(Layer, CreatePostWindow);
+-            Status = Layer->Operation->PostOperation(&Layer->Data, &Objects, Layer->PostContext, 0);
++            Status = Layer->Operation->PostOperation(&Layer->Callback.Data, &Objects, Layer->PostContext, 0);
+             ExReleaseRundownProtection(&I->CreateCalls);
+             /* This one invocation already owns the subscription. Even if
+              * Start now closes the instance, only hand back the original CBD. */
+@@ -368,13 +425,13 @@ RunPosts(FLTP_CREATE_OWNER *Owner, PIO_STATUS_BLOCK Final)
+             /* Accept IOSB edits without DIRTY, as long as the same file-open
+              * state and reparse ownership remain true. Cancel-open, reissue
+              * and manufacture of a new reparse are NOT admitted publicly. */
+-            if (Layer->Data.IoStatus.Status != STATUS_PENDING &&
++            if (Layer->Callback.Data.IoStatus.Status != STATUS_PENDING &&
+                 (Final->Status == STATUS_REPARSE ?
+-                 (Layer->Data.IoStatus.Status == STATUS_REPARSE &&
+-                  Layer->Data.IoStatus.Information == Final->Information) :
+-                 (Layer->Data.IoStatus.Status != STATUS_REPARSE &&
+-                  !!NT_SUCCESS(Layer->Data.IoStatus.Status) == !!NT_SUCCESS(Final->Status))))
+-                *Final = Layer->Data.IoStatus;
++                 (Layer->Callback.Data.IoStatus.Status == STATUS_REPARSE &&
++                   Layer->Callback.Data.IoStatus.Information == Final->Information) :
++                  (Layer->Callback.Data.IoStatus.Status != STATUS_REPARSE &&
++                   !!NT_SUCCESS(Layer->Callback.Data.IoStatus.Status) == !!NT_SUCCESS(Final->Status))))
++                *Final = Layer->Callback.Data.IoStatus;
+         }
+     }
+ }
+@@ -396,9 +453,15 @@ FltpDispatchOwnedCreate(PDEVICE_OBJECT Frame, PIRP Irp, PNTSTATUS Result)
+         Final = LocalStatus(Selection);
+     else
+     {
++        if (!CaptureCreateQuery(Owner))
++        {
++            FltpReleaseCreate(Owner);
++            return FALSE;
++        }
+         if (Descend(Owner, &Effective, &Final))
+             Final = SendCreate(Owner, &Effective);
+         RunPosts(Owner, &Final);
++        ObDereferenceObject(Owner->Query.Process);
+     }
+ 
+     *Result = Final.Status;
+diff --git a/drivers/filters/fltmgr/CreateOwner.h b/drivers/filters/fltmgr/CreateOwner.h
+index fdf2d48073e3fd2098b4c79a089c155fe1839bb4..3fbc1556d0efac68f3419e38a1384744fd5d68f9 100644
+--- a/drivers/filters/fltmgr/CreateOwner.h
++++ b/drivers/filters/fltmgr/CreateOwner.h
+@@ -8,6 +8,22 @@ typedef enum _FLTP_CREATE_WINDOW
+     CreatePostWindow
+ } FLTP_CREATE_WINDOW;
+ 
++typedef struct _FLTP_CREATE_QUERY
++{
++    PEPROCESS Process; /* Referenced once by the original request owner. */
++    ULONG ProcessId;
++    BOOLEAN Synchronous;
++} FLTP_CREATE_QUERY;
++
++/* The only CBD producer at this pin gives every live CBD this backing,
++ * including the invocation-only draining copy. Never derive an IRP or a
++ * thread/process object from mutable client parameters. */
++typedef struct _FLTP_CREATE_CBD
++{
++    FLT_CALLBACK_DATA Data;
++    const FLTP_CREATE_QUERY *Query;
++} FLTP_CREATE_CBD;
++
+ typedef struct _FLTP_CREATE_LAYER
+ {
+     /* The membership snapshot owns a CreateOwners lease, not just storage. */
+@@ -18,7 +34,7 @@ typedef struct _FLTP_CREATE_LAYER
+ 
+     FLT_IO_PARAMETER_BLOCK Input;
+     FLT_IO_PARAMETER_BLOCK Block;
+-    FLT_CALLBACK_DATA Data;
++    FLTP_CREATE_CBD Callback;
+ 
+     /* Callback completion can race the return of the callback itself.
+      * Only the origin pumps; a DDI caller publishes one reply, never an IRP. */
+@@ -36,6 +52,7 @@ typedef struct _FLTP_CREATE_OWNER
+     PFLTMGR_DEVICE_EXTENSION Edge;
+     PDEVICE_OBJECT Lower;
+     PIRP Irp;
++    FLTP_CREATE_QUERY Query;
+     KEVENT LowerDone;
+     ULONG Count;
+     FLTP_CREATE_LAYER Layer[ANYSIZE_ARRAY];
+diff --git a/drivers/filters/fltmgr/DiskLifecycle.c b/drivers/filters/fltmgr/DiskLifecycle.c
+index dac1e6b62be7ef11472d279fd8c35762cf5e29f8..e9956a5a092f8c6aa210d8438325916e3388d417 100644
+--- a/drivers/filters/fltmgr/DiskLifecycle.c
++++ b/drivers/filters/fltmgr/DiskLifecycle.c
+@@ -934,6 +934,28 @@ Done:
+     return Status;
+ }
+ 
++#ifdef FLTMGR_NATIVE_FAT_VOLUME
++/* FilterListLock held. No rundown wait or borrowed VPB is introduced by
++ * this check. The open FO and caller's instance reference own storage. */
++NTSTATUS
++FltpCheckDirectoryVolume(PFLT_VOLUME V)
++{
++    PFLTMGR_DEVICE_EXTENSION Edge;
++
++    if (VolumeLeaving(V))
++        return STATUS_FLT_DELETING_OBJECT;
++    if (V->FileSystemType != FLT_FSTYPE_FAT || !V->DeviceObject)
++        return STATUS_NOT_SUPPORTED;
++    Edge = V->DeviceObject->DeviceExtension;
++    if (!Edge || !Edge->IsFastFatVolume || ReadAcquire(&Edge->DiskState) != DiskPublished ||
++        Edge->DiskSawMount || Edge->DiskOwner != V || Edge->DiskStorage != V->DiskDeviceObject ||
++        Edge->DiskFsVolume != V->FileSystemDeviceObject ||
++        Edge->AttachedToDeviceObject != V->FileSystemDeviceObject)
++        return STATUS_NOT_SUPPORTED;
++    return STATUS_SUCCESS;
++}
++#endif
++
+ /* No borrowed PVPB survives release of the VPB lock (FastFAT can swap it). */
+ static BOOLEAN
+ IsMountedPair(PDEVICE_OBJECT Fs, PDEVICE_OBJECT Disk)
+diff --git a/drivers/filters/fltmgr/InstanceContext.c b/drivers/filters/fltmgr/InstanceContext.c
+index ea28121940999e627deb3720d68a10d5a91c7cd5..cda7b0f9cad9fbc4d0902362f32aa6225bb67f68 100644
+--- a/drivers/filters/fltmgr/InstanceContext.c
++++ b/drivers/filters/fltmgr/InstanceContext.c
+@@ -441,6 +441,90 @@ CheckStreamInstance(_In_ PFLT_INSTANCE Instance, _In_ PFILE_OBJECT FileObject,
+     return *Stream ? STATUS_SUCCESS : STATUS_NOT_SUPPORTED;
+ }
+ 
++#ifdef FLTMGR_NATIVE_FAT_VOLUME
++static NTSTATUS
++CheckDirectoryOpen(PFLT_INSTANCE Instance, PFILE_OBJECT FileObject)
++{
++    PFSRTL_ADVANCED_FCB_HEADER Stream;
++    PFLT_VOLUME Volume = Instance->Volume;
++    NTSTATUS Status;
++
++    if (!IsStreamOpen(FileObject))
++        return STATUS_NOT_SUPPORTED;
++    if (FlagOn(FileObject->Flags, FO_CLEANUP_COMPLETE))
++        return STATUS_FILE_CLOSED;
++    if ((FileObject->Flags & (FO_SYNCHRONOUS_IO | FO_ALERTABLE_IO |
++                              FO_FILE_OBJECT_HAS_EXTENSION)) != FO_SYNCHRONOUS_IO)
++        return STATUS_NOT_SUPPORTED;
++
++    KeEnterCriticalRegion();
++    ExAcquireResourceSharedLite(&FilterListLock, TRUE);
++    Status = FltpCheckDirectoryVolume(Volume);
++    if (NT_SUCCESS(Status))
++        Status = CheckStreamInstance(Instance, FileObject, &Stream);
++    if (NT_SUCCESS(Status))
++    {
++        /* The ordinary pin I/O owner routes this VPB-backed open to this
++         * frame. No top-device hints, untracked stack or raw/removable lane. */
++        if (FlagOn(Volume->DiskDeviceObject->Characteristics, FILE_REMOVABLE_MEDIA) ||
++            IoGetRelatedDeviceObject(FileObject) != Volume->DeviceObject)
++            Status = STATUS_NOT_SUPPORTED;
++        else if (FlagOn(Volume->DiskDeviceObject->Flags, DO_VERIFY_VOLUME))
++            Status = STATUS_VERIFY_REQUIRED;
++    }
++    UnlockStreamContexts();
++    return Status;
++}
++#endif
++
++_IRQL_requires_max_(APC_LEVEL)
++NTSTATUS FLTAPI
++FltIsDirectory(_In_ PFILE_OBJECT FileObject,
++               _In_ PFLT_INSTANCE Instance,
++               _Out_ PBOOLEAN IsDirectory)
++{
++#ifdef FLTMGR_NATIVE_FAT_VOLUME
++    FILE_STANDARD_INFORMATION Info = {0};
++    ULONG Returned = 0;
++    NTSTATUS Status;
++#endif
++
++    if (!FileObject || !Instance || !IsDirectory)
++        return STATUS_INVALID_PARAMETER;
++#ifndef FLTMGR_NATIVE_FAT_VOLUME
++    return STATUS_NOT_SUPPORTED;
++#else
++    /* Caller owns an open, referenced FO (not merely a post-cleanup
++     * pointer reference) and a live instance borrow/reference. */
++    if (KeGetCurrentIrql() != PASSIVE_LEVEL || KeAreAllApcsDisabled() || IoGetTopLevelIrp())
++        return STATUS_INVALID_DEVICE_STATE;
++    Status = CheckDirectoryOpen(Instance, FileObject);
++    if (!NT_SUCCESS(Status))
++        return Status;
++    /* No recursive acquisition of the pin's non-recursive FO lock. A
++     * later contender is serialized by the I/O manager, not by FltMgr. */
++    if (ReadAcquire((volatile LONG *)&FileObject->Busy))
++        return STATUS_DEVICE_BUSY;
++
++    /* This is the pin's system-internal I/O route. FileStandardInformation
++     * needs an actual open, not a read-data/attributes grant (class 5 has
++     * a zero access mask). No new handle, access upgrade, or lower IRP
++     * forged by FltMgr. The I/O owner takes the FO lock/ref and completes. */
++    Status = IoQueryFileInformation(FileObject, FileStandardInformation, sizeof(Info), &Info, &Returned);
++    if (!NT_SUCCESS(Status))
++        return Status;
++    if (Status != STATUS_SUCCESS || Returned != sizeof(Info))
++        return STATUS_INFO_LENGTH_MISMATCH;
++
++    /* No list/resource lock crossed the I/O. Do not publish a result if
++     * the logical binding or the open ceased to qualify during it. */
++    Status = CheckDirectoryOpen(Instance, FileObject);
++    if (NT_SUCCESS(Status))
++        *IsDirectory = Info.Directory;
++    return Status;
++#endif
++}
++
+ static VOID
+ UntrackStreamLink(_Inout_ PFLTP_STREAM_LINK Link)
+ {
+diff --git a/drivers/filters/fltmgr/fltmgr.spec b/drivers/filters/fltmgr/fltmgr.spec
+index 99da64119bcaf9aa7445fbb4a9fdc2e0c579327f..eeb6067261d333e8a59361c95237e5e1a6ed9354 100644
+--- a/drivers/filters/fltmgr/fltmgr.spec
++++ b/drivers/filters/fltmgr/fltmgr.spec
+@@ -77,3 +77,9 @@
+ 164 stdcall FltGetStreamHandleContext(ptr ptr ptr)
+ 165 stdcall FltDeleteStreamHandleContext(ptr ptr ptr)
+ 166 stdcall FltAttachVolumeAtAltitude(ptr ptr ptr ptr ptr)
++
++# Public queries for the ordinary owners, additive only.
++ 168 stdcall FltGetRequestorProcess(ptr)
++ 169 stdcall FltGetRequestorProcessId(ptr)
++ 170 stdcall FltIsOperationSynchronous(ptr)
++ 171 stdcall FltIsDirectory(ptr ptr ptr)
+diff --git a/drivers/filters/fltmgr/fltmgrint.h b/drivers/filters/fltmgr/fltmgrint.h
+index 361bcd15aabf934113f22a8693008874eb729d8f..edf8f6aab1aa59efef259806c978a052b65bbe77 100644
+--- a/drivers/filters/fltmgr/fltmgrint.h
++++ b/drivers/filters/fltmgr/fltmgrint.h
+@@ -379,6 +379,10 @@ NTSTATUS FltpStartDiskInstances(PFLT_FILTER Filter);
+ VOID FltpRetireFilterInstances(PFLT_FILTER Filter);
+ LONG FltpCompareDiskAltitudes(PFLT_FILTER Left, PFLT_FILTER Right);
+ VOID FltpReleaseDiskInstance(PFLT_INSTANCE Instance);
++
++#ifdef FLTMGR_NATIVE_FAT_VOLUME
++NTSTATUS FltpCheckDirectoryVolume(PFLT_VOLUME Volume); /* FilterListLock held */
++#endif
+ _IRQL_requires_(PASSIVE_LEVEL)
+ NTSTATUS FltpAttachDiskInstanceAtAltitude(PFLT_FILTER Filter, PFLT_VOLUME Volume,
+                                         PCUNICODE_STRING Altitude, PCUNICODE_STRING Name,

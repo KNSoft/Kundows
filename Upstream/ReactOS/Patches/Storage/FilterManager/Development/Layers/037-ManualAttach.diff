@@ -1,0 +1,532 @@
+diff --git a/dll/win32/fltlib/management.c b/dll/win32/fltlib/management.c
+index 8e5671fb8b78d86c8f614c7b39895897d48071e5..88a536887a4006d3c147f489bf7cba2f9e515ed3 100644
+--- a/dll/win32/fltlib/management.c
++++ b/dll/win32/fltlib/management.c
+@@ -192,3 +192,102 @@
+ {
+     return CloseHandle(FilterHandle) ? S_OK : HRESULT_FROM_WIN32(GetLastError());
+ }
++
++static SIZE_T
++FilterpBoundName(LPCWSTR Name, SIZE_T Limit)
++{
++    SIZE_T Chars = 0;
++    if (Name)
++        while (Chars <= Limit && Name[Chars])
++            ++Chars;
++    return Chars;
++}
++
++static HRESULT
++FilterpChangeInstance(ULONG Code, LPCWSTR FilterName, LPCWSTR VolumeName,
++                      LPCWSTR InstanceName, DWORD Capacity, LPWSTR CreatedName)
++{
++    struct
++    {
++        FLT_CTL_INSTANCE_CHANGE Header;
++        WCHAR Names[FILTER_NAME_MAX_CHARS + FLT_CTL_VOLUME_NAME_MAX_CHARS + INSTANCE_NAME_MAX_CHARS];
++    } Request;
++    UNICODE_STRING ManagerName = RTL_CONSTANT_STRING(L"\\FileSystem\\Filters\\FltMgr");
++    OBJECT_ATTRIBUTES Attributes;
++    IO_STATUS_BLOCK IoStatus;
++    SIZE_T FilterChars, VolumeChars, InstanceChars;
++    WCHAR *Next;
++    DWORD InputSize, OutputSize = 0, Returned;
++    HANDLE File;
++    NTSTATUS Status;
++    HRESULT hr;
++
++    if (!FilterName || !VolumeName)
++        return E_INVALIDARG;
++    if (CreatedName)
++    {
++        /* The documented maximum plus NUL is a byte capacity, not a
++         * character count. Never issue an attach on a sizing failure. */
++        if (Capacity < FLT_CTL_CREATED_NAME_BYTES)
++            return HRESULT_FROM_WIN32(ERROR_INSUFFICIENT_BUFFER);
++        OutputSize = FLT_CTL_CREATED_NAME_BYTES;
++    }
++
++    FilterChars = FilterpBoundName(FilterName, FILTER_NAME_MAX_CHARS);
++    VolumeChars = FilterpBoundName(VolumeName, FLT_CTL_VOLUME_NAME_MAX_CHARS);
++    InstanceChars = FilterpBoundName(InstanceName, INSTANCE_NAME_MAX_CHARS);
++    if (!FilterChars || FilterChars > FILTER_NAME_MAX_CHARS || !VolumeChars ||
++        InstanceChars > INSTANCE_NAME_MAX_CHARS)
++        return E_INVALIDARG;
++    if (VolumeChars > FLT_CTL_VOLUME_NAME_MAX_CHARS)
++        return HRESULT_FROM_WIN32(ERROR_NOT_SUPPORTED);
++    if (InstanceName && !InstanceChars)
++        return Code == IOCTL_FILTER_ATTATCH ? HRESULT_FROM_WIN32(ERROR_FILE_NOT_FOUND) :
++                                             ERROR_FLT_INSTANCE_NOT_FOUND;
++
++    Request.Header.Version = FLT_CTL_INSTANCE_CHANGE_VERSION;
++    Request.Header.FilterNameLength = (USHORT)(FilterChars * sizeof(WCHAR));
++    Request.Header.VolumeNameLength = (USHORT)(VolumeChars * sizeof(WCHAR));
++    Request.Header.InstanceNameLength = (USHORT)(InstanceChars * sizeof(WCHAR));
++    Next = Request.Names;
++    CopyMemory(Next, FilterName, Request.Header.FilterNameLength);
++    Next += FilterChars;
++    CopyMemory(Next, VolumeName, Request.Header.VolumeNameLength);
++    Next += VolumeChars;
++    if (InstanceChars)
++        CopyMemory(Next, InstanceName, Request.Header.InstanceNameLength);
++    InputSize = (DWORD)sizeof(Request.Header) + Request.Header.FilterNameLength +
++                Request.Header.VolumeNameLength + Request.Header.InstanceNameLength;
++
++    /* Open the same management device as the other APIs, by its fixed NT
++     * name so no DOS alias can redirect this write open to a volume. No
++     * query CCB and no privilege adjustment. This handle is synchronous. */
++    InitializeObjectAttributes(&Attributes, &ManagerName, OBJ_CASE_INSENSITIVE, NULL, NULL);
++    Status = NtOpenFile(&File, FILE_WRITE_DATA | SYNCHRONIZE, &Attributes, &IoStatus,
++                        FILE_SHARE_READ | FILE_SHARE_WRITE, FILE_SYNCHRONOUS_IO_NONALERT);
++    if (!NT_SUCCESS(Status))
++        return NtStatusToHResult(Status);
++    hr = FilterpManagementControl(File, Code, &Request, InputSize, CreatedName, OutputSize, &Returned);
++    CloseHandle(File);
++    if (hr == S_OK && (OutputSize ? (Returned < sizeof(WCHAR) || Returned > OutputSize ||
++                                   Returned % sizeof(WCHAR)) : Returned != 0))
++        return HRESULT_FROM_WIN32(ERROR_INVALID_DATA);
++    return hr;
++}
++
++HRESULT WINAPI
++FilterAttach(_In_ LPCWSTR FilterName,
++             _In_ LPCWSTR VolumeName,
++             _In_opt_ LPCWSTR InstanceName,
++             _In_opt_ DWORD CreatedNameLength,
++             _Out_writes_bytes_opt_(CreatedNameLength) LPWSTR CreatedName)
++{
++    return FilterpChangeInstance(IOCTL_FILTER_ATTATCH, FilterName, VolumeName,
++                                 InstanceName, CreatedNameLength, CreatedName);
++}
++
++HRESULT WINAPI
++FilterDetach(_In_ LPCWSTR FilterName, _In_ LPCWSTR VolumeName, _In_opt_ LPCWSTR InstanceName)
++{
++    return FilterpChangeInstance(IOCTL_FILTER_DETATCH, FilterName, VolumeName, InstanceName, 0, NULL);
++}
+diff --git a/dll/win32/fltlib/stubs.c b/dll/win32/fltlib/stubs.c
+index ff07ba0ae8c7a07925e63268cc67f12dea1de979..25331b04916402dc9870699a905b609584c0f2d5 100644
+--- a/dll/win32/fltlib/stubs.c
++++ b/dll/win32/fltlib/stubs.c
+@@ -37,23 +37,6 @@
+ _Must_inspect_result_
+ HRESULT
+ WINAPI
+-FilterAttach(_In_ LPCWSTR lpFilterName,
+-             _In_ LPCWSTR lpVolumeName,
+-             _In_opt_ LPCWSTR lpInstanceName,
+-             _In_opt_ DWORD dwCreatedInstanceNameLength,
+-             _Out_writes_bytes_opt_(dwCreatedInstanceNameLength) LPWSTR lpCreatedInstanceName)
+-{
+-    UNREFERENCED_PARAMETER(lpFilterName);
+-    UNREFERENCED_PARAMETER(lpVolumeName);
+-    UNREFERENCED_PARAMETER(lpInstanceName);
+-    UNREFERENCED_PARAMETER(dwCreatedInstanceNameLength);
+-    UNREFERENCED_PARAMETER(lpCreatedInstanceName);
+-    return E_NOTIMPL;
+-}
+-
+-_Must_inspect_result_
+-HRESULT
+-WINAPI
+ FilterAttachAtAltitude(_In_ LPCWSTR lpFilterName,
+                        _In_ LPCWSTR lpVolumeName,
+                        _In_ LPCWSTR lpAltitude,
+@@ -67,20 +50,6 @@
+     UNREFERENCED_PARAMETER(lpInstanceName);
+     UNREFERENCED_PARAMETER(dwCreatedInstanceNameLength);
+     UNREFERENCED_PARAMETER(lpCreatedInstanceName);
+-    return E_NOTIMPL;
+-}
+-
+-_Must_inspect_result_
+-HRESULT
+-WINAPI
+-FilterDetach(_In_ LPCWSTR lpFilterName,
+-             _In_ LPCWSTR lpVolumeName,
+-             _In_opt_ LPCWSTR lpInstanceName
+-)
+-{
+-    UNREFERENCED_PARAMETER(lpFilterName);
+-    UNREFERENCED_PARAMETER(lpVolumeName);
+-    UNREFERENCED_PARAMETER(lpInstanceName);
+     return E_NOTIMPL;
+ }
+ 
+diff --git a/drivers/filters/fltmgr/Dispatch.c b/drivers/filters/fltmgr/Dispatch.c
+index 8f6230ea1593ca73e99e1355064df03cdf02b737..ca1e12d457c2ff1a6f1c1dd9241b7709654b3529 100644
+--- a/drivers/filters/fltmgr/Dispatch.c
++++ b/drivers/filters/fltmgr/Dispatch.c
+@@ -167,6 +167,125 @@
+     return Status;
+ }
+ 
++static BOOLEAN
++FltpCaptureChangeName(PCWSTR *Next, ULONG *Remaining, USHORT Length, ULONG Limit,
++                      BOOLEAN Optional, BOOLEAN AllowBackslash, PUNICODE_STRING Name)
++{
++    ULONG i;
++    if ((!Length && !Optional) || Length > Limit || Length > *Remaining || Length % sizeof(WCHAR))
++        return FALSE;
++    for (i = 0; i < Length / sizeof(WCHAR); ++i)
++    {
++        WCHAR c = (*Next)[i];
++        if (!c || (!AllowBackslash && c == L'\\'))
++            return FALSE;
++    }
++    Name->Buffer = (PWSTR)*Next;
++    Name->Length = Name->MaximumLength = Length;
++    *Next += Length / sizeof(WCHAR);
++    *Remaining -= Length;
++    return TRUE;
++}
++
++static NTSTATUS
++FltpChangeInstance(_In_ PDEVICE_OBJECT DeviceObject, _Inout_ PIRP Irp, _In_ PIO_STACK_LOCATION Stack)
++{
++    const BOOLEAN Attach = (Stack->Parameters.DeviceIoControl.IoControlCode == IOCTL_FILTER_ATTATCH);
++    const BOOLEAN WantName = BooleanFlagOn(Irp->Flags, IRP_INPUT_OPERATION);
++    const ULONG Output = Stack->Parameters.DeviceIoControl.OutputBufferLength;
++    ULONG Remaining = Stack->Parameters.DeviceIoControl.InputBufferLength;
++    PFLT_CTL_INSTANCE_CHANGE Request = Irp->AssociatedIrp.SystemBuffer;
++    PFILE_OBJECT File = Stack->FileObject;
++    UNICODE_STRING FilterName, VolumeName, InstanceName;
++    PCWSTR Next;
++    PCUNICODE_STRING Match;
++    PFLT_FILTER Filter;
++    PFLT_VOLUME Volume = NULL;
++    PFLT_INSTANCE Instance = NULL;
++    NTSTATUS Status;
++
++    if (KeGetCurrentIrql() != PASSIVE_LEVEL || KeAreAllApcsDisabled())
++        return STATUS_INVALID_DEVICE_STATE;
++    /* Enforced on the actual caller of a direct synchronous user request,
++     * before lookup or callbacks. The pin I/O manager already enforces the
++     * write access bits on this specific handle, not the file object alone. */
++    if (Irp->RequestorMode != UserMode || ExGetPreviousMode() != UserMode ||
++        Irp->Tail.Overlay.Thread != PsGetCurrentThread() ||
++        IoGetRequestorProcess(Irp) != PsGetCurrentProcess() || !File ||
++        File != Irp->Tail.Overlay.OriginalFileObject || File->DeviceObject != DeviceObject ||
++        !(File->Flags & FO_SYNCHRONOUS_IO) ||
++        InterlockedCompareExchangePointer(&File->FsContext2, NULL, NULL))
++        return STATUS_ACCESS_DENIED;
++    if (!SeSinglePrivilegeCheck(RtlConvertLongToLuid(SE_LOAD_DRIVER_PRIVILEGE), UserMode))
++        return STATUS_PRIVILEGE_NOT_HELD;
++    if (!(Irp->Flags & IRP_BUFFERED_IO) || !Request || Remaining < sizeof(*Request) ||
++        Request->Version != FLT_CTL_INSTANCE_CHANGE_VERSION ||
++        (!Attach && (WantName || Output)) || (!WantName && Output))
++        return STATUS_INVALID_PARAMETER;
++    /* The pin also sets the copy-back flag for a non-NULL output with a
++     * zero byte capacity. That still requests a name, and must fail. */
++    if (WantName && Output < FLT_CTL_CREATED_NAME_BYTES)
++        return STATUS_BUFFER_TOO_SMALL;
++
++    Remaining -= sizeof(*Request);
++    Next = (PCWSTR)(Request + 1);
++    if (!FltpCaptureChangeName(&Next, &Remaining, Request->FilterNameLength, FILTER_NAME_MAX_BYTES,
++                              FALSE, FALSE, &FilterName) ||
++        !FltpCaptureChangeName(&Next, &Remaining, Request->VolumeNameLength,
++                              FLT_CTL_VOLUME_NAME_MAX_CHARS * sizeof(WCHAR), FALSE, TRUE, &VolumeName) ||
++        !FltpCaptureChangeName(&Next, &Remaining, Request->InstanceNameLength, INSTANCE_NAME_MAX_BYTES,
++                              TRUE, FALSE, &InstanceName) || Remaining)
++        return STATUS_INVALID_PARAMETER;
++    Match = InstanceName.Length ? &InstanceName : NULL;
++    Status = FltGetFilterFromName(&FilterName, &Filter);
++    if (!NT_SUCCESS(Status))
++        return Status;
++    /* Filter rundown pins the single immutable 080 instance definition.
++     * Qualify the maximum BEFORE calling the only mutation routine. */
++    if (Attach && (!Filter->DiskInstanceName.Buffer || !Filter->DiskInstanceName.Length ||
++                   Filter->DiskInstanceName.Length > INSTANCE_NAME_MAX_BYTES ||
++                   Filter->DiskInstanceName.Length % sizeof(WCHAR)))
++    {
++        Status = STATUS_NOT_SUPPORTED;
++        goto Exit;
++    }
++    Status = FltpResolvePublishedVolume(Filter, &VolumeName, &Volume);
++    if (!NT_SUCCESS(Status))
++        goto Exit;
++
++    if (Attach)
++    {
++        Status = FltAttachVolume(Filter, Volume, Match, WantName ? &Instance : NULL);
++        /* Translate the attach DDI's documented altitude collision to the
++         * public FilterAttach HRESULT via the existing FLT facility map. */
++        if (Status == STATUS_OBJECT_NAME_COLLISION)
++            Status = STATUS_FLT_INSTANCE_ALTITUDE_COLLISION;
++        if (Status == STATUS_SUCCESS && WantName)
++        {
++            /* 080 publishes the referenced result with precisely the
++             * name checked above. Copy it only after consuming the input
++             * spans: METHOD_BUFFERED uses one shared system buffer. */
++            USHORT Length = Instance->Name.Length;
++            RtlCopyMemory(Request, Instance->Name.Buffer, Length);
++            ((PWCHAR)Request)[Length / sizeof(WCHAR)] = UNICODE_NULL;
++            Irp->IoStatus.Information = Length + sizeof(WCHAR);
++            FltObjectDereference(Instance);
++        }
++    }
++    else
++    {
++        /* NULL lets the lifecycle owner select the matching instance.
++         * At most one (filter, volume) instance exists in 080. */
++        Status = FltDetachVolume(Filter, Volume, Match);
++        if (NT_SUCCESS(Status))
++            Status = STATUS_SUCCESS;
++    }
++Exit:
++    if (Volume) FltObjectDereference(Volume);
++    FltObjectDereference(Filter);
++    return Status;
++}
++
+ 
+ /* sdsfds *******************************************************************/
+ 
+@@ -198,11 +317,8 @@
+             break;
+ 
+         case IOCTL_FILTER_ATTATCH:
+-            Status = STATUS_NOT_SUPPORTED;
+-            break;
+-
+         case IOCTL_FILTER_DETATCH:
+-            Status = STATUS_NOT_SUPPORTED;
++            Status = FltpChangeInstance(DeviceObject, Irp, StackPtr);
+             break;
+ 
+         case IOCTL_FILTER_SEND_MESSAGE:
+diff --git a/drivers/filters/fltmgr/Volume.c b/drivers/filters/fltmgr/Volume.c
+index 9a1a20b43c75c6188c3945505fe773d1993f80d4..5de0279e39e302d3bc17687be24e0f3d4228e724 100644
+--- a/drivers/filters/fltmgr/Volume.c
++++ b/drivers/filters/fltmgr/Volume.c
+@@ -238,6 +238,37 @@
+     return Status;
+ }
+ 
++/* This is a lookup of the exact native name the owner stored with a
++ * published object, not a substitute for the public FltGetVolumeFromName
++ * open. Hold the list across matching, mounted-pair validation and rundown. */
++NTSTATUS
++FltpReferencePublishedVolumeByName(PFLT_FILTER Filter, PCUNICODE_STRING NativeName,
++                                   PFLT_VOLUME *RetVolume)
++{
++    PFLT_RESOURCE_LIST_HEAD Volumes = &Filter->Frame->AttachedVolumes;
++    NTSTATUS Status = STATUS_FLT_VOLUME_NOT_FOUND;
++    PLIST_ENTRY Link;
++
++    PAGED_CODE();
++    *RetVolume = NULL;
++    KeEnterCriticalRegion();
++    ExAcquireResourceSharedLite(&Volumes->rLock, TRUE);
++    for (Link = Volumes->rList.Flink; Link != &Volumes->rList; Link = Link->Flink)
++    {
++        PFLT_VOLUME Volume = CONTAINING_RECORD(Link, FLT_VOLUME, Base.PrimaryLink);
++        if (RtlEqualUnicodeString(&Volume->DeviceName, NativeName, TRUE))
++        {
++            Status = FltpReferenceLiveDiskVolume(Volume, NULL);
++            if (NT_SUCCESS(Status))
++                *RetVolume = Volume;
++            break;
++        }
++    }
++    ExReleaseResourceLite(&Volumes->rLock);
++    KeLeaveCriticalRegion();
++    return Status;
++}
++
+ _IRQL_requires_max_(APC_LEVEL)
+ NTSTATUS
+ FLTAPI
+diff --git a/drivers/filters/fltmgr/VolumeName.c b/drivers/filters/fltmgr/VolumeName.c
+index 1f7a7d87de2774d08a8e33a7ce03649c33ae7f9f..7febde1876205c51af9b0b2428d982dda23a3c3c 100644
+--- a/drivers/filters/fltmgr/VolumeName.c
++++ b/drivers/filters/fltmgr/VolumeName.c
+@@ -7,9 +7,23 @@
+ #include "fltmgr.h"
+ #include "fltmgrint.h"
+ 
++#define VOLUME_NATIVE_PREFIX L"\\Device\\HarddiskVolume"
+ #define VOLUME_DOS_PREFIX L"\\??\\"
+ #define VOLUME_DRIVE_CHARS 2
+ #define VOLUME_DOS_CHARS (RTL_NUMBER_OF(VOLUME_DOS_PREFIX) - 1 + VOLUME_DRIVE_CHARS)
++
++static VOID
++FltpMakeDosVolumeName(_In_reads_(VOLUME_DRIVE_CHARS) PCWSTR Drive,
++                      _Out_writes_(VOLUME_DOS_CHARS) PWCHAR DosPath,
++                      _Out_ PUNICODE_STRING DosName)
++{
++    static const WCHAR Prefix[] = VOLUME_DOS_PREFIX;
++
++    RtlCopyMemory(DosPath, Prefix, sizeof(Prefix) - sizeof(WCHAR));
++    RtlCopyMemory(DosPath + RTL_NUMBER_OF(Prefix) - 1, Drive, VOLUME_DRIVE_CHARS * sizeof(WCHAR));
++    DosName->Buffer = DosPath;
++    DosName->Length = DosName->MaximumLength = VOLUME_DOS_CHARS * sizeof(WCHAR);
++}
+ 
+ /* Only the native partition name and single-letter DOS volume forms are
+  * covered here. Reject file and directory path syntax. The object manager
+@@ -18,15 +32,17 @@
+ FltpMakeVolumeOpenName(
+     _In_ PCUNICODE_STRING Name,
+     _Out_writes_(VOLUME_DOS_CHARS) PWCHAR DosPath,
+-    _Out_ PUNICODE_STRING OpenName)
+-{
+-    static const UNICODE_STRING Native = RTL_CONSTANT_STRING(L"\\Device\\HarddiskVolume");
++    _Out_ PUNICODE_STRING OpenName,
++    _Out_opt_ PBOOLEAN IsNative)
++{
++    static const UNICODE_STRING Native = RTL_CONSTANT_STRING(VOLUME_NATIVE_PREFIX);
+     static const UNICODE_STRING Dos = RTL_CONSTANT_STRING(VOLUME_DOS_PREFIX);
+     static const UNICODE_STRING DosDevices = RTL_CONSTANT_STRING(L"\\DosDevices\\");
+     USHORT Offset = 0;
+     SIZE_T Index;
+     WCHAR Letter;
+ 
++    if (IsNative) *IsNative = FALSE;
+     if (!Name->Buffer || !Name->Length ||
+         Name->Length % sizeof(WCHAR) || Name->Length > Name->MaximumLength ||
+         Name->Length > Native.Length + 10 * sizeof(WCHAR))
+@@ -42,6 +58,7 @@
+             if (Name->Buffer[Index] < L'0' || Name->Buffer[Index] > L'9')
+                 return FALSE;
+         }
++        if (IsNative) *IsNative = TRUE;
+         return TRUE;
+     }
+ 
+@@ -62,13 +79,61 @@
+     {
+         /* A bare D: means the DOS volume object, not D:\ or a relative
+          * filename. Keep the current context's object-manager device map. */
+-        RtlCopyMemory(DosPath, Dos.Buffer, Dos.Length);
+-        RtlCopyMemory(DosPath + Dos.Length / sizeof(WCHAR), Name->Buffer, Name->Length);
+-        OpenName->Buffer = DosPath;
+-        OpenName->Length = sizeof(WCHAR) * VOLUME_DOS_CHARS;
+-        OpenName->MaximumLength = OpenName->Length;
++        FltpMakeDosVolumeName(Name->Buffer, DosPath, OpenName);
+     }
+     return TRUE;
++}
++
++/* Use 135's proved input dialect, but do not call its public OPEN-based
++ * lookup: even FILE_OPEN may mount. Resolve exactly one DOS link as the
++ * present caller, then require a canonical pre-existing published row. */
++NTSTATUS
++FltpResolvePublishedVolume(PFLT_FILTER Filter, PCUNICODE_STRING Name, PFLT_VOLUME *RetVolume)
++{
++    UNICODE_STRING Trimmed = *Name, OpenName, Target, Checked;
++    WCHAR DosPath[VOLUME_DOS_CHARS], TargetBuffer[RTL_NUMBER_OF(VOLUME_NATIVE_PREFIX) - 1 + 10];
++    OBJECT_ATTRIBUTES Attributes;
++    BOOLEAN Native;
++    HANDLE Link;
++    NTSTATUS Status;
++
++    PAGED_CODE();
++    *RetVolume = NULL;
++    if (!Trimmed.Buffer || !Trimmed.Length || Trimmed.Length > Trimmed.MaximumLength ||
++        Trimmed.Length % sizeof(WCHAR))
++        return STATUS_INVALID_PARAMETER;
++    if (Trimmed.Buffer[Trimmed.Length / sizeof(WCHAR) - 1] == L'\\')
++        Trimmed.Length -= sizeof(WCHAR);
++    if (!FltpMakeVolumeOpenName(&Trimmed, DosPath, &OpenName, &Native))
++        return STATUS_NOT_SUPPORTED;
++    if (Native)
++        return FltpReferencePublishedVolumeByName(Filter, &OpenName, RetVolume);
++
++    /* Normalize both DOS spellings to one leaf in the caller's device map.
++     * The typed open of that leaf does not follow its target. */
++    if (OpenName.Buffer != DosPath)
++        FltpMakeDosVolumeName(Trimmed.Buffer + Trimmed.Length / sizeof(WCHAR) - VOLUME_DRIVE_CHARS,
++                              DosPath, &OpenName);
++    InitializeObjectAttributes(&Attributes, &OpenName,
++                               OBJ_CASE_INSENSITIVE | OBJ_KERNEL_HANDLE | OBJ_FORCE_ACCESS_CHECK,
++                               NULL, NULL);
++    Status = ZwOpenSymbolicLinkObject(&Link, SYMBOLIC_LINK_QUERY, &Attributes);
++    if (Status == STATUS_OBJECT_NAME_NOT_FOUND || Status == STATUS_OBJECT_PATH_NOT_FOUND)
++        return STATUS_FLT_VOLUME_NOT_FOUND;
++    if (Status == STATUS_OBJECT_TYPE_MISMATCH)
++        return STATUS_NOT_SUPPORTED;
++    if (!NT_SUCCESS(Status))
++        return Status;
++    RtlInitEmptyUnicodeString(&Target, TargetBuffer, sizeof(TargetBuffer));
++    Status = ZwQuerySymbolicLinkObject(Link, &Target, NULL);
++    ZwClose(Link);
++    if (Status == STATUS_BUFFER_TOO_SMALL || Status == STATUS_BUFFER_OVERFLOW)
++        return STATUS_NOT_SUPPORTED;
++    if (!NT_SUCCESS(Status))
++        return Status;
++    if (!FltpMakeVolumeOpenName(&Target, DosPath, &Checked, &Native) || !Native)
++        return STATUS_NOT_SUPPORTED;
++    return FltpReferencePublishedVolumeByName(Filter, &Checked, RetVolume);
+ }
+ 
+ /* 130 validates the opened FO's own VDO/storage/VPB association and pins
+@@ -131,7 +196,7 @@
+     if (!RetVolume)
+         return STATUS_INVALID_PARAMETER;
+     *RetVolume = NULL;
+-    if (!Filter || !VolumeName || !FltpMakeVolumeOpenName(VolumeName, DosPath, &OpenName))
++    if (!Filter || !VolumeName || !FltpMakeVolumeOpenName(VolumeName, DosPath, &OpenName, NULL))
+         return STATUS_INVALID_PARAMETER;
+     /* The synchronous open/close requires special kernel APCs enabled.
+      * This query is for an ordinary call, not filesystem reentry. */
+diff --git a/drivers/filters/fltmgr/fltmgrint.h b/drivers/filters/fltmgr/fltmgrint.h
+index 651033a9b4dbb53c2f8b974db2f15896f1362cfe..1d23a426d32c7406e1e9aa2661ae359c8e528233 100644
+--- a/drivers/filters/fltmgr/fltmgrint.h
++++ b/drivers/filters/fltmgr/fltmgrint.h
+@@ -503,6 +503,23 @@
+     _Inout_ PIRP Irp
+ );
+ 
++/* Administrative lookup only; never open/mount a volume to resolve a name. */
++_IRQL_requires_max_(PASSIVE_LEVEL)
++NTSTATUS
++FltpResolvePublishedVolume(
++    _In_ PFLT_FILTER Filter,
++    _In_ PCUNICODE_STRING Name,
++    _Outptr_ PFLT_VOLUME *RetVolume
++);
++
++_IRQL_requires_max_(PASSIVE_LEVEL)
++NTSTATUS
++FltpReferencePublishedVolumeByName(
++    _In_ PFLT_FILTER Filter,
++    _In_ PCUNICODE_STRING NativeName,
++    _Outptr_ PFLT_VOLUME *RetVolume
++);
++
+ _IRQL_requires_max_(APC_LEVEL)
+ NTSTATUS
+ FltpQueryVolumeIndex(
+diff --git a/sdk/include/reactos/drivers/fltmgr/fltmgr_shared.h b/sdk/include/reactos/drivers/fltmgr/fltmgr_shared.h
+index 06506b3c7880df39a25594b068cbaab44506ad60..14f9241167a595306dbf2d34c9e575b9e99c5b53 100644
+--- a/sdk/include/reactos/drivers/fltmgr/fltmgr_shared.h
++++ b/sdk/include/reactos/drivers/fltmgr/fltmgr_shared.h
+@@ -38,6 +38,25 @@
+ C_ASSERT(sizeof(FLT_CTL_OPEN) == 8);
+ C_ASSERT(sizeof(FLT_CTL_NAME) == 4);
+ 
++/* ReactOS private administrative packet on the existing write-access
++ * ATTATCH/DETATCH IOCTLs. Exactly three consecutive counted UTF-16 spans
++ * after the header, no NULs or pointers. A zero InstanceNameLength means
++ * omitted. Attach's optional reply is the created UTF-16 name with NUL;
++ * a supplied output buffer must have FLT_CTL_CREATED_NAME_BYTES capacity. */
++#define FLT_CTL_INSTANCE_CHANGE_VERSION 1
++#define FLT_CTL_VOLUME_NAME_MAX_CHARS  (RTL_NUMBER_OF(L"\\Device\\HarddiskVolume") - 1 + 10 + 1)
++#define FLT_CTL_CREATED_NAME_BYTES     ((INSTANCE_NAME_MAX_CHARS + 1) * sizeof(WCHAR))
++
++typedef struct _FLT_CTL_INSTANCE_CHANGE
++{
++    USHORT Version;
++    USHORT FilterNameLength;
++    USHORT VolumeNameLength;
++    USHORT InstanceNameLength;
++} FLT_CTL_INSTANCE_CHANGE, *PFLT_CTL_INSTANCE_CHANGE;
++
++C_ASSERT(sizeof(FLT_CTL_INSTANCE_CHANGE) == 8);
++
+ typedef struct _FILTER_NAME
+ {
+     USHORT Length;

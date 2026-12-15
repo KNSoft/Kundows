@@ -1,0 +1,68 @@
+diff --git a/drivers/filters/fltmgr/Lib.c b/drivers/filters/fltmgr/Lib.c
+index 95ca14fa53766cc57cbd11055a5b5a8c8ae5f188..6316c35a41c87dd0c045be597b9e53641c397c81 100644
+--- a/drivers/filters/fltmgr/Lib.c
++++ b/drivers/filters/fltmgr/Lib.c
+@@ -20,6 +20,51 @@
+ 
+ /* FUNCTIONS **********************************************/
+ 
++static VOID
++FltpSetNamePart(_Out_opt_ PUNICODE_STRING Part,
++                _In_reads_opt_(End) PWSTR Buffer,
++                _In_ ULONG Start,
++                _In_ ULONG End)
++{
++    if (!Part) return;
++    Part->Buffer = Start == End ? NULL : Buffer + Start;
++    Part->Length = Part->MaximumLength = (USHORT)((End - Start) * sizeof(WCHAR));
++}
++
++_IRQL_requires_max_(APC_LEVEL)
++NTSTATUS
++FLTAPI
++FltParseFileName(
++    _In_ PCUNICODE_STRING FileName,
++    _Inout_opt_ PUNICODE_STRING Extension,
++    _Inout_opt_ PUNICODE_STRING Stream,
++    _Inout_opt_ PUNICODE_STRING FinalComponent)
++{
++    PWSTR Buffer;
++    ULONG Count, Start, Colon, ExtStart = 0;
++
++    if (!FileName || (FileName->Length && !FileName->Buffer) ||
++        FileName->Length > FileName->MaximumLength || FileName->Length % sizeof(WCHAR))
++        return STATUS_INVALID_PARAMETER;
++
++    Buffer = FileName->Buffer;
++    Start = Count = FileName->Length / sizeof(WCHAR);
++    while (Start && Buffer[Start - 1] != L'\\')
++        --Start;
++
++    /* The last dot before the first colon delimits the extension. */
++    for (Colon = Start; Colon < Count && Buffer[Colon] != L':'; ++Colon)
++    {
++        if (Buffer[Colon] == L'.')
++            ExtStart = Colon + 1;
++    }
++
++    FltpSetNamePart(Extension, Buffer, ExtStart ? ExtStart : Colon, Colon);
++    FltpSetNamePart(Stream, Buffer, Colon, Count);
++    FltpSetNamePart(FinalComponent, Buffer, Start, Count);
++    return STATUS_SUCCESS;
++}
++
+ VOID
+ FltpFreeUnicodeString(_In_ PUNICODE_STRING String)
+ {
+diff --git a/drivers/filters/fltmgr/fltmgr.spec b/drivers/filters/fltmgr/fltmgr.spec
+index 7ee14e9d23353198f50b0ed3816014f56c58f967..efe1ed70d60991907d2d11e0cf3bef626c38decc 100644
+--- a/drivers/filters/fltmgr/fltmgr.spec
++++ b/drivers/filters/fltmgr/fltmgr.spec
+@@ -29,6 +29,7 @@
+  @ stdcall FltAttachVolume(ptr ptr ptr ptr)
+  @ stdcall FltGetDestinationFileNameInformation(ptr ptr ptr ptr long long ptr)
+  @ stdcall FltReleaseFileNameInformation(ptr)
++180 stdcall FltParseFileName(ptr ptr ptr ptr)
+  @ stdcall FltEnumerateFilterInformation(long long ptr long ptr)
+  @ stdcall FltEnumerateFilters(ptr long ptr)
+  @ stdcall FltGetFilterFromName(ptr ptr)

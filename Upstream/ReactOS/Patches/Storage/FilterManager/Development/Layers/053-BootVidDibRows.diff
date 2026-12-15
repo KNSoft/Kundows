@@ -1,0 +1,77 @@
+Keep the DIB base and positive pitch when drawing uncompressed boot bitmaps.
+A negative LONG pitch passed to BitBlt's ULONG parameter becomes a large
+positive offset on AMD64. Select the source row explicitly instead. Raw
+VidBufferToScreenBlt buffers still start at the top row.
+
+diff --git a/drivers/base/bootvid/common.c b/drivers/base/bootvid/common.c
+--- a/drivers/base/bootvid/common.c
++++ b/drivers/base/bootvid/common.c
+@@ -46,7 +46,8 @@ BitBlt(
+     _In_ ULONG Height,
+     _In_reads_bytes_(Height * Stride) PUCHAR Buffer,
+     _In_ ULONG BitsPerPixel,
+-    _In_ ULONG Stride)
++    _In_ ULONG Stride,
++    _In_ BOOLEAN BottomUp)
+ {
+     ULONG X, Y;
+     PUCHAR InputBuffer;
+@@ -82,8 +83,9 @@ BitBlt(
+     {
+         ULONG PxlToggle = 0;
+         UCHAR Colors = 0, Color;
++        ULONG Row = BottomUp ? (Bottom - Y - 1) : (Y - Top);
+ 
+-        InputBuffer = Buffer;
++        InputBuffer = Buffer + (SIZE_T)Row * Stride;
+ 
+         for (X = Left; X < Right; ++X)
+         {
+@@ -99,8 +101,6 @@ BitBlt(
+             }
+             SetPixel(X, Y, Color);
+         }
+-
+-        Buffer += Stride;
+     }
+ }
+ 
+@@ -313,7 +313,7 @@ VidBufferToScreenBlt(
+     _In_ ULONG Stride)
+ {
+     /* Invoke the helper function, expecting a 4bpp format buffer */
+-    BitBlt(Left, Top, Width, Height, Buffer, 4, Stride);
++    BitBlt(Left, Top, Width, Height, Buffer, 4, Stride, FALSE);
+ }
+ 
+ VOID
+@@ -360,24 +360,16 @@ VidBitBlt(
+     }
+     else
+     {
+-        if (BitmapInfoHeader->biHeight < 0)
+-        {
+-            /* Top-down DIB */
+-            BitmapInfoHeader->biHeight *= -1;
+-        }
+-        else
+-        {
+-            /* Bottom-up DIB */
+-            BitmapOffset += ((BitmapInfoHeader->biHeight - 1) * Stride);
+-            Stride *= -1;
+-        }
++        /* Positive DIB heights store the bottom row first. */
++        LONG Height = BitmapInfoHeader->biHeight;
+ 
+         BitBlt(Left,
+                Top,
+                BitmapInfoHeader->biWidth,
+-               BitmapInfoHeader->biHeight,
++               Height < 0 ? -Height : Height,
+                BitmapOffset,
+                BitmapInfoHeader->biBitCount,
+-               Stride);
++               Stride,
++               Height > 0);
+     }
+ }

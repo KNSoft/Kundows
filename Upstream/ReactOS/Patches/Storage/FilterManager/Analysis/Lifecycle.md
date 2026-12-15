@@ -16,8 +16,8 @@ Independent review closed the known 010/020 ownership and 012 reader issues on t
 
 The following sections describe the implementation at `d4a4a07cdc4318dd4a8301e824de51276739fe45`. Use that checkout for the seven-layer receipts and fixtures.
 
-[010-FilterLifetime.patch](../010-FilterLifetime.patch) implements the lifecycle
-of a **zero-instance, NullFilter-style minifilter**. [020-FilesystemServiceUnload.patch](../020-FilesystemServiceUnload.patch)
+[010-FilterLifetime.patch](../Development/Layers/019-010-FilterLifetime.diff) implements the lifecycle
+of a **zero-instance, NullFilter-style minifilter**. [020-FilesystemServiceUnload.patch](../Development/Layers/021-020-FilesystemServiceUnload.diff)
 fixes the independent I/O-manager dependency for actually unloading its Type 2
 service. The filter is visible before start; first start succeeds, a second
 start returns `STATUS_INVALID_PARAMETER`, and unregister waits for referenced

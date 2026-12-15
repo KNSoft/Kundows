@@ -1,0 +1,5 @@
+Layers/*.diff -text
+Reviews/*.md -text
+licenses/* -text
+layers.json -text
+STATUS.md -text

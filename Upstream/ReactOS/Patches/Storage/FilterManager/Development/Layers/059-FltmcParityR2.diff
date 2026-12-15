@@ -1,0 +1,160 @@
+diff --git a/base/applications/fltmc/fltmc.cpp b/base/applications/fltmc/fltmc.cpp
+index 69d52ec1904da9667bd601211bcdf70bf5e65ef6..90e3ad5258fb983132bb4036bd8bbb9ff7927d18 100644
+--- a/base/applications/fltmc/fltmc.cpp
++++ b/base/applications/fltmc/fltmc.cpp
+@@ -60,19 +60,22 @@ SetDriverLoadPrivilege()
+     HANDLE hToken;
+     LUID luid;
+     BOOL bSuccess;
+-    DWORD dwError = ERROR_SUCCESS;
++    DWORD dwError;
+ 
+     bSuccess = OpenProcessToken(GetCurrentProcess(),
+                                 TOKEN_ADJUST_PRIVILEGES,
+                                 &hToken);
+     if (bSuccess == FALSE)
+-        return GetLastError();
++    {
++        dwError = GetLastError();
++        return dwError ? dwError : ERROR_GEN_FAILURE;
++    }
+ 
+     if (!LookupPrivilegeValueW(NULL, SE_LOAD_DRIVER_NAME, &luid))
+     {
+         dwError = GetLastError();
+         CloseHandle(hToken);
+-        return dwError;
++        return dwError ? dwError : ERROR_GEN_FAILURE;
+     }
+ 
+     TokenPrivileges.PrivilegeCount = 1;
+@@ -85,24 +88,36 @@ SetDriverLoadPrivilege()
+                                      sizeof(TOKEN_PRIVILEGES),
+                                      NULL,
+                                      NULL);
+-    if (bSuccess == FALSE)
++    /* TRUE with ERROR_NOT_ALL_ASSIGNED is not authorization. Capture the
++     * result before closing the handle, including on nominal success. */
++    dwError = GetLastError();
++    if (!bSuccess && dwError == ERROR_SUCCESS)
++        dwError = ERROR_GEN_FAILURE;
++    if (!CloseHandle(hToken) && dwError == ERROR_SUCCESS)
++    {
+         dwError = GetLastError();
+-
+-    CloseHandle(hToken);
++        return dwError ? dwError : ERROR_GEN_FAILURE;
++    }
+ 
+     return dwError;
+ }
+ 
++static bool
++PrepareFilterChange()
++{
++    DWORD dwError = SetDriverLoadPrivilege();
++    if (dwError == ERROR_SUCCESS)
++        return true;
++
++    LoadAndPrintString(IDS_ERROR_PRIV, HRESULT_FROM_WIN32(dwError));
++    return false;
++}
++
+ int
+ LoadFilter(_In_ LPWSTR FilterName)
+ {
+-    DWORD dwError;
+-    dwError = SetDriverLoadPrivilege();
+-    if (dwError != ERROR_SUCCESS)
+-    {
+-        LoadAndPrintString(IDS_ERROR_PRIV, HRESULT_FROM_WIN32(dwError));
++    if (!PrepareFilterChange())
+         return 1;
+-    }
+ 
+     HRESULT hr = FilterLoad(FilterName);
+     if (hr != S_OK)
+@@ -117,13 +132,8 @@ LoadFilter(_In_ LPWSTR FilterName)
+ int
+ UnloadFilter(_In_ LPWSTR FilterName)
+ {
+-    DWORD dwError;
+-    dwError = SetDriverLoadPrivilege();
+-    if (dwError != ERROR_SUCCESS)
+-    {
+-        LoadAndPrintString(IDS_ERROR_PRIV, HRESULT_FROM_WIN32(dwError));
++    if (!PrepareFilterChange())
+         return 1;
+-    }
+ 
+     HRESULT hr = FilterUnload(FilterName);
+     if (hr != S_OK)
+@@ -530,9 +540,9 @@ List(VIEW View, PCWSTR Name = NULL)
+ }
+ 
+ static bool
+-Value(PCWSTR Arg)
++Value(PCWSTR Arg, size_t MaxChars = 0)
+ {
+-    return *Arg && *Arg != L'-' && *Arg != L'/';
++    return *Arg && *Arg != L'-' && *Arg != L'/' && (!MaxChars || wcslen(Arg) <= MaxChars);
+ }
+ 
+ /* Preserve the exact decimal string for FltLib, including fractional zeros. */
+@@ -555,6 +565,9 @@ ValidAltitude(PCWSTR Altitude)
+ static int
+ Attach(PCWSTR Filter, PCWSTR Volume, PCWSTR Instance, PCWSTR Altitude)
+ {
++    if (!PrepareFilterChange())
++        return 1;
++
+     WCHAR Created[INSTANCE_NAME_MAX_CHARS + 1];
+     FillMemory(Created, sizeof(Created), 0xff);
+     HRESULT hr = Altitude ? FilterAttachAtAltitude(Filter, Volume, Altitude, Instance, sizeof(Created), Created)
+@@ -668,11 +681,11 @@ int wmain(int argc, WCHAR *argv[])
+                 return List(Volumes);
+             break;
+         case IDS_USAGE_LOAD:
+-            if (argc == 3 && Value(argv[2]))
++            if (argc == 3 && Value(argv[2], FILTER_NAME_MAX_CHARS))
+                 return LoadFilter(argv[2]);
+             break;
+         case IDS_USAGE_UNLOAD:
+-            if (argc == 3 && Value(argv[2]))
++            if (argc == 3 && Value(argv[2], FILTER_NAME_MAX_CHARS))
+                 return UnloadFilter(argv[2]);
+             break;
+         case IDS_USAGE_INSTANCES:
+@@ -688,15 +701,15 @@ int wmain(int argc, WCHAR *argv[])
+             break;
+         case IDS_USAGE_ATTACH:
+         {
+-            if (argc < 4 || !Value(argv[2]) || !Value(argv[3]))
++            if (argc < 4 || !Value(argv[2], FILTER_NAME_MAX_CHARS) || !Value(argv[3], VOLUME_NAME_MAX_CHARS))
+                 break;
+-            if (argc == 5 && Value(argv[4]))
++            if (argc == 5 && Value(argv[4], INSTANCE_NAME_MAX_CHARS))
+                 return Attach(argv[2], argv[3], argv[4], NULL);
+             PCWSTR Instance = NULL, Altitude = NULL;
+             int i;
+             for (i = 4; i + 1 < argc && Value(argv[i + 1]); i += 2)
+             {
+-                if (!_wcsicmp(argv[i], L"-i") && !Instance)
++                if (!_wcsicmp(argv[i], L"-i") && !Instance && wcslen(argv[i + 1]) <= INSTANCE_NAME_MAX_CHARS)
+                     Instance = argv[i + 1];
+                 else if (!_wcsicmp(argv[i], L"-a") && !Altitude && ValidAltitude(argv[i + 1]))
+                     Altitude = argv[i + 1];
+@@ -708,8 +721,12 @@ int wmain(int argc, WCHAR *argv[])
+             break;
+         }
+         case IDS_USAGE_DETACH:
+-            if ((argc == 4 || (argc == 5 && Value(argv[4]))) && Value(argv[2]) && Value(argv[3]))
++            if ((argc == 4 || (argc == 5 && Value(argv[4], INSTANCE_NAME_MAX_CHARS))) &&
++                Value(argv[2], FILTER_NAME_MAX_CHARS) && Value(argv[3], VOLUME_NAME_MAX_CHARS))
+             {
++                if (!PrepareFilterChange())
++                    return 1;
++
+                 HRESULT hr = FilterDetach(argv[2], argv[3], argc == 5 ? argv[4] : NULL);
+                 return hr == S_OK ? 0 : ReportError(IDS_ERROR_DETACH, hr);
+             }

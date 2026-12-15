@@ -1,0 +1,31 @@
+diff --git a/drivers/filters/fltmgr/Misc.c b/drivers/filters/fltmgr/Misc.c
+index 070f654bfcf6668188f528f6a47551ba3fc890ee..165278bbb1778c9d0a55285b7051fe6b92d4123a 100644
+--- a/drivers/filters/fltmgr/Misc.c
++++ b/drivers/filters/fltmgr/Misc.c
+@@ -113,7 +113,7 @@ FltGetFileNameInformationUnsafe(
+     UNREFERENCED_PARAMETER(Instance);
+     UNREFERENCED_PARAMETER(NameOptions);
+     *FileNameInformation = NULL;
+-    return 0;
++    return STATUS_NOT_IMPLEMENTED;
+ }
+ 
+ NTSTATUS
+@@ -126,7 +126,7 @@ FltGetFileNameInformation(
+     UNREFERENCED_PARAMETER(CallbackData);
+     UNREFERENCED_PARAMETER(NameOptions);
+     *FileNameInformation = NULL;
+-    return 0;
++    return STATUS_NOT_IMPLEMENTED;
+ }
+ 
+ NTSTATUS
+@@ -147,7 +147,7 @@ FltGetDestinationFileNameInformation(
+     UNREFERENCED_PARAMETER(FileNameLength);
+     UNREFERENCED_PARAMETER(NameOptions);
+     *RetFileNameInformation = NULL;
+-    return 0;
++    return STATUS_NOT_IMPLEMENTED;
+ }
+ 
+ VOID

@@ -1,0 +1,345 @@
+diff --git a/base/applications/fltmc/fltmc.cpp b/base/applications/fltmc/fltmc.cpp
+index 90e3ad5258fb983132bb4036bd8bbb9ff7927d18..3676382f8396e2af873113a1d84a5ceb8bca5a98 100644
+--- a/base/applications/fltmc/fltmc.cpp
++++ b/base/applications/fltmc/fltmc.cpp
+@@ -12,6 +12,8 @@
+ #include <stdarg.h>
+ #include <windef.h>
+ #include <winbase.h>
++#include <wincon.h>
++#include <winnls.h>
+ #include <wchar.h>
+ #else
+ #include <Windows.h>
+@@ -23,33 +25,153 @@
+ 
+ EXTERN_C int wmain(int argc, WCHAR *argv[]);
+ 
+-void
+-LoadAndPrintString(ULONG MessageId, ...)
++/* One command per process. Keep the first output error through cursor cleanup. */
++static HRESULT OutputStatus = S_OK;
++static bool AttachmentSucceeded;
++
++static HRESULT
++WriteError()
+ {
+-    va_list args;
++    DWORD Error = GetLastError();
++    return HRESULT_FROM_WIN32(Error ? Error : ERROR_WRITE_FAULT);
++}
++
++/* Avoid the CRT text stream. Convert complete UTF-16 scalars and line
++ * endings in bounded blocks; redirected files and pipes get BOM-less UTF-8. */
++static HRESULT
++WriteText(DWORD Stream, PCWSTR Text)
++{
++    HANDLE Output = GetStdHandle(Stream);
++    if (!Output || Output == INVALID_HANDLE_VALUE)
++        return HRESULT_FROM_WIN32(ERROR_INVALID_HANDLE);
++    DWORD Mode;
++    BOOL Console = GetConsoleMode(Output, &Mode);
++    while (*Text)
++    {
++        WCHAR Block[512];
++        DWORD Count = 0, Written = 0;
++        while (*Text && Count + 1 < _countof(Block))
++        {
++            WCHAR Ch = *Text++;
++            if (Ch >= 0xd800 && Ch <= 0xdfff)
++            {
++                if (Ch >= 0xdc00 || *Text < 0xdc00 || *Text > 0xdfff)
++                    return HRESULT_FROM_WIN32(ERROR_NO_UNICODE_TRANSLATION);
++                Block[Count++] = Ch;
++                Ch = *Text++;
++            }
++            else if (Ch == L'\n')
++                Block[Count++] = L'\r';
++            else if (Ch == L'\r' && *Text == L'\n')
++            {
++                Block[Count++] = Ch;
++                Ch = *Text++;
++            }
++            Block[Count++] = Ch;
++        }
+ 
+-    CAtlStringW Message;
+-    if (Message.LoadStringW(MessageId))
++        if (Console)
++        {
++            if (!WriteConsoleW(Output, Block, Count, &Written, NULL))
++                return WriteError();
++        }
++        else
++        {
++            CHAR Bytes[3 * _countof(Block)];
++            int Size = WideCharToMultiByte(CP_UTF8, 0, Block, Count, Bytes, sizeof(Bytes), NULL, NULL);
++            if (!Size)
++                return WriteError();
++            Count = Size;
++            if (!WriteFile(Output, Bytes, Count, &Written, NULL))
++                return WriteError();
++        }
++        if (Written != Count)
++            return HRESULT_FROM_WIN32(ERROR_WRITE_FAULT);
++    }
++    return S_OK;
++}
++
++static HRESULT
++PrintV(PCWSTR Format, va_list Args)
++{
++    va_list Copy;
++    va_copy(Copy, Args);
++    int Length = _vscwprintf(Format, Copy);
++    va_end(Copy);
++    /* At most four counted fields (USHORT byte lengths) plus layout. */
++    if (Length <= 0 || Length > 4 * (0xffff / sizeof(WCHAR)) + 512)
++        return HRESULT_FROM_WIN32(ERROR_INVALID_DATA);
++
++    WCHAR Local[512];
++    PWSTR Text = Local;
++    if (Length >= _countof(Local))
++    {
++        Text = (PWSTR)HeapAlloc(GetProcessHeap(), 0, (Length + 1) * sizeof(WCHAR));
++        if (!Text)
++            return E_OUTOFMEMORY;
++    }
++    HRESULT hr = StringCchVPrintfW(Text, Length + 1, Format, Args);
++    if (SUCCEEDED(hr))
++        hr = wcslen(Text) == (size_t)Length ? WriteText(STD_OUTPUT_HANDLE, Text) : E_FAIL;
++    if (Text != Local)
++        HeapFree(GetProcessHeap(), 0, Text);
++    return hr;
++}
++
++static void
++Print(PCWSTR Format, ...)
++{
++    if (FAILED(OutputStatus))
++        return;
++    va_list Args;
++    va_start(Args, Format);
++    OutputStatus = PrintV(Format, Args);
++    va_end(Args);
++}
++
++static void
++LoadAndPrintString(ULONG MessageId, ...)
++{
++    if (FAILED(OutputStatus))
++        return;
++    WCHAR Format[512];
++    const auto *Image = ATL::AtlGetStringResourceImage(ATL::_AtlBaseModule.GetResourceInstance(), MessageId);
++    if (!Image || !Image->nLength || Image->nLength >= _countof(Format))
+     {
+-        va_start(args, MessageId);
+-        vwprintf(Message.GetBuffer(), args);
+-        va_end(args);
++        OutputStatus = HRESULT_FROM_WIN32(ERROR_RESOURCE_DATA_NOT_FOUND);
++        return;
+     }
++    CopyMemory(Format, Image->achString, Image->nLength * sizeof(WCHAR));
++    Format[Image->nLength] = UNICODE_NULL;
++    va_list Args;
++    va_start(Args, MessageId);
++    OutputStatus = PrintV(Format, Args);
++    va_end(Args);
+ }
+ 
+ void
+ PrintErrorText(_In_ ULONG ErrorCode)
+ {
+-    WCHAR Buffer[256];
++    if (FAILED(OutputStatus))
++        return;
++    WCHAR Buffer[512];
+     if (FormatMessageW(FORMAT_MESSAGE_FROM_SYSTEM | FORMAT_MESSAGE_IGNORE_INSERTS,
+                        0,
+                        HRESULT_FACILITY(ErrorCode) == FACILITY_WIN32 ? HRESULT_CODE(ErrorCode) : ErrorCode,
+                        0,
+                        Buffer,
+-                       256,
++                       _countof(Buffer),
+                        0))
+     {
+-        wprintf(L"%s\n", Buffer);
++        Print(L"%ls\n", Buffer);
++    }
++    else
++    {
++        /* Some FltLib HRESULTs have no system text. The localized message
++         * with the numeric code has already been printed. */
++        DWORD Error = GetLastError();
++        if (Error != ERROR_MR_MID_NOT_FOUND)
++            OutputStatus = HRESULT_FROM_WIN32(Error ? Error : ERROR_INVALID_DATA);
+     }
+ }
+ 
+@@ -176,7 +298,7 @@ PrintHeader(bool &Printed, UINT Id, PCWSTR Rule)
+     if (!Printed)
+     {
+         LoadAndPrintString(Id);
+-        wprintf(L"%ls\n", Rule);
++        Print(L"%ls\n", Rule);
+         Printed = true;
+     }
+ }
+@@ -195,8 +317,8 @@ PrintFilterInfo(PBYTE Row, DWORD Bytes, bool Standard, bool &Printed)
+             !Name.Read(Row, Bytes, Header, Header, Info->FilterNameLength))
+             return InvalidData;
+         PrintHeader(Printed, IDS_DISPLAY_FILTERS2, L"------------------------------  -------------  -----");
+-        wprintf(L"%-38.*ls %-10lu %-10lu\n", Name.Chars, Name.Text,
+-                Info->NumberOfInstances, Info->FrameID);
++        Print(L"%-38.*ls %-10lu %-10lu\n", Name.Chars, Name.Text,
++              Info->NumberOfInstances, Info->FrameID);
+         return S_OK;
+     }
+ 
+@@ -210,8 +332,9 @@ PrintFilterInfo(PBYTE Row, DWORD Bytes, bool Standard, bool &Printed)
+         if (!Name.Read(Row, Bytes, sizeof(*Info), Mini.FilterNameBufferOffset, Mini.FilterNameLength) ||
+             !Altitude.Read(Row, Bytes, sizeof(*Info), Mini.FilterAltitudeBufferOffset, Mini.FilterAltitudeLength))
+             return InvalidData;
+-        StringCchPrintfW(Count, _countof(Count), L"%lu", Mini.NumberOfInstances);
+-        StringCchPrintfW(Frame, _countof(Frame), L"%lu", Mini.FrameID);
++        OutputStatus = StringCchPrintfW(Count, _countof(Count), L"%lu", Mini.NumberOfInstances);
++        if (SUCCEEDED(OutputStatus))
++            OutputStatus = StringCchPrintfW(Frame, _countof(Frame), L"%lu", Mini.FrameID);
+     }
+     else if (Info->Flags & FLTFL_ASI_IS_LEGACYFILTER)
+     {
+@@ -224,8 +347,8 @@ PrintFilterInfo(PBYTE Row, DWORD Bytes, bool Standard, bool &Printed)
+     if (!Name.Chars)
+         return InvalidData;
+     PrintHeader(Printed, IDS_DISPLAY_FILTERS1, L"------------------------------  -------------  ------------  -----");
+-    wprintf(L"%-38.*ls %-10ls %-10.*ls %3ls\n", Name.Chars, Name.Text, Count,
+-            Altitude.Chars, Altitude.Text, Frame);
++    Print(L"%-38.*ls %-10ls %-10.*ls %3ls\n", Name.Chars, Name.Text, Count,
++          Altitude.Chars, Altitude.Text, Frame);
+     return S_OK;
+ }
+ 
+@@ -274,10 +397,7 @@ PrintVolumeInfo(_In_ PVOID Buffer)
+         break;
+     }
+ 
+-    wprintf(L"%-31s %-40s %-10s\n",
+-            DosName,
+-            VolName,
+-            FileSystem);
++    Print(L"%-31.*ls %-40ls %-10ls\n", (int)_countof(DosName), DosName, VolName, FileSystem);
+ }
+ 
+ struct INSTANCE_ROW
+@@ -316,7 +436,7 @@ PrintInstanceInfo(PBYTE Row, DWORD Bytes, bool Standard, bool &Printed)
+         {
+             if (!Names.ReadMini(Row, Bytes, sizeof(*Info), Info->Type.MiniFilter))
+                 return InvalidData;
+-            StringCchPrintfW(Frame, _countof(Frame), L"%lu", Info->Type.MiniFilter.FrameID);
++            OutputStatus = StringCchPrintfW(Frame, _countof(Frame), L"%lu", Info->Type.MiniFilter.FrameID);
+         }
+         else if (Info->Flags & FLTFL_IASI_IS_LEGACYFILTER)
+         {
+@@ -336,9 +456,9 @@ PrintInstanceInfo(PBYTE Row, DWORD Bytes, bool Standard, bool &Printed)
+     }
+     PrintHeader(Printed, IDS_DISPLAY_INSTANCES,
+                 L"--------------------  -------------------------------------  ------------  ----------------------  -----");
+-    wprintf(L"%-20.*ls  %-37.*ls  %-12.*ls  %-22.*ls  %5ls\n",
+-            Names.Filter.Chars, Names.Filter.Text, Names.Volume.Chars, Names.Volume.Text,
+-            Names.Altitude.Chars, Names.Altitude.Text, Names.Instance.Chars, Names.Instance.Text, Frame);
++    Print(L"%-20.*ls  %-37.*ls  %-12.*ls  %-22.*ls  %5ls\n",
++          Names.Filter.Chars, Names.Filter.Text, Names.Volume.Chars, Names.Volume.Text,
++          Names.Altitude.Chars, Names.Altitude.Text, Names.Instance.Chars, Names.Instance.Text, Frame);
+     return S_OK;
+ }
+ 
+@@ -367,10 +487,10 @@ VolumeEntry(PBYTE Row, DWORD Bytes, bool Standard, bool ListChildren, bool &Prin
+     {
+         PrintHeader(Printed, IDS_DISPLAY_VOLUMES,
+                     L"------------------------------  ---------------------------------------  ----------  --------");
+-        if (Standard)
++        if (!Standard)
++            Print(L"%-31ls %-40.*ls\n", L"", Name.Chars, Name.Text);
++        else if (SUCCEEDED(OutputStatus))
+             PrintVolumeInfo(Row);
+-        else
+-            wprintf(L"%-31ls %-40.*ls\n", L"", Name.Chars, Name.Text);
+     }
+     *End = Saved;
+     return hr;
+@@ -398,6 +518,8 @@ PrintEntries(VIEW View, PBYTE Row, DWORD Bytes, bool Standard, bool &Printed)
+             hr = VolumeEntry(Row, Span, Standard, View == AllInstances, Printed);
+         else
+             hr = PrintInstanceInfo(Row, Span, Standard, Printed);
++        if (FAILED(OutputStatus))
++            return OutputStatus;
+         if (hr != S_OK || !Next)
+             return hr;
+         Row += Next;
+@@ -530,6 +652,8 @@ List(VIEW View, PCWSTR Name = NULL)
+ {
+     bool Printed = false;
+     HRESULT hr = Enumerate(View, Name, Printed);
++    if (FAILED(OutputStatus))
++        return 1;
+     if (hr != S_OK)
+         return ReportError(View == Filters ? IDS_ERROR_FILTERS :
+                            View == Volumes ? IDS_ERROR_VOLUMES : IDS_ERROR_INSTANCES, hr);
+@@ -574,6 +698,7 @@ Attach(PCWSTR Filter, PCWSTR Volume, PCWSTR Instance, PCWSTR Altitude)
+                           : FilterAttach(Filter, Volume, Instance, sizeof(Created), Created);
+     if (hr != S_OK)
+         return ReportError(IDS_ERROR_ATTACH, hr);
++    AttachmentSucceeded = true;
+     /* Attach has no BytesReturned and must never be repeated for sizing. */
+     size_t i = 0;
+     while (i < _countof(Created) && Created[i])
+@@ -617,7 +742,7 @@ Usage(const COMMAND *Command)
+     if (Command)
+     {
+         LoadAndPrintString(Command->Description);
+-        wprintf(L"fltmc.exe %ls%ls\n\n", Command->Name, Command->Syntax);
++        Print(L"fltmc.exe %ls%ls\n\n", Command->Name, Command->Syntax);
+         return;
+     }
+ 
+@@ -626,7 +751,7 @@ Usage(const COMMAND *Command)
+     {
+         if (Commands[i].Description >= IDS_USAGE_INSTANCES)
+         {
+-            wprintf(L"               %-12ls", Commands[i].Name);
++            Print(L"               %-12ls", Commands[i].Name);
+             LoadAndPrintString(Commands[i].Description);
+         }
+     }
+@@ -638,9 +763,9 @@ HelpSwitch(PCWSTR Arg)
+     return !wcscmp(Arg, L"/?") || !wcscmp(Arg, L"-?");
+ }
+ 
+-int wmain(int argc, WCHAR *argv[])
++static int
++Run(int argc, WCHAR *argv[])
+ {
+-    wprintf(L"\n");
+     if (argc < 2)
+         return List(Filters);
+ 
+@@ -736,3 +861,19 @@ int wmain(int argc, WCHAR *argv[])
+     Usage(Command);
+     return 2;
+ }
++
++int wmain(int argc, WCHAR *argv[])
++{
++    OutputStatus = WriteText(STD_OUTPUT_HANDLE, L"\n");
++    int Result = SUCCEEDED(OutputStatus) ? Run(argc, argv) : 1;
++    if (SUCCEEDED(OutputStatus))
++        return Result;
++
++    /* Do not retry a command, even if its success message was lost. */
++    PCWSTR Reason = AttachmentSucceeded ? L"fltmc: Attachment succeeded, but output failed. Do not retry."
++                                        : L"fltmc: Output failed.";
++    WCHAR Error[128];
++    HRESULT hr = StringCchPrintfW(Error, _countof(Error), L"%ls (0x%08X)\n", Reason, (UINT)OutputStatus);
++    WriteText(STD_ERROR_HANDLE, SUCCEEDED(hr) ? Error : Reason);
++    return 1;
++}

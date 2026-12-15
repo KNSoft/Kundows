@@ -1,0 +1,1196 @@
+diff --git a/dll/win32/fltlib/management.c b/dll/win32/fltlib/management.c
+index 52ca13e9e9e845957cd1a6b5c85494716ee6876b..2b62f7fc4268a24fb36603abb0da438545e6e958 100644
+--- a/dll/win32/fltlib/management.c
++++ b/dll/win32/fltlib/management.c
+@@ -31,7 +31,22 @@
+ #include <fltmgr_shared.h>
+ #include "fltlib.h"
+ 
+-/* The manager binds either a search cursor or one registered filter to the
++static HRESULT
++FilterpOpenFixedManager(ACCESS_MASK Access, PHANDLE File)
++{
++    UNICODE_STRING Name = RTL_CONSTANT_STRING(L"\\FileSystem\\Filters\\FltMgr");
++    OBJECT_ATTRIBUTES Attributes;
++    IO_STATUS_BLOCK IoStatus;
++    NTSTATUS Status;
++
++    /* Do not open the volume, or a caller-controlled DOS alias of FltMgr. */
++    InitializeObjectAttributes(&Attributes, &Name, OBJ_CASE_INSENSITIVE, NULL, NULL);
++    Status = NtOpenFile(File, Access | SYNCHRONIZE, &Attributes, &IoStatus,
++                        FILE_SHARE_READ | FILE_SHARE_WRITE, FILE_SYNCHRONOUS_IO_NONALERT);
++    return NT_SUCCESS(Status) ? S_OK : NtStatusToHResult(Status);
++}
++
++/* The manager binds a search cursor, named filter or named instance to the
+  * file object. The caller owns the handle only after a successful bind. */
+ static HRESULT
+ FilterpOpenManagement(PFLT_CTL_OPEN Request, DWORD Size, PDWORD BytesReturned, PHANDLE Result)
+@@ -40,19 +55,12 @@ FilterpOpenManagement(PFLT_CTL_OPEN Request, DWORD Size, PDWORD BytesReturned, P
+     HANDLE File;
+     HRESULT hr;
+ 
+-    if (Request->Type == FLT_CTL_FILTER_INSTANCE_SEARCH || Request->Type == FLT_CTL_VOLUME_INSTANCE_SEARCH)
++    if (Request->Type == FLT_CTL_FILTER_INSTANCE_SEARCH || Request->Type == FLT_CTL_VOLUME_INSTANCE_SEARCH ||
++        Request->Type == FLT_CTL_NAMED_INSTANCE)
+     {
+-        UNICODE_STRING Name = RTL_CONSTANT_STRING(L"\\FileSystem\\Filters\\FltMgr");
+-        OBJECT_ATTRIBUTES Attributes;
+-        IO_STATUS_BLOCK IoStatus;
+-        NTSTATUS Status;
+-
+-        /* Open the management DO, never a caller-controlled DOS alias. */
+-        InitializeObjectAttributes(&Attributes, &Name, OBJ_CASE_INSENSITIVE, NULL, NULL);
+-        Status = NtOpenFile(&File, FILE_READ_DATA | SYNCHRONIZE, &Attributes, &IoStatus,
+-                            FILE_SHARE_READ | FILE_SHARE_WRITE, FILE_SYNCHRONOUS_IO_NONALERT);
+-        if (!NT_SUCCESS(Status))
+-            return NtStatusToHResult(Status);
++        hr = FilterpOpenFixedManager(FILE_READ_DATA, &File);
++        if (FAILED(hr))
++            return hr;
+     }
+     else
+     {
+@@ -220,23 +228,55 @@ FilterpBoundName(LPCWSTR Name, SIZE_T Limit)
+     return Chars;
+ }
+ 
++#define INSTANCE_TARGET_MAX_CHARS (FILTER_NAME_MAX_CHARS + FLT_CTL_VOLUME_NAME_MAX_CHARS + INSTANCE_NAME_MAX_CHARS)
++
++static HRESULT
++FilterpPackInstanceTarget(PFLT_CTL_INSTANCE_CHANGE Target, PWCHAR Next, LPCWSTR FilterName,
++                          LPCWSTR VolumeName, LPCWSTR InstanceName, HRESULT EmptyInstance,
++                          PDWORD NamesSize)
++{
++    SIZE_T FilterChars, VolumeChars, InstanceChars;
++
++    if (!FilterName || !VolumeName)
++        return E_INVALIDARG;
++    FilterChars = FilterpBoundName(FilterName, FILTER_NAME_MAX_CHARS);
++    VolumeChars = FilterpBoundName(VolumeName, FLT_CTL_VOLUME_NAME_MAX_CHARS);
++    InstanceChars = FilterpBoundName(InstanceName, INSTANCE_NAME_MAX_CHARS);
++    if (!FilterChars || FilterChars > FILTER_NAME_MAX_CHARS || !VolumeChars ||
++        InstanceChars > INSTANCE_NAME_MAX_CHARS)
++        return E_INVALIDARG;
++    if (VolumeChars > FLT_CTL_VOLUME_NAME_MAX_CHARS)
++        return HRESULT_FROM_WIN32(ERROR_NOT_SUPPORTED);
++    if (InstanceName && !InstanceChars)
++        return EmptyInstance;
++
++    Target->Version = FLT_CTL_INSTANCE_CHANGE_VERSION;
++    Target->FilterNameLength = (USHORT)(FilterChars * sizeof(WCHAR));
++    Target->VolumeNameLength = (USHORT)(VolumeChars * sizeof(WCHAR));
++    Target->InstanceNameLength = (USHORT)(InstanceChars * sizeof(WCHAR));
++    CopyMemory(Next, FilterName, Target->FilterNameLength);
++    Next += FilterChars;
++    CopyMemory(Next, VolumeName, Target->VolumeNameLength);
++    Next += VolumeChars;
++    if (InstanceChars)
++        CopyMemory(Next, InstanceName, Target->InstanceNameLength);
++    *NamesSize = Target->FilterNameLength + Target->VolumeNameLength + Target->InstanceNameLength;
++    return S_OK;
++}
++
+ static HRESULT
+ FilterpChangeInstance(ULONG Code, LPCWSTR FilterName, LPCWSTR VolumeName,
+-                      LPCWSTR InstanceName, DWORD Capacity, LPWSTR CreatedName)
++                      LPCWSTR Altitude, LPCWSTR InstanceName, DWORD Capacity, LPWSTR CreatedName)
+ {
+     struct
+     {
+         FLT_CTL_INSTANCE_CHANGE Header;
+-        WCHAR Names[FILTER_NAME_MAX_CHARS + FLT_CTL_VOLUME_NAME_MAX_CHARS + INSTANCE_NAME_MAX_CHARS];
+-    } Request;
+-    UNICODE_STRING ManagerName = RTL_CONSTANT_STRING(L"\\FileSystem\\Filters\\FltMgr");
+-    OBJECT_ATTRIBUTES Attributes;
+-    IO_STATUS_BLOCK IoStatus;
+-    SIZE_T FilterChars, VolumeChars, InstanceChars;
+-    WCHAR *Next;
+-    DWORD InputSize, OutputSize = 0, Returned;
++        WCHAR Names[INSTANCE_TARGET_MAX_CHARS];
++    } Target;
++    PFLT_CTL_INSTANCE_ALTITUDE Extended = NULL;
++    PVOID Input = &Target;
++    DWORD NamesSize, InputSize, OutputSize = 0, Returned;
+     HANDLE File;
+-    NTSTATUS Status;
+     HRESULT hr;
+ 
+     if (!FilterName || !VolumeName)
+@@ -249,43 +289,38 @@ FilterpChangeInstance(ULONG Code, LPCWSTR FilterName, LPCWSTR VolumeName,
+             return HRESULT_FROM_WIN32(ERROR_INSUFFICIENT_BUFFER);
+         OutputSize = FLT_CTL_CREATED_NAME_BYTES;
+     }
++    hr = FilterpPackInstanceTarget(&Target.Header, Target.Names, FilterName, VolumeName, InstanceName,
++                                   Code == IOCTL_FILTER_ATTATCH ? HRESULT_FROM_WIN32(ERROR_FILE_NOT_FOUND) :
++                                   Code == IOCTL_FILTER_DETATCH ? ERROR_FLT_INSTANCE_NOT_FOUND : E_INVALIDARG,
++                                   &NamesSize);
++    if (FAILED(hr))
++        return hr;
++    InputSize = (DWORD)sizeof(Target.Header) + NamesSize;
++    if (Code == IOCTL_FILTER_ATTACH_ALTITUDE)
++    {
++        SIZE_T Chars = FilterpBoundName(Altitude, MAXUSHORT / sizeof(WCHAR));
++        if (!Chars || Chars > MAXUSHORT / sizeof(WCHAR))
++            return E_INVALIDARG;
++        InputSize = (DWORD)(sizeof(*Extended) + NamesSize + Chars * sizeof(WCHAR));
++        Extended = HeapAlloc(GetProcessHeap(), 0, InputSize);
++        if (!Extended)
++            return E_OUTOFMEMORY;
++        Extended->Target = Target.Header;
++        Extended->AltitudeLength = (USHORT)(Chars * sizeof(WCHAR));
++        CopyMemory(Extended + 1, Target.Names, NamesSize);
++        CopyMemory((PUCHAR)(Extended + 1) + NamesSize, Altitude, Extended->AltitudeLength);
++        Input = Extended;
++    }
+ 
+-    FilterChars = FilterpBoundName(FilterName, FILTER_NAME_MAX_CHARS);
+-    VolumeChars = FilterpBoundName(VolumeName, FLT_CTL_VOLUME_NAME_MAX_CHARS);
+-    InstanceChars = FilterpBoundName(InstanceName, INSTANCE_NAME_MAX_CHARS);
+-    if (!FilterChars || FilterChars > FILTER_NAME_MAX_CHARS || !VolumeChars ||
+-        InstanceChars > INSTANCE_NAME_MAX_CHARS)
+-        return E_INVALIDARG;
+-    if (VolumeChars > FLT_CTL_VOLUME_NAME_MAX_CHARS)
+-        return HRESULT_FROM_WIN32(ERROR_NOT_SUPPORTED);
+-    if (InstanceName && !InstanceChars)
+-        return Code == IOCTL_FILTER_ATTATCH ? HRESULT_FROM_WIN32(ERROR_FILE_NOT_FOUND) :
+-                                             ERROR_FLT_INSTANCE_NOT_FOUND;
+-
+-    Request.Header.Version = FLT_CTL_INSTANCE_CHANGE_VERSION;
+-    Request.Header.FilterNameLength = (USHORT)(FilterChars * sizeof(WCHAR));
+-    Request.Header.VolumeNameLength = (USHORT)(VolumeChars * sizeof(WCHAR));
+-    Request.Header.InstanceNameLength = (USHORT)(InstanceChars * sizeof(WCHAR));
+-    Next = Request.Names;
+-    CopyMemory(Next, FilterName, Request.Header.FilterNameLength);
+-    Next += FilterChars;
+-    CopyMemory(Next, VolumeName, Request.Header.VolumeNameLength);
+-    Next += VolumeChars;
+-    if (InstanceChars)
+-        CopyMemory(Next, InstanceName, Request.Header.InstanceNameLength);
+-    InputSize = (DWORD)sizeof(Request.Header) + Request.Header.FilterNameLength +
+-                Request.Header.VolumeNameLength + Request.Header.InstanceNameLength;
+-
+-    /* Open the same management device as the other APIs, by its fixed NT
+-     * name so no DOS alias can redirect this write open to a volume. No
+-     * query CCB and no privilege adjustment. This handle is synchronous. */
+-    InitializeObjectAttributes(&Attributes, &ManagerName, OBJ_CASE_INSENSITIVE, NULL, NULL);
+-    Status = NtOpenFile(&File, FILE_WRITE_DATA | SYNCHRONIZE, &Attributes, &IoStatus,
+-                        FILE_SHARE_READ | FILE_SHARE_WRITE, FILE_SYNCHRONOUS_IO_NONALERT);
+-    if (!NT_SUCCESS(Status))
+-        return NtStatusToHResult(Status);
+-    hr = FilterpManagementControl(File, Code, &Request, InputSize, CreatedName, OutputSize, &Returned);
+-    CloseHandle(File);
++    /* No query CCB and no privilege adjustment. */
++    hr = FilterpOpenFixedManager(FILE_WRITE_DATA, &File);
++    if (SUCCEEDED(hr))
++    {
++        hr = FilterpManagementControl(File, Code, Input, InputSize, CreatedName, OutputSize, &Returned);
++        CloseHandle(File);
++    }
++    if (Extended)
++        HeapFree(GetProcessHeap(), 0, Extended);
+     if (hr == S_OK && (OutputSize ? (Returned < sizeof(WCHAR) || Returned > OutputSize ||
+                                    Returned % sizeof(WCHAR)) : Returned != 0))
+         return HRESULT_FROM_WIN32(ERROR_INVALID_DATA);
+@@ -299,14 +334,28 @@ FilterAttach(_In_ LPCWSTR FilterName,
+              _In_opt_ DWORD CreatedNameLength,
+              _Out_writes_bytes_opt_(CreatedNameLength) LPWSTR CreatedName)
+ {
+-    return FilterpChangeInstance(IOCTL_FILTER_ATTATCH, FilterName, VolumeName,
++    return FilterpChangeInstance(IOCTL_FILTER_ATTATCH, FilterName, VolumeName, NULL,
++                                 InstanceName, CreatedNameLength, CreatedName);
++}
++
++HRESULT WINAPI
++FilterAttachAtAltitude(_In_ LPCWSTR FilterName,
++                       _In_ LPCWSTR VolumeName,
++                       _In_ LPCWSTR Altitude,
++                       _In_opt_ LPCWSTR InstanceName,
++                       _In_opt_ DWORD CreatedNameLength,
++                       _Out_writes_bytes_opt_(CreatedNameLength) LPWSTR CreatedName)
++{
++    if (!Altitude)
++        return E_INVALIDARG;
++    return FilterpChangeInstance(IOCTL_FILTER_ATTACH_ALTITUDE, FilterName, VolumeName, Altitude,
+                                  InstanceName, CreatedNameLength, CreatedName);
+ }
+ 
+ HRESULT WINAPI
+ FilterDetach(_In_ LPCWSTR FilterName, _In_ LPCWSTR VolumeName, _In_opt_ LPCWSTR InstanceName)
+ {
+-    return FilterpChangeInstance(IOCTL_FILTER_DETATCH, FilterName, VolumeName, InstanceName, 0, NULL);
++    return FilterpChangeInstance(IOCTL_FILTER_DETATCH, FilterName, VolumeName, NULL, InstanceName, 0, NULL);
+ }
+ 
+ static HRESULT
+@@ -323,6 +372,47 @@ FilterpReadInstance(ULONG Type, HANDLE File, ULONG Code, INSTANCE_INFORMATION_CL
+     return FilterpManagementControl(File, Code, &Request, sizeof(Request), Buffer, Size, Bytes);
+ }
+ 
++HRESULT WINAPI
++FilterInstanceCreate(_In_ LPCWSTR FilterName, _In_ LPCWSTR VolumeName, _In_opt_ LPCWSTR InstanceName,
++                     _Outptr_ HFILTER_INSTANCE *Instance)
++{
++    struct
++    {
++        FLT_CTL_OPEN Open;
++        FLT_CTL_INSTANCE_CHANGE Target;
++        WCHAR Names[INSTANCE_TARGET_MAX_CHARS];
++    } Bind;
++    DWORD NamesSize, Transferred;
++    HRESULT hr;
++
++    if (!Instance)
++        return E_INVALIDARG;
++    *Instance = INVALID_HANDLE_VALUE;
++    Bind.Open.Type = FLT_CTL_NAMED_INSTANCE;
++    Bind.Open.DataOffset = sizeof(Bind.Open);
++    hr = FilterpPackInstanceTarget(&Bind.Target, Bind.Names, FilterName, VolumeName, InstanceName,
++                                   ERROR_FLT_INSTANCE_NOT_FOUND, &NamesSize);
++    if (FAILED(hr))
++        return hr;
++    return FilterpOpenManagement(&Bind.Open, (DWORD)(sizeof(Bind.Open) + sizeof(Bind.Target)) + NamesSize,
++                                 &Transferred, Instance);
++}
++
++HRESULT WINAPI
++FilterInstanceGetInformation(_In_ HFILTER_INSTANCE Instance, _In_ INSTANCE_INFORMATION_CLASS Class,
++                             _Out_writes_bytes_to_(Size, *Bytes) LPVOID Buffer,
++                             _In_ DWORD Size, _Out_ LPDWORD Bytes)
++{
++    return FilterpReadInstance(FLT_CTL_NAMED_INSTANCE, Instance, IOCTL_FILTER_GET_INSTANCE_INFO,
++                               Class, Buffer, Size, Bytes);
++}
++
++HRESULT WINAPI
++FilterInstanceClose(_In_ HFILTER_INSTANCE Instance)
++{
++    return CloseHandle(Instance) ? S_OK : HRESULT_FROM_WIN32(GetLastError());
++}
++
+ static HRESULT
+ FilterpInstanceFindFirst(ULONG Type, LPCWSTR Name, INSTANCE_INFORMATION_CLASS Class,
+                         LPVOID Buffer, DWORD Size, LPDWORD Bytes, LPHANDLE Find)
+diff --git a/dll/win32/fltlib/stubs.c b/dll/win32/fltlib/stubs.c
+index c1832ae7c60d410348e082b3981d48da6a626565..7ccad312bd11effe6101b9f6cd72d8fa35bcd4d9 100644
+--- a/dll/win32/fltlib/stubs.c
++++ b/dll/win32/fltlib/stubs.c
+@@ -1,71 +1,11 @@
+ /*
+-* PROJECT:         Filesystem Filter Manager library
+-* LICENSE:         GPL - See COPYING in the top level directory
+-* FILE:            dll/win32/fltlib/stubs.c
+-* PURPOSE:
+-* PROGRAMMERS:     Ged Murphy (ged.murphy@reactos.org)
+-*/
++ * PROJECT:         Filesystem Filter Manager library
++ * LICENSE:         GPL - See COPYING in the top level directory
++ * FILE:            dll/win32/fltlib/stubs.c
++ * PURPOSE:         Reserved for unimplemented public entries.
++ * PROGRAMMERS:     Ged Murphy (gedmurphy@reactos.org)
++ */
+ 
+-#include <stdarg.h>
+ #include <windef.h>
+ #include <winbase.h>
+ #include <fltuser.h>
+-
+-_Must_inspect_result_
+-HRESULT
+-WINAPI
+-FilterInstanceCreate(_In_ LPCWSTR lpFilterName,
+-                     _In_ LPCWSTR lpVolumeName,
+-                     _In_opt_ LPCWSTR lpInstanceName,
+-                     _Outptr_ HFILTER_INSTANCE *hInstance)
+-{
+-    UNREFERENCED_PARAMETER(lpFilterName);
+-    UNREFERENCED_PARAMETER(lpVolumeName);
+-    UNREFERENCED_PARAMETER(lpInstanceName);
+-    UNREFERENCED_PARAMETER(hInstance);
+-    return E_NOTIMPL;
+-}
+-
+-HRESULT
+-WINAPI
+-FilterInstanceClose(_In_ HFILTER_INSTANCE hInstance)
+-{
+-    UNREFERENCED_PARAMETER(hInstance);
+-    return E_NOTIMPL;
+-}
+-
+-_Must_inspect_result_
+-HRESULT
+-WINAPI
+-FilterAttachAtAltitude(_In_ LPCWSTR lpFilterName,
+-                       _In_ LPCWSTR lpVolumeName,
+-                       _In_ LPCWSTR lpAltitude,
+-                       _In_opt_ LPCWSTR lpInstanceName,
+-                       _In_opt_ DWORD dwCreatedInstanceNameLength,
+-                       _Out_writes_bytes_opt_(dwCreatedInstanceNameLength) LPWSTR lpCreatedInstanceName)
+-{
+-    UNREFERENCED_PARAMETER(lpFilterName);
+-    UNREFERENCED_PARAMETER(lpVolumeName);
+-    UNREFERENCED_PARAMETER(lpAltitude);
+-    UNREFERENCED_PARAMETER(lpInstanceName);
+-    UNREFERENCED_PARAMETER(dwCreatedInstanceNameLength);
+-    UNREFERENCED_PARAMETER(lpCreatedInstanceName);
+-    return E_NOTIMPL;
+-}
+-
+-_Must_inspect_result_
+-HRESULT
+-WINAPI
+-FilterInstanceGetInformation(_In_ HFILTER_INSTANCE hInstance,
+-                             _In_ INSTANCE_INFORMATION_CLASS dwInformationClass,
+-                             _Out_writes_bytes_to_(dwBufferSize, *lpBytesReturned) LPVOID lpBuffer,
+-                             _In_ DWORD dwBufferSize,
+-                             _Out_ LPDWORD lpBytesReturned)
+-{
+-    UNREFERENCED_PARAMETER(hInstance);
+-    UNREFERENCED_PARAMETER(dwInformationClass);
+-    UNREFERENCED_PARAMETER(lpBuffer);
+-    UNREFERENCED_PARAMETER(dwBufferSize);
+-    UNREFERENCED_PARAMETER(lpBytesReturned);
+-    return E_NOTIMPL;
+-}
+diff --git a/drivers/filters/fltmgr/DiskLifecycle.c b/drivers/filters/fltmgr/DiskLifecycle.c
+index 944f2481ae43eb1bb5133b96bfa35c0261f66e82..dac1e6b62be7ef11472d279fd8c35762cf5e29f8 100644
+--- a/drivers/filters/fltmgr/DiskLifecycle.c
++++ b/drivers/filters/fltmgr/DiskLifecycle.c
+@@ -1,5 +1,5 @@
+ /*
+- * One-frame, single-definition FAT disk instance lifecycle.
++ * One-frame FAT disk instance lifecycle (single configured definition).
+  * Copyright (c) 2026 Kundows contributors
+  * SPDX-License-Identifier: MIT
+  *
+@@ -32,6 +32,10 @@
+ 
+ extern DRIVER_DATA DriverData;
+ static ULONGLONG LastStartId;
++static ULONGLONG LastInstanceQueryId;
++/* Same owner and lifetime as DiskSlot, including setup and teardown. This
++ * allows global override-name reservation even after a parent is unlisted. */
++static LIST_ENTRY DiskNameSlots = {&DiskNameSlots, &DiskNameSlots};
+ 
+ enum { DiskIdle, DiskArmed, DiskPublishing, DiskPublished, DiskClosed };
+ 
+@@ -124,6 +128,14 @@ NotifyQuery(PFLT_INSTANCE I)
+     return I->Filter->InstanceQueryTeardown(&Objects, 0);
+ }
+ 
++/* FilterListLock exclusive; undo both links before dropping the owner ref. */
++static VOID
++RemoveDiskSlot(PFLT_INSTANCE I)
++{
++    RemoveEntryList(&I->DiskSlot);
++    RemoveEntryList(&I->DiskNameLink);
++}
++
+ /* The caller has closed membership and holds its reference. No list, VPB
+  * or FAT lock crosses either phase. Query and call execution can finish here;
+  * no wait on a retained CBD, selected request or lower terminal before Start. */
+@@ -153,7 +165,7 @@ CompleteTeardown(PFLT_INSTANCE I, FLT_INSTANCE_TEARDOWN_FLAGS Reason)
+     if (I->Filter->InstanceTeardownComplete)
+         I->Filter->InstanceTeardownComplete(&Objects, Reason);
+     LockLifecycle();
+-    RemoveEntryList(&I->DiskSlot);
++    RemoveDiskSlot(I);
+     UnlockLifecycle();
+     FltpReleaseDiskInstance(I);
+ }
+@@ -175,6 +187,87 @@ MarkInstanceDeleting(PFLT_INSTANCE I)
+     KeReleaseSpinLock(&I->ContextLock, Irql);
+ }
+ 
++static LONG
++CompareDigits(PCUNICODE_STRING Left, PCUNICODE_STRING Right)
++{
++    ULONG i, Count = min(Left->Length, Right->Length) / sizeof(WCHAR);
++    for (i = 0; i < Count; ++i)
++        if (Left->Buffer[i] != Right->Buffer[i])
++            return (LONG)Left->Buffer[i] - Right->Buffer[i];
++    return (LONG)Left->Length - Right->Length;
++}
++
++static LONG
++CompareInstanceAltitude(PCUNICODE_STRING Integer, PCUNICODE_STRING Fraction, PFLT_INSTANCE Other)
++{
++    LONG Order = (LONG)Integer->Length - Other->AltitudeInteger.Length;
++    if (!Order) Order = CompareDigits(Integer, &Other->AltitudeInteger);
++    if (!Order) Order = CompareDigits(Fraction, &Other->AltitudeFraction);
++    return Order;
++}
++
++/* Keep original spelling for information queries. Compare only significant
++ * digits: no fixed precision, conversion to integers, or load-order fallback. */
++static BOOLEAN
++SplitInstanceAltitude(PCUNICODE_STRING Altitude, PUNICODE_STRING Integer, PUNICODE_STRING Fraction)
++{
++    ULONG Count, Dot, First = 0, Last, i;
++    PCWSTR Digits;
++
++    if (!Altitude || !Altitude->Buffer || !Altitude->Length ||
++        Altitude->Length > Altitude->MaximumLength || Altitude->Length % sizeof(WCHAR))
++        return FALSE;
++    Digits = Altitude->Buffer;
++    Dot = Count = Altitude->Length / sizeof(WCHAR);
++    for (i = 0; i < Count; ++i)
++    {
++        if (Digits[i] == L'.' && Dot == Count)
++            Dot = i;
++        else if (Digits[i] < L'0' || Digits[i] > L'9')
++            return FALSE;
++    }
++    if (Count == 1 && Dot == 0) return FALSE;
++    while (First < Dot && Digits[First] == L'0') ++First;
++    Integer->Buffer = Altitude->Buffer + First;
++    Integer->Length = Integer->MaximumLength = (USHORT)((Dot - First) * sizeof(WCHAR));
++    First = Dot == Count ? Count : Dot + 1;
++    Last = Count;
++    while (Last > First && Digits[Last - 1] == L'0') --Last;
++    Fraction->Buffer = Altitude->Buffer + First;
++    Fraction->Length = Fraction->MaximumLength = (USHORT)((Last - First) * sizeof(WCHAR));
++    return TRUE;
++}
++
++static BOOLEAN
++ValidOverrideName(PCUNICODE_STRING Name)
++{
++    ULONG i;
++    if (!Name->Buffer || !Name->Length || Name->Length > Name->MaximumLength ||
++        Name->Length > INSTANCE_NAME_MAX_BYTES || Name->Length % sizeof(WCHAR))
++        return FALSE;
++    for (i = 0; i < Name->Length / sizeof(WCHAR); ++i)
++        if (!Name->Buffer[i] || Name->Buffer[i] == L'\\') return FALSE;
++    return TRUE;
++}
++
++static VOID
++MakeInstanceName(PFLT_FILTER F, PCUNICODE_STRING Altitude, PWCHAR Buffer, PUNICODE_STRING Name)
++{
++    ULONG Chars = min(F->Name.Length / sizeof(WCHAR), INSTANCE_NAME_MAX_CHARS);
++
++    RtlCopyMemory(Buffer, F->Name.Buffer, Chars * sizeof(WCHAR));
++    if (Chars < INSTANCE_NAME_MAX_CHARS)
++    {
++        ULONG Tail;
++        Buffer[Chars++] = L'@';
++        Tail = min(Altitude->Length / sizeof(WCHAR), INSTANCE_NAME_MAX_CHARS - Chars);
++        RtlCopyMemory(Buffer + Chars, Altitude->Buffer, Tail * sizeof(WCHAR));
++        Chars += Tail;
++    }
++    Name->Buffer = Buffer;
++    Name->Length = Name->MaximumLength = (USHORT)(Chars * sizeof(WCHAR));
++}
++
+ /* Called under LockLifecycle. The unlink winner alone owns both teardown
+  * phases and the transferred membership ref. DiskSlot is not membership. */
+ static VOID
+@@ -190,7 +283,7 @@ ChangeMembership(PFLT_INSTANCE I, BOOLEAN Publish)
+         for (Link = V->rList.Flink; Link != &V->rList; Link = Link->Flink)
+         {
+             PFLT_INSTANCE Other = CONTAINING_RECORD(Link, FLT_INSTANCE, Base.PrimaryLink);
+-            if (FltpCompareDiskAltitudes(I->Filter, Other->Filter) > 0) break;
++            if (CompareInstanceAltitude(&I->AltitudeInteger, &I->AltitudeFraction, Other) > 0) break;
+         }
+         InsertTailList(Link, &I->Base.PrimaryLink);
+         InsertTailList(&F->rList, &I->FilterLink);
+@@ -211,39 +304,93 @@ ChangeMembership(PFLT_INSTANCE I, BOOLEAN Publish)
+ }
+ 
+ static NTSTATUS
+-AttachOne(PFLT_FILTER F, PFLT_VOLUME V, PCUNICODE_STRING Name,
+-          FLT_INSTANCE_SETUP_FLAGS Flags, PFLT_INSTANCE *Result)
++AttachInstance(PFLT_FILTER F, PFLT_VOLUME V, PCUNICODE_STRING Name,
++               PCUNICODE_STRING Altitude, BOOLEAN GenerateName,
++               FLT_INSTANCE_SETUP_FLAGS Flags, PFLT_INSTANCE *Result)
+ {
++    UNICODE_STRING Integer, Fraction, Generated;
++    WCHAR NameBuffer[INSTANCE_NAME_MAX_CHARS];
++    PCUNICODE_STRING SelectedName = &F->DiskInstanceName;
+     PFLT_INSTANCE I, Other;
+     PLIST_ENTRY Link;
+     FLT_INSTANCE_TEARDOWN_FLAGS Reason = 0;
+     NTSTATUS Status;
+ 
++    if (Altitude && (!SplitInstanceAltitude(Altitude, &Integer, &Fraction) ||
++                     (Name && !ValidOverrideName(Name))))
++        return STATUS_INVALID_PARAMETER;
++
+     LockLifecycle();
+     if (FlagOn(F->Base.Flags, FLT_OBFL_DRAINING) || VolumeLeaving(V))
+         Status = STATUS_FLT_DELETING_OBJECT;
+-    else if (F->Frame != V->Frame || !F->DiskInstanceName.Buffer || !LifecycleOnly(F))
++    else if (F->Frame != V->Frame || !F->DiskInstanceName.Buffer || !LifecycleOnly(F) ||
++             (Altitude && (!V->DeviceObject || V->FileSystemType != FLT_FSTYPE_FAT)))
+         Status = STATUS_NOT_SUPPORTED;
+     else if (!(F->Flags & FLTFL_FILTERING_INITIATED))
+         Status = STATUS_FLT_FILTER_NOT_READY;
+-    else if (Name && !RtlEqualUnicodeString(Name, &F->DiskInstanceName, TRUE))
++    else if (!Altitude && Name && !RtlEqualUnicodeString(Name, SelectedName, TRUE))
+         Status = STATUS_OBJECT_NAME_NOT_FOUND;
+     else if (Flags & F->DiskInstanceFlags & (FLTFL_INSTANCE_SETUP_MANUAL_ATTACHMENT |
+                                              FLTFL_INSTANCE_SETUP_AUTOMATIC_ATTACHMENT))
+         Status = STATUS_FLT_DO_NOT_ATTACH;
+     else
+         Status = STATUS_SUCCESS;
+-    for (Link = V->DiskSlots.Flink; NT_SUCCESS(Status) && Link != &V->DiskSlots; Link = Link->Flink)
++    if (!NT_SUCCESS(Status)) goto Unlock;
++
++    if (Altitude)
++    {
++        if (Name)
++            SelectedName = Name;
++        else if (GenerateName)
++        {
++            MakeInstanceName(F, Altitude, NameBuffer, &Generated);
++            SelectedName = &Generated;
++        }
++        if (!ValidOverrideName(SelectedName))
++        {
++            Status = STATUS_NOT_SUPPORTED;
++            goto Unlock;
++        }
++        /* Full-information offsets are USHORTs. Do not publish a tuple that
++         * the supported information classes cannot represent. */
++        if (sizeof(INSTANCE_FULL_INFORMATION) + SelectedName->Length + Altitude->Length +
++            V->DeviceName.Length > MAXUSHORT)
++        {
++            Status = STATUS_INTEGER_OVERFLOW;
++            goto Unlock;
++        }
++    }
++    else
++    {
++        Integer = F->AltitudeInteger;
++        Fraction = F->AltitudeFraction;
++    }
++
++    for (Link = V->DiskSlots.Flink; Link != &V->DiskSlots; Link = Link->Flink)
+     {
+         Other = CONTAINING_RECORD(Link, FLT_INSTANCE, DiskSlot);
+-        if (RtlEqualUnicodeString(&Other->Name, &F->DiskInstanceName, TRUE))
++        if (RtlEqualUnicodeString(&Other->Name, SelectedName, TRUE))
+             Status = STATUS_FLT_INSTANCE_NAME_COLLISION;
+-        else if (!FltpCompareDiskAltitudes(F, Other->Filter))
+-            Status = STATUS_OBJECT_NAME_COLLISION;
++        else if (!CompareInstanceAltitude(&Integer, &Fraction, Other))
++            Status = Altitude ? STATUS_FLT_INSTANCE_ALTITUDE_COLLISION : STATUS_OBJECT_NAME_COLLISION;
++        if (!NT_SUCCESS(Status)) goto Unlock;
++    }
++    /* Overrides reserve a system-wide name. Preserve 080's configured-name
++     * reuse on different volumes when neither instance is an override. */
++    for (Link = DiskNameSlots.Flink; Link != &DiskNameSlots; Link = Link->Flink)
++    {
++        Other = CONTAINING_RECORD(Link, FLT_INSTANCE, DiskNameLink);
++        if (Other->Volume != V && (Altitude || Other->AltitudeOverride) &&
++            RtlEqualUnicodeString(&Other->Name, SelectedName, TRUE))
++        {
++            Status = STATUS_FLT_INSTANCE_NAME_COLLISION;
++            goto Unlock;
++        }
+     }
+     if (NT_SUCCESS(Status))
+     {
+-        I = ExAllocatePoolWithTag(NonPagedPool, sizeof(*I), TAG_INSTANCE);
++        SIZE_T Extra = Altitude ? SelectedName->Length + Altitude->Length : 0;
++        I = ExAllocatePoolWithTag(NonPagedPool, sizeof(*I) + Extra, TAG_INSTANCE);
+         if (!I)
+             Status = STATUS_INSUFFICIENT_RESOURCES;
+         else
+@@ -268,14 +415,30 @@ AttachOne(PFLT_FILTER F, PFLT_VOLUME V, PCUNICODE_STRING Name,
+                 I->Flags = INSFL_INITING;
+                 I->Filter = F;
+                 I->Volume = V;
+-                I->Name = F->DiskInstanceName;
++                I->Name = *SelectedName;
+                 I->Altitude = F->DefaultAltitude;
++                I->AltitudeInteger = Integer;
++                I->AltitudeFraction = Fraction;
++                if (Altitude)
++                {
++                    I->AltitudeOverride = TRUE;
++                    I->Name.Buffer = (PWCHAR)(I + 1);
++                    I->Name.MaximumLength = I->Name.Length;
++                    I->Altitude.Buffer = I->Name.Buffer + I->Name.Length / sizeof(WCHAR);
++                    I->Altitude.Length = I->Altitude.MaximumLength = Altitude->Length;
++                    RtlCopyMemory(I->Name.Buffer, SelectedName->Buffer, I->Name.Length);
++                    RtlCopyMemory(I->Altitude.Buffer, Altitude->Buffer, I->Altitude.Length);
++                    I->AltitudeInteger.Buffer = I->Altitude.Buffer + (Integer.Buffer - Altitude->Buffer);
++                    I->AltitudeFraction.Buffer = I->Altitude.Buffer + (Fraction.Buffer - Altitude->Buffer);
++                }
+                 InsertTailList(&V->DiskSlots, &I->DiskSlot);
++                InsertTailList(&DiskNameSlots, &I->DiskNameLink);
+             }
+             else
+                 ExFreePoolWithTag(I, TAG_INSTANCE);
+         }
+     }
++Unlock:
+     UnlockLifecycle();
+     if (!NT_SUCCESS(Status)) return Status;
+ 
+@@ -302,13 +465,20 @@ AttachOne(PFLT_FILTER F, PFLT_VOLUME V, PCUNICODE_STRING Name,
+         Status = STATUS_FLT_DELETING_OBJECT;
+     }
+     else
+-        RemoveEntryList(&I->DiskSlot);
++        RemoveDiskSlot(I);
+     UnlockLifecycle();
+     if (Reason) FinishTeardown(I, Reason);
+     else FltpReleaseDiskInstance(I);
+     return Status;
+ }
+ 
++static NTSTATUS
++AttachOne(PFLT_FILTER F, PFLT_VOLUME V, PCUNICODE_STRING Name,
++           FLT_INSTANCE_SETUP_FLAGS Flags, PFLT_INSTANCE *Result)
++{
++    return AttachInstance(F, V, Name, NULL, FALSE, Flags, Result);
++}
++
+ /* Take a single snapshot under the writer lock. Start vs arrival has a
+  * unique owner per (filter,volume), even if a callback subsequently declines. */
+ static NTSTATUS
+@@ -442,14 +612,39 @@ DrainFilter(PFLT_FILTER F)
+ static NTSTATUS
+ Detach(PFLT_FILTER F, PFLT_VOLUME V, PCUNICODE_STRING Name)
+ {
+-    PLIST_ENTRY Link;
++    PLIST_ENTRY Link, Head;
+     PFLT_INSTANCE I = NULL;
+     NTSTATUS Status = STATUS_FLT_INSTANCE_NOT_FOUND;
+     LockLifecycle();
+-    for (Link = V->DiskSlots.Flink; Link != &V->DiskSlots; Link = Link->Flink)
++    if (!Name)
++    {
++        /* Public order is descending effective altitude. A setup reservation
++         * or a row already unlinked for teardown is not the highest attach. */
++        Head = &V->InstanceList.rList;
++        for (Link = Head->Flink; Link != Head; Link = Link->Flink)
++        {
++            PFLT_INSTANCE Match = CONTAINING_RECORD(Link, FLT_INSTANCE, Base.PrimaryLink);
++            if (Match->Filter == F)
++            {
++                I = Match;
++                break;
++            }
++        }
++    }
++    if (!I)
++    {
++        for (Link = V->DiskSlots.Flink; Link != &V->DiskSlots; Link = Link->Flink)
++        {
++            PFLT_INSTANCE Match = CONTAINING_RECORD(Link, FLT_INSTANCE, DiskSlot);
++            if (Match->Filter == F && (!Name || RtlEqualUnicodeString(Name, &Match->Name, TRUE)))
++            {
++                I = Match;
++                break;
++            }
++        }
++    }
++    if (I)
+     {
+-        I = CONTAINING_RECORD(Link, FLT_INSTANCE, DiskSlot);
+-        if (I->Filter != F || (Name && !RtlEqualUnicodeString(Name, &I->Name, TRUE))) continue;
+         if (I->Flags || I->Querying || FlagOn(F->Base.Flags, FLT_OBFL_DRAINING) || VolumeLeaving(V))
+             Status = STATUS_FLT_DELETING_OBJECT;
+         else if (!F->InstanceQueryTeardown)
+@@ -462,7 +657,6 @@ Detach(PFLT_FILTER F, PFLT_VOLUME V, PCUNICODE_STRING Name)
+             FltpObjectPointerReference(&I->Base);
+             Status = STATUS_SUCCESS;
+         }
+-        break;
+     }
+     UnlockLifecycle();
+     if (!NT_SUCCESS(Status)) return Status;
+@@ -502,7 +696,7 @@ DoDiskCall(DISK_CALL *Call)
+         case UnregisterCall: DrainFilter(Call->Filter); break;
+         case AttachCall:
+             Call->Status = AttachOne(Call->Filter, Call->Volume, Call->Name,
+-                                     FLTFL_INSTANCE_SETUP_MANUAL_ATTACHMENT, Call->Result);
++                                      FLTFL_INSTANCE_SETUP_MANUAL_ATTACHMENT, Call->Result);
+             break;
+         case DetachCall: Call->Status = Detach(Call->Filter, Call->Volume, Call->Name); break;
+     }
+@@ -556,6 +750,26 @@ FltAttachVolume(PFLT_FILTER F, PFLT_VOLUME V, PCUNICODE_STRING Name, PFLT_INSTAN
+     return RunDiskCall(&Call);
+ }
+ 
++NTSTATUS
++FltpAttachDiskInstanceAtAltitude(PFLT_FILTER F, PFLT_VOLUME V, PCUNICODE_STRING Altitude,
++                                PCUNICODE_STRING Name, BOOLEAN UseDefaultName, PFLT_INSTANCE *Result)
++{
++    if (Result) *Result = NULL;
++    if (KeGetCurrentIrql() != PASSIVE_LEVEL || KeAreAllApcsDisabled())
++        return STATUS_INVALID_DEVICE_STATE;
++    if (!F || !V || !Altitude)
++        return STATUS_INVALID_PARAMETER;
++    return AttachInstance(F, V, Name, Altitude, !UseDefaultName,
++                          FLTFL_INSTANCE_SETUP_MANUAL_ATTACHMENT, Result);
++}
++
++NTSTATUS FLTAPI
++FltAttachVolumeAtAltitude(PFLT_FILTER F, PFLT_VOLUME V, PCUNICODE_STRING Altitude,
++                          PCUNICODE_STRING Name, PFLT_INSTANCE *Result)
++{
++    return FltpAttachDiskInstanceAtAltitude(F, V, Altitude, Name, FALSE, Result);
++}
++
+ NTSTATUS FLTAPI
+ FltDetachVolume(PFLT_FILTER F, PFLT_VOLUME V, PCUNICODE_STRING Name)
+ {
+@@ -602,6 +816,65 @@ MatchesInstance(PFLT_INSTANCE Instance, PFLT_FILTER Filter, PCUNICODE_STRING Nam
+     return TRUE;
+ }
+ 
++/* Assign only to a genuinely published instance, under the same writer lock
++ * as attach/detach. IDs are private to the manager; none is ever reused. */
++NTSTATUS
++FltpGetDiskInstanceId(PFLT_FILTER Filter, PFLT_VOLUME Volume, PCUNICODE_STRING Name, PULONGLONG Id)
++{
++    PLIST_ENTRY Head = &Volume->InstanceList.rList, Link;
++    NTSTATUS Status = STATUS_FLT_INSTANCE_NOT_FOUND;
++
++    *Id = 0;
++    LockLifecycle();
++    if (FlagOn(Filter->Base.Flags, FLT_OBFL_DRAINING) || VolumeLeaving(Volume))
++        Status = STATUS_FLT_DELETING_OBJECT;
++    else
++    {
++        for (Link = Head->Flink; Link != Head; Link = Link->Flink)
++        {
++            PFLT_INSTANCE I = CONTAINING_RECORD(Link, FLT_INSTANCE, Base.PrimaryLink);
++            if (!MatchesInstance(I, Filter, Name)) continue;
++            if (!I->QueryId && LastInstanceQueryId == (ULONGLONG)-1)
++                Status = STATUS_INSUFFICIENT_RESOURCES;
++            else
++            {
++                if (!I->QueryId) I->QueryId = ++LastInstanceQueryId;
++                *Id = I->QueryId;
++                Status = STATUS_SUCCESS;
++            }
++            break;
++        }
++    }
++    UnlockLifecycle();
++    return Status;
++}
++
++NTSTATUS
++FltpReferenceDiskInstanceById(ULONGLONG Id, PFLT_INSTANCE *Instance)
++{
++    PLIST_ENTRY Link;
++    NTSTATUS Status = STATUS_FLT_DELETING_OBJECT;
++
++    *Instance = NULL;
++    FLT_ASSERT(Id != 0);
++    KeEnterCriticalRegion();
++    ExAcquireResourceSharedLite(&FilterListLock, TRUE);
++    for (Link = DiskNameSlots.Flink; Link != &DiskNameSlots; Link = Link->Flink)
++    {
++        PFLT_INSTANCE I = CONTAINING_RECORD(Link, FLT_INSTANCE, DiskNameLink);
++        if (I->QueryId != Id) continue;
++        if (!I->Flags && !FlagOn(I->Filter->Base.Flags, FLT_OBFL_DRAINING) && !VolumeLeaving(I->Volume))
++        {
++            Status = FltObjectReference(I);
++            if (NT_SUCCESS(Status)) *Instance = I;
++        }
++        break;
++    }
++    ExReleaseResourceLite(&FilterListLock);
++    KeLeaveCriticalRegion();
++    return Status;
++}
++
+ _IRQL_requires_max_(APC_LEVEL)
+ NTSTATUS FLTAPI
+ FltGetVolumeInstanceFromName(_In_opt_ PFLT_FILTER Filter, _In_ PFLT_VOLUME Volume,
+diff --git a/drivers/filters/fltmgr/Dispatch.c b/drivers/filters/fltmgr/Dispatch.c
+index c69df6b875416ab0883dcde353992281fe40ae51..18a162c65e2ec183c71cb0821c9467594e83b216 100644
+--- a/drivers/filters/fltmgr/Dispatch.c
++++ b/drivers/filters/fltmgr/Dispatch.c
+@@ -43,6 +43,7 @@ typedef struct _FLT_QUERY_CCB
+             LONG Busy;
+         } InstanceSearch;
+         ULONGLONG FilterId;
++        ULONGLONG InstanceId;
+     };
+ } FLT_QUERY_CCB, *PFLT_QUERY_CCB;
+ 
+@@ -53,7 +54,10 @@ FltpIsInstanceSearch(ULONG Type)
+ }
+ 
+ static NTSTATUS
+-FltpOpenQuery(_Inout_ PIRP Irp, _In_ PIO_STACK_LOCATION Stack)
++FltpBindInstance(PDEVICE_OBJECT DeviceObject, PIRP Irp, PIO_STACK_LOCATION Stack);
++
++static NTSTATUS
++FltpOpenQuery(_In_ PDEVICE_OBJECT DeviceObject, _Inout_ PIRP Irp, _In_ PIO_STACK_LOCATION Stack)
+ {
+     PFLT_CTL_OPEN Open = Irp->AssociatedIrp.SystemBuffer;
+     ULONG Length = Stack->Parameters.DeviceIoControl.InputBufferLength;
+@@ -69,6 +73,9 @@ FltpOpenQuery(_Inout_ PIRP Irp, _In_ PIO_STACK_LOCATION Stack)
+     Type = Open->Type;
+     switch (Type)
+     {
++        case FLT_CTL_NAMED_INSTANCE:
++            return FltpBindInstance(DeviceObject, Irp, Stack);
++
+         case FLT_CTL_FILTER_SEARCH:
+         case FLT_CTL_VOLUME_SEARCH:
+             if (Open->DataOffset != 0 || Length != sizeof(*Open))
+@@ -203,12 +210,35 @@ FltpQueryInformation(_Inout_ PIRP Irp, _In_ PIO_STACK_LOCATION Stack)
+ 
+     if (Stack->Parameters.DeviceIoControl.InputBufferLength < sizeof(Class) || !Buffer)
+         return STATUS_INVALID_PARAMETER;
++    if (!Stack->FileObject)
++        return STATUS_INVALID_HANDLE;
+     /* METHOD_BUFFERED: input and output share the same system buffer. */
+     Class = *(PULONG)Buffer;
+     Ccb = InterlockedCompareExchangePointer(&Stack->FileObject->FsContext2, NULL, NULL);
+     if (!Ccb)
+         return STATUS_INVALID_HANDLE;
+-    if (Code == IOCTL_FILTER_GET_INFO)
++    if (Code == IOCTL_FILTER_GET_INSTANCE_INFO)
++    {
++        const FLT_CTL_INSTANCE_QUERY *Request = Buffer;
++        PFLT_INSTANCE Instance;
++
++        if (Ccb->Type != FLT_CTL_NAMED_INSTANCE)
++            return STATUS_INVALID_HANDLE;
++        if (!(Irp->Flags & IRP_BUFFERED_IO) ||
++            Stack->Parameters.DeviceIoControl.InputBufferLength != sizeof(*Request) ||
++            Request->Type != FLT_CTL_NAMED_INSTANCE ||
++            Request->InformationClass > InstanceFullInformation)
++            return STATUS_INVALID_PARAMETER;
++        Class = Request->InformationClass;
++        Status = FltpReferenceDiskInstanceById(Ccb->InstanceId, &Instance);
++        if (NT_SUCCESS(Status))
++        {
++            Status = FltGetInstanceInformation(Instance, (INSTANCE_INFORMATION_CLASS)Class,
++                                               Buffer, Size, &Returned);
++            FltObjectDereference(Instance);
++        }
++    }
++    else if (Code == IOCTL_FILTER_GET_INFO)
+     {
+         if (Ccb->Type != FLT_CTL_NAMED_FILTER)
+             return STATUS_INVALID_HANDLE;
+@@ -279,16 +309,100 @@ FltpCaptureChangeName(PCWSTR *Next, ULONG *Remaining, USHORT Length, ULONG Limit
+     return TRUE;
+ }
+ 
++static BOOLEAN
++FltpCaptureInstanceTarget(const FLT_CTL_INSTANCE_CHANGE *Request, PCWSTR *Next, PULONG Remaining,
++                          PUNICODE_STRING FilterName, PUNICODE_STRING VolumeName,
++                          PUNICODE_STRING InstanceName)
++{
++    return Request->Version == FLT_CTL_INSTANCE_CHANGE_VERSION &&
++           FltpCaptureChangeName(Next, Remaining, Request->FilterNameLength, FILTER_NAME_MAX_BYTES,
++                                 FALSE, FALSE, FilterName) &&
++           FltpCaptureChangeName(Next, Remaining, Request->VolumeNameLength,
++                                 FLT_CTL_VOLUME_NAME_MAX_CHARS * sizeof(WCHAR), FALSE, TRUE, VolumeName) &&
++           FltpCaptureChangeName(Next, Remaining, Request->InstanceNameLength, INSTANCE_NAME_MAX_BYTES,
++                                 TRUE, FALSE, InstanceName);
++}
++
++static BOOLEAN
++FltpIsSynchronousManagerCall(PDEVICE_OBJECT DeviceObject, PIRP Irp, PFILE_OBJECT File)
++{
++    return Irp->RequestorMode == UserMode && ExGetPreviousMode() == UserMode &&
++           Irp->Tail.Overlay.Thread == PsGetCurrentThread() &&
++           IoGetRequestorProcess(Irp) == PsGetCurrentProcess() && File &&
++           File == Irp->Tail.Overlay.OriginalFileObject && File->DeviceObject == DeviceObject &&
++           BooleanFlagOn(File->Flags, FO_SYNCHRONOUS_IO);
++}
++
++static NTSTATUS
++FltpBindInstance(PDEVICE_OBJECT DeviceObject, PIRP Irp, PIO_STACK_LOCATION Stack)
++{
++    const FLT_CTL_OPEN *Open = Irp->AssociatedIrp.SystemBuffer;
++    ULONG Remaining = Stack->Parameters.DeviceIoControl.InputBufferLength;
++    PFILE_OBJECT File = Stack->FileObject;
++    const FLT_CTL_INSTANCE_CHANGE *Target;
++    UNICODE_STRING FilterName, VolumeName, InstanceName;
++    PCWSTR Next;
++    PFLT_QUERY_CCB Ccb;
++    PFLT_FILTER Filter;
++    PFLT_VOLUME Volume;
++    NTSTATUS Status;
++
++    /* Like the volume cursor, resolve DOS links only in the original user
++     * context. The file is read-access only; this operation never attaches. */
++    if (KeGetCurrentIrql() != PASSIVE_LEVEL || KeAreAllApcsDisabled())
++        return STATUS_INVALID_DEVICE_STATE;
++    if (!FltpIsSynchronousManagerCall(DeviceObject, Irp, File))
++        return STATUS_ACCESS_DENIED;
++    if (InterlockedCompareExchangePointer(&File->FsContext2, NULL, NULL))
++        return STATUS_INVALID_DEVICE_STATE;
++    if (!(Irp->Flags & IRP_BUFFERED_IO) || (Irp->Flags & IRP_INPUT_OPERATION) ||
++        Stack->Parameters.DeviceIoControl.OutputBufferLength ||
++        Remaining < sizeof(*Open) + sizeof(*Target) || Open->DataOffset != sizeof(*Open))
++        return STATUS_INVALID_PARAMETER;
++    Target = (const FLT_CTL_INSTANCE_CHANGE *)(Open + 1);
++    Next = (PCWSTR)(Target + 1);
++    Remaining -= sizeof(*Open) + sizeof(*Target);
++    if (!FltpCaptureInstanceTarget(Target, &Next, &Remaining, &FilterName, &VolumeName, &InstanceName) ||
++        Remaining)
++        return STATUS_INVALID_PARAMETER;
++
++    Ccb = ExAllocatePoolWithTag(NonPagedPool, sizeof(*Ccb), FM_TAG_CCB);
++    if (!Ccb)
++        return STATUS_INSUFFICIENT_RESOURCES;
++    Ccb->Type = FLT_CTL_NAMED_INSTANCE;
++    Status = FltGetFilterFromName(&FilterName, &Filter);
++    if (NT_SUCCESS(Status))
++    {
++        Status = FltpResolvePublishedVolume(Filter->Frame, &VolumeName, &Volume);
++        if (NT_SUCCESS(Status))
++        {
++            Status = FltpGetDiskInstanceId(Filter, Volume, InstanceName.Length ? &InstanceName : NULL,
++                                          &Ccb->InstanceId);
++            FltObjectDereference(Volume);
++        }
++        FltObjectDereference(Filter);
++    }
++    if (NT_SUCCESS(Status) && InterlockedCompareExchangePointer(&File->FsContext2, Ccb, NULL))
++        Status = STATUS_INVALID_DEVICE_STATE;
++    if (!NT_SUCCESS(Status))
++        ExFreePoolWithTag(Ccb, FM_TAG_CCB);
++    return Status;
++}
++
+ static NTSTATUS
+ FltpChangeInstance(_In_ PDEVICE_OBJECT DeviceObject, _Inout_ PIRP Irp, _In_ PIO_STACK_LOCATION Stack)
+ {
+-    const BOOLEAN Attach = (Stack->Parameters.DeviceIoControl.IoControlCode == IOCTL_FILTER_ATTATCH);
++    const ULONG Code = Stack->Parameters.DeviceIoControl.IoControlCode;
++    const BOOLEAN Attach = Code != IOCTL_FILTER_DETATCH;
++    const BOOLEAN AtAltitude = Code == IOCTL_FILTER_ATTACH_ALTITUDE;
+     const BOOLEAN WantName = BooleanFlagOn(Irp->Flags, IRP_INPUT_OPERATION);
+     const ULONG Output = Stack->Parameters.DeviceIoControl.OutputBufferLength;
++    const ULONG HeaderSize = AtAltitude ? sizeof(FLT_CTL_INSTANCE_ALTITUDE) :
++                                        sizeof(FLT_CTL_INSTANCE_CHANGE);
+     ULONG Remaining = Stack->Parameters.DeviceIoControl.InputBufferLength;
+     PFLT_CTL_INSTANCE_CHANGE Request = Irp->AssociatedIrp.SystemBuffer;
+     PFILE_OBJECT File = Stack->FileObject;
+-    UNICODE_STRING FilterName, VolumeName, InstanceName;
++    UNICODE_STRING FilterName, VolumeName, InstanceName, Altitude;
+     PCWSTR Next;
+     PCUNICODE_STRING Match;
+     PFLT_FILTER Filter;
+@@ -301,16 +415,12 @@ FltpChangeInstance(_In_ PDEVICE_OBJECT DeviceObject, _Inout_ PIRP Irp, _In_ PIO_
+     /* Enforced on the actual caller of a direct synchronous user request,
+      * before lookup or callbacks. The pin I/O manager already enforces the
+      * write access bits on this specific handle, not the file object alone. */
+-    if (Irp->RequestorMode != UserMode || ExGetPreviousMode() != UserMode ||
+-        Irp->Tail.Overlay.Thread != PsGetCurrentThread() ||
+-        IoGetRequestorProcess(Irp) != PsGetCurrentProcess() || !File ||
+-        File != Irp->Tail.Overlay.OriginalFileObject || File->DeviceObject != DeviceObject ||
+-        !(File->Flags & FO_SYNCHRONOUS_IO) ||
++    if (!FltpIsSynchronousManagerCall(DeviceObject, Irp, File) ||
+         InterlockedCompareExchangePointer(&File->FsContext2, NULL, NULL))
+         return STATUS_ACCESS_DENIED;
+     if (!SeSinglePrivilegeCheck(RtlConvertLongToLuid(SE_LOAD_DRIVER_PRIVILEGE), UserMode))
+         return STATUS_PRIVILEGE_NOT_HELD;
+-    if (!(Irp->Flags & IRP_BUFFERED_IO) || !Request || Remaining < sizeof(*Request) ||
++    if (!(Irp->Flags & IRP_BUFFERED_IO) || !Request || Remaining < HeaderSize ||
+         Request->Version != FLT_CTL_INSTANCE_CHANGE_VERSION ||
+         (!Attach && (WantName || Output)) || (!WantName && Output))
+         return STATUS_INVALID_PARAMETER;
+@@ -319,14 +429,12 @@ FltpChangeInstance(_In_ PDEVICE_OBJECT DeviceObject, _Inout_ PIRP Irp, _In_ PIO_
+     if (WantName && Output < FLT_CTL_CREATED_NAME_BYTES)
+         return STATUS_BUFFER_TOO_SMALL;
+ 
+-    Remaining -= sizeof(*Request);
+-    Next = (PCWSTR)(Request + 1);
+-    if (!FltpCaptureChangeName(&Next, &Remaining, Request->FilterNameLength, FILTER_NAME_MAX_BYTES,
+-                              FALSE, FALSE, &FilterName) ||
+-        !FltpCaptureChangeName(&Next, &Remaining, Request->VolumeNameLength,
+-                              FLT_CTL_VOLUME_NAME_MAX_CHARS * sizeof(WCHAR), FALSE, TRUE, &VolumeName) ||
+-        !FltpCaptureChangeName(&Next, &Remaining, Request->InstanceNameLength, INSTANCE_NAME_MAX_BYTES,
+-                              TRUE, FALSE, &InstanceName) || Remaining)
++    Remaining -= HeaderSize;
++    Next = (PCWSTR)((PUCHAR)Request + HeaderSize);
++    if (!FltpCaptureInstanceTarget(Request, &Next, &Remaining, &FilterName, &VolumeName, &InstanceName) ||
++        (AtAltitude && !FltpCaptureChangeName(&Next, &Remaining,
++                            ((PFLT_CTL_INSTANCE_ALTITUDE)Request)->AltitudeLength,
++                            MAXUSHORT, FALSE, FALSE, &Altitude)) || Remaining)
+         return STATUS_INVALID_PARAMETER;
+     Match = InstanceName.Length ? &InstanceName : NULL;
+     Status = FltGetFilterFromName(&FilterName, &Filter);
+@@ -334,7 +442,8 @@ FltpChangeInstance(_In_ PDEVICE_OBJECT DeviceObject, _Inout_ PIRP Irp, _In_ PIO_
+         return Status;
+     /* Filter rundown pins the single immutable 080 instance definition.
+      * Qualify the maximum BEFORE calling the only mutation routine. */
+-    if (Attach && (!Filter->DiskInstanceName.Buffer || !Filter->DiskInstanceName.Length ||
++    if (Attach && (!AtAltitude || !Match) &&
++                  (!Filter->DiskInstanceName.Buffer || !Filter->DiskInstanceName.Length ||
+                    Filter->DiskInstanceName.Length > INSTANCE_NAME_MAX_BYTES ||
+                    Filter->DiskInstanceName.Length % sizeof(WCHAR)))
+     {
+@@ -347,16 +456,19 @@ FltpChangeInstance(_In_ PDEVICE_OBJECT DeviceObject, _Inout_ PIRP Irp, _In_ PIO_
+ 
+     if (Attach)
+     {
+-        Status = FltAttachVolume(Filter, Volume, Match, WantName ? &Instance : NULL);
++        if (AtAltitude)
++            Status = FltpAttachDiskInstanceAtAltitude(Filter, Volume, &Altitude, Match,
++                                                      TRUE, WantName ? &Instance : NULL);
++        else
++            Status = FltAttachVolume(Filter, Volume, Match, WantName ? &Instance : NULL);
+         /* Translate the attach DDI's documented altitude collision to the
+          * public FilterAttach HRESULT via the existing FLT facility map. */
+         if (Status == STATUS_OBJECT_NAME_COLLISION)
+             Status = STATUS_FLT_INSTANCE_ALTITUDE_COLLISION;
+         if (Status == STATUS_SUCCESS && WantName)
+         {
+-            /* 080 publishes the referenced result with precisely the
+-             * name checked above. Copy it only after consuming the input
+-             * spans: METHOD_BUFFERED uses one shared system buffer. */
++            /* 080 owns the name through our result ref. Copy it only after
++             * consuming the inputs: METHOD_BUFFERED shares the buffer. */
+             USHORT Length = Instance->Name.Length;
+             RtlCopyMemory(Request, Instance->Name.Buffer, Length);
+             ((PWCHAR)Request)[Length / sizeof(WCHAR)] = UNICODE_NULL;
+@@ -366,8 +478,7 @@ FltpChangeInstance(_In_ PDEVICE_OBJECT DeviceObject, _Inout_ PIRP Irp, _In_ PIO_
+     }
+     else
+     {
+-        /* NULL lets the lifecycle owner select the matching instance.
+-         * At most one (filter, volume) instance exists in 080. */
++        /* NULL lets the lifecycle owner select the highest published match. */
+         Status = FltDetachVolume(Filter, Volume, Match);
+         if (NT_SUCCESS(Status))
+             Status = STATUS_SUCCESS;
+@@ -405,11 +516,12 @@ FltpDeviceControlHandler(_In_ PDEVICE_OBJECT DeviceObject,
+             break;
+ 
+         case IOCTL_FILTER_CREATE:
+-            Status = FltpOpenQuery(Irp, StackPtr);
++            Status = FltpOpenQuery(DeviceObject, Irp, StackPtr);
+             break;
+ 
+         case IOCTL_FILTER_ATTATCH:
+         case IOCTL_FILTER_DETATCH:
++        case IOCTL_FILTER_ATTACH_ALTITUDE:
+             Status = FltpChangeInstance(DeviceObject, Irp, StackPtr);
+             break;
+ 
+@@ -428,6 +540,7 @@ FltpDeviceControlHandler(_In_ PDEVICE_OBJECT DeviceObject,
+         case IOCTL_FILTER_FIND_FIRST:
+         case IOCTL_FILTER_FIND_NEXT:
+         case IOCTL_FILTER_GET_INFO:
++        case IOCTL_FILTER_GET_INSTANCE_INFO:
+             Status = FltpQueryInformation(Irp, StackPtr);
+             break;
+ 
+diff --git a/drivers/filters/fltmgr/fltmgr.spec b/drivers/filters/fltmgr/fltmgr.spec
+index a3494c26b42ab58fe6e66700da3de3e448fcded8..99da64119bcaf9aa7445fbb4a9fdc2e0c579327f 100644
+--- a/drivers/filters/fltmgr/fltmgr.spec
++++ b/drivers/filters/fltmgr/fltmgr.spec
+@@ -76,3 +76,4 @@
+ 163 stdcall FltSetStreamHandleContext(ptr ptr long ptr ptr)
+ 164 stdcall FltGetStreamHandleContext(ptr ptr ptr)
+ 165 stdcall FltDeleteStreamHandleContext(ptr ptr ptr)
++166 stdcall FltAttachVolumeAtAltitude(ptr ptr ptr ptr ptr)
+diff --git a/drivers/filters/fltmgr/fltmgrint.h b/drivers/filters/fltmgr/fltmgrint.h
+index c41e359d31255e18100cfea874e105cb3b986c7b..361bcd15aabf934113f22a8693008874eb729d8f 100644
+--- a/drivers/filters/fltmgr/fltmgrint.h
++++ b/drivers/filters/fltmgr/fltmgrint.h
+@@ -165,6 +165,13 @@ typedef struct _FLT_INSTANCE   // size = 0x144 (324)
+     PVOID CallbackNodes[50]; //PCALLBACK_NODE
+     LIST_ENTRY DiskStreamLinks; /* Detach enumeration, protected by FilterListLock. */
+ 
++    /* 080 owns both slot links under FilterListLock. The CCB only stores
++     * QueryId; no idle file object pins any of these allocations. */
++    LIST_ENTRY DiskNameLink;
++    ULONGLONG QueryId;
++    UNICODE_STRING AltitudeInteger;
++    UNICODE_STRING AltitudeFraction;
++    BOOLEAN AltitudeOverride;
+ } FLT_INSTANCE, *PFLT_INSTANCE;
+ 
+ 
+@@ -372,6 +379,15 @@ NTSTATUS FltpStartDiskInstances(PFLT_FILTER Filter);
+ VOID FltpRetireFilterInstances(PFLT_FILTER Filter);
+ LONG FltpCompareDiskAltitudes(PFLT_FILTER Left, PFLT_FILTER Right);
+ VOID FltpReleaseDiskInstance(PFLT_INSTANCE Instance);
++_IRQL_requires_(PASSIVE_LEVEL)
++NTSTATUS FltpAttachDiskInstanceAtAltitude(PFLT_FILTER Filter, PFLT_VOLUME Volume,
++                                        PCUNICODE_STRING Altitude, PCUNICODE_STRING Name,
++                                        BOOLEAN UseDefaultName, PFLT_INSTANCE *Instance);
++_IRQL_requires_(PASSIVE_LEVEL)
++NTSTATUS FltpGetDiskInstanceId(PFLT_FILTER Filter, PFLT_VOLUME Volume,
++                              PCUNICODE_STRING Name, PULONGLONG Id);
++_IRQL_requires_max_(APC_LEVEL)
++NTSTATUS FltpReferenceDiskInstanceById(ULONGLONG Id, PFLT_INSTANCE *Instance);
+ 
+ typedef struct _MANAGER_CCB
+ {
+diff --git a/sdk/include/ddk/fltkernel.h b/sdk/include/ddk/fltkernel.h
+index c12cb57fcbab0513c82afb7dbf48114a50e00eac..01d751afcf565c597c693cc94cf646884a19426e 100644
+--- a/sdk/include/ddk/fltkernel.h
++++ b/sdk/include/ddk/fltkernel.h
+@@ -1164,7 +1164,7 @@ FltAttachVolume(
+     _Outptr_opt_result_maybenull_ PFLT_INSTANCE *RetInstance);
+ 
+ _Must_inspect_result_
+-_IRQL_requires_max_(APC_LEVEL)
++_IRQL_requires_max_(PASSIVE_LEVEL)
+ NTSTATUS
+ FLTAPI
+ FltAttachVolumeAtAltitude(
+diff --git a/sdk/include/reactos/drivers/fltmgr/fltmgr_shared.h b/sdk/include/reactos/drivers/fltmgr/fltmgr_shared.h
+index fadfc3e531bfba45db4175cf38d2fe790c765eec..01d56e0f8d62108bdd0e95809c7f096fd1231dcc 100644
+--- a/sdk/include/reactos/drivers/fltmgr/fltmgr_shared.h
++++ b/sdk/include/reactos/drivers/fltmgr/fltmgr_shared.h
+@@ -11,6 +11,8 @@
+ #define IOCTL_FILTER_FIND_FIRST     CTL_CODE(FILE_DEVICE_DISK_FILE_SYSTEM, 0x09, METHOD_BUFFERED, FILE_READ_DATA)  //84024
+ #define IOCTL_FILTER_FIND_NEXT      CTL_CODE(FILE_DEVICE_DISK_FILE_SYSTEM, 0x0A, METHOD_BUFFERED, FILE_READ_DATA)  //84028
+ #define IOCTL_FILTER_GET_INFO       CTL_CODE(FILE_DEVICE_DISK_FILE_SYSTEM, 0x0B, METHOD_BUFFERED, FILE_READ_DATA)  //8402C
++#define IOCTL_FILTER_ATTACH_ALTITUDE CTL_CODE(FILE_DEVICE_DISK_FILE_SYSTEM, 0x0C, METHOD_BUFFERED, FILE_WRITE_DATA)
++#define IOCTL_FILTER_GET_INSTANCE_INFO CTL_CODE(FILE_DEVICE_DISK_FILE_SYSTEM, 0x0D, METHOD_BUFFERED, FILE_READ_DATA)
+ 
+ /* IOCTL_FILTER_CREATE on the manager control device. The offsets and
+  * the counted UTF-16 string are in bytes; the packet contains no pointers. */
+@@ -27,6 +29,7 @@
+  * FIND takes exactly one FLT_CTL_INSTANCE_QUERY, not the old selector. */
+ #define FLT_CTL_FILTER_INSTANCE_SEARCH 0x1010
+ #define FLT_CTL_VOLUME_INSTANCE_SEARCH 0x1011
++#define FLT_CTL_NAMED_INSTANCE         0x1012
+ 
+ typedef struct _FLT_CTL_OPEN
+ {
+@@ -42,7 +45,7 @@ typedef struct _FLT_CTL_NAME
+ 
+ typedef struct _FLT_CTL_INSTANCE_QUERY
+ {
+-    ULONG Type;             /* Must match the instance search CCB */
++    ULONG Type;             /* Must match the instance search or named instance CCB */
+     ULONG InformationClass; /* INSTANCE_INFORMATION_CLASS */
+ } FLT_CTL_INSTANCE_QUERY, *PFLT_CTL_INSTANCE_QUERY;
+ 
+@@ -69,6 +72,20 @@ typedef struct _FLT_CTL_INSTANCE_CHANGE
+ 
+ C_ASSERT(sizeof(FLT_CTL_INSTANCE_CHANGE) == 8);
+ 
++/* DO-private (not Windows wire). ATTACH_ALTITUDE has the same three
++ * leading spans plus a required counted altitude after the instance name.
++ * An omitted name means the configured name, not the R0 generated name.
++ * CREATE/NAMED_INSTANCE uses OPEN + CHANGE plus just the three spans;
++ * an omitted name selects the first published match. GET_INSTANCE_INFO
++ * uses the fixed INSTANCE_QUERY with Type == FLT_CTL_NAMED_INSTANCE. */
++typedef struct _FLT_CTL_INSTANCE_ALTITUDE
++{
++    FLT_CTL_INSTANCE_CHANGE Target;
++    USHORT AltitudeLength;
++} FLT_CTL_INSTANCE_ALTITUDE, *PFLT_CTL_INSTANCE_ALTITUDE;
++
++C_ASSERT(sizeof(FLT_CTL_INSTANCE_ALTITUDE) == 10);
++
+ typedef struct _FILTER_NAME
+ {
+     USHORT Length;

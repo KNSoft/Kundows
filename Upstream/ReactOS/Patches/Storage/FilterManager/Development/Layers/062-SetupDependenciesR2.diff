@@ -1,0 +1,62 @@
+diff --git a/dll/win32/setupapi/install.c b/dll/win32/setupapi/install.c
+index 6305e1cf65659f524ebf477a0c1f611258c3873a..01f9235ebb82f4b5c4de3bb9976ba90c27334f22 100644
+--- a/dll/win32/setupapi/install.c
++++ b/dll/win32/setupapi/install.c
+@@ -1770,6 +1770,44 @@ BOOL GetStringField( PINFCONTEXT context, DWORD index, PWSTR *value)
+     return ret;
+ }
+ 
++static BOOL GetServiceDependencies(HINF hInf, PCWSTR section, PWSTR *dependencies)
++{
++    INFCONTEXT context;
++    DWORD size;
++    PWSTR buffer;
++
++    *dependencies = NULL;
++    if (!SetupFindFirstLineW(hInf, section, DependenciesKey, &context))
++        return GetLastError() == ERROR_LINE_NOT_FOUND;
++
++    if (!SetupGetMultiSzFieldW(&context, 1, NULL, 0, &size))
++        return FALSE;
++    if (!size || size > MAXDWORD / sizeof(WCHAR))
++    {
++        SetLastError(ERROR_INVALID_DATA);
++        return FALSE;
++    }
++
++    /* An explicit empty list counts as one NUL. Keep it distinct from an absent key. */
++    buffer = MyMalloc(max(size, 2) * sizeof(WCHAR));
++    if (!buffer)
++    {
++        SetLastError(ERROR_NOT_ENOUGH_MEMORY);
++        return FALSE;
++    }
++    if (!SetupGetMultiSzFieldW(&context, 1, buffer, size, NULL))
++    {
++        DWORD error = GetLastError();
++        MyFree(buffer);
++        SetLastError(error);
++        return FALSE;
++    }
++    if (size == 1)
++        buffer[1] = 0;
++    *dependencies = buffer;
++    return TRUE;
++}
++
+ static VOID FixupServiceBinaryPath(
+     IN DWORD ServiceType,
+     IN OUT LPWSTR *ServiceBinary)
+@@ -1876,9 +1914,11 @@ static BOOL InstallOneService(
+     GetLineText(hInf, ServiceSection, LoadOrderGroupKey, &LoadOrderGroup);
+     GetLineText(hInf, ServiceSection, DisplayNameKey, &DisplayName);
+     GetLineText(hInf, ServiceSection, DescriptionKey, &Description);
+-    GetLineText(hInf, ServiceSection, DependenciesKey, &Dependencies);
+     GetLineText(hInf, ServiceSection, StartNameKey, &StartName);
+ 
++    if (!GetServiceDependencies(hInf, ServiceSection, &Dependencies))
++        goto cleanup;
++
+     /* If there is no group, we must not request a tag */
+     if (!LoadOrderGroup || !*LoadOrderGroup)
+         useTag = FALSE;

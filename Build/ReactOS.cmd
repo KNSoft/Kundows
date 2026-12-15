@@ -9,8 +9,16 @@ set "kw_platform="
 set "kw_config="
 set "kw_oem="
 set "kw_extra="
+set "kw_native_fat="
 :options
 if "%~1"=="" goto optionsDone
+if /i "%~1"=="--native-fat" (
+    if not "%kw_stage%"=="Configure" goto badnative
+    if defined kw_native_fat goto badnative
+    set "kw_native_fat=ON"
+    shift /1
+    goto options
+)
 if /i "%~1"=="--image-fixes" (
     if not "%kw_stage%"=="Configure" goto badargs
     if defined kw_extra goto badargs
@@ -42,6 +50,7 @@ if /i "%kw_arg:~0,5%"=="-OEM=" (
 shift /1
 goto options
 :optionsDone
+if /i "%kw_oem%"=="--native-fat" goto badnative
 if not defined kw_platform set "kw_platform=x64"
 if /i "%kw_platform%"=="x64" (
     set "kw_platform=x64"
@@ -52,6 +61,7 @@ if /i "%kw_platform%"=="x64" (
     set "kw_arch=i386"
     set "kw_vcarch=x64_x86"
 ) else if /i "%kw_platform%"=="ARM64" (
+    if defined kw_native_fat goto badnative
     set "kw_platform=ARM64"
     set "kw_arch=arm64"
     set "kw_vcarch=x64_arm64"
@@ -130,6 +140,8 @@ if /i not "%kw_pin%"=="%kw_head%" (
 
 call "%~dp0ReactOSSeries.cmd" Apply %kw_arch% %kw_extra% || exit /b 1
 
+rem Explicit OFF clears a previous ON in the same CMake cache.
+if not defined kw_native_fat set "kw_native_fat=OFF"
 echo ReactOS %kw_head%   %kw_generator%   %kw_platform% %kw_config%
 echo RosBE: "%kw_be%"   CMake: "%kw_cmake%"
 rem The host-tools ExternalProject is first configured by the IDE, in a fresh environment.
@@ -137,6 +149,7 @@ python "%~dp0OEM\stage.py" configure "%kw_cmake%" -S "%kw_src%" -B "%kw_out%" -G
     "-DCMAKE_GENERATOR_INSTANCE:STRING=%kw_vs:\=/%" "-DCMAKE_TOOLCHAIN_FILE:FILEPATH=%kw_src%\toolchain-msvc.cmake" ^
     "-DARCH:STRING=%kw_arch%" "-DCMAKE_CONFIGURATION_TYPES:STRING=%kw_config%" "-DCMAKE_BUILD_TYPE:STRING=%kw_config%" ^
     "-DDLL_EXPORT_VERSION:STRING=%kw_export_version%" ^
+    "-DFLTMGR_NATIVE_FAT_VOLUME:BOOL=%kw_native_fat%" ^
     "-DKUNDOWS_UPSTREAM_DIR:PATH=%kw_up%" "-DKUNDOWS_OEM_MEDIA:FILEPATH=%~dp0OEM\media.py" ^
     "-DBISON_EXECUTABLE:FILEPATH=%kw_bison%" "-DFLEX_EXECUTABLE:FILEPATH=%kw_flex%" ^
     "-DCMAKE_HOST_TOOLS_EXTRA_ARGS:STRING=-DBISON_EXECUTABLE:FILEPATH=%kw_bison%;-DFLEX_EXECUTABLE:FILEPATH=%kw_flex%" || exit /b 1
@@ -172,12 +185,16 @@ exit /b 1
 :spaces
 echo ReactOS requires a checkout path without spaces. 1>&2
 exit /b 1
+:badnative
+echo Specify --native-fat at most once, only on Configure.cmd for x64 or Win32. 1>&2
+exit /b 2
 :badargs
 call :help
 exit /b 2
 :help
-echo Usage: Configure.cmd [x64^|Win32^|ARM64] [Debug^|Release] [--image-fixes]
+echo Usage: Configure.cmd [x64^|Win32^|ARM64] [Debug^|Release] [--image-fixes] [--native-fat]
 echo        Build.cmd     [x64^|Win32^|ARM64] [Debug^|Release] [-OEM=pack]
 echo        MakeISO.cmd   [x64^|Win32^|ARM64] [Debug^|Release]
+echo --native-fat: Configure only, x64 or Win32; default OFF.
 echo Defaults: x64 Debug. Build tree: OutDir\amd64\Debug. BootCD: OutDir\bootcd-x64-Debug.iso
 exit /b 0

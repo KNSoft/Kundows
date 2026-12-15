@@ -1,0 +1,286 @@
+diff --git a/drivers/filters/fltmgr/Context.c b/drivers/filters/fltmgr/Context.c
+index 94a99a44619822cabf9268df44056901cdda90b6..bbc6bbc9b3cc69a70211d44ec34f5b7ab4e9c640 100644
+--- a/drivers/filters/fltmgr/Context.c
++++ b/drivers/filters/fltmgr/Context.c
+@@ -4,6 +4,7 @@
+ * FILE:            drivers/filters/fltmgr/Context.c
+ * PURPOSE:         Contains context routines
+ * PROGRAMMERS:     Ged Murphy (gedmurphy@reactos.org)
++* MODIFIED:        2026-12-15, Kundows contributors: bounded 2.03 context capture
+ */
+ 
+ /* INCLUDES ******************************************************************/
+@@ -24,6 +25,38 @@
+ 
+ /* INTERNAL FUNCTIONS ******************************************************/
+ 
++static BOOLEAN
++ValidContextRegistration(PCFLT_CONTEXT_REGISTRATION Reg)
++{
++    FLT_CONTEXT_TYPE Type = Reg->ContextType;
++    return Type && !(Type & (Type - 1)) && (Type & FLT_ALL_CONTEXTS) &&
++           !Reg->Reserved1 && (Reg->ContextAllocateCallback || Reg->PoolTag);
++}
++
++#ifdef FLTMGR_NATIVE_FAT_VOLUME
++/* The 2.03 row ABI is unchanged. Validate the exact bytes we will register,
++ * before allocating even the filter. Only the type is needed at END. */
++NTSTATUS
++FltpCaptureDiskContexts(PCFLT_CONTEXT_REGISTRATION Input, FLTP_CONTEXT_CAPTURE *Capture)
++{
++    FLT_CONTEXT_TYPE Seen = 0;
++    USHORT i;
++
++    for (i = 0; Input[i].ContextType != FLT_CONTEXT_END; ++i)
++    {
++        if (i == RTL_NUMBER_OF(Capture->Rows))
++            return STATUS_NOT_SUPPORTED;
++        Capture->Rows[i] = Input[i];
++        if (!ValidContextRegistration(&Capture->Rows[i]))
++            return STATUS_FLT_INVALID_CONTEXT_REGISTRATION;
++        if (!FltpAcceptDiskContext(&Capture->Rows[i], &Seen))
++            return STATUS_NOT_SUPPORTED;
++    }
++    Capture->Count = i;
++    Capture->Types = Seen;
++    return STATUS_SUCCESS;
++}
++#endif
+ 
+ NTSTATUS
+ FltpRegisterContexts(_In_ PFLT_FILTER Filter,
+@@ -35,14 +68,18 @@ FltpRegisterContexts(_In_ PFLT_FILTER Filter,
+ 
+     /* Register descriptions, not context objects. There is no instance,
+      * stream or handle to allocate a client context on at registration. */
+-    for (Count = 0; Context[Count].ContextType != FLT_CONTEXT_END; Count++)
++#ifdef FLTMGR_NATIVE_FAT_VOLUME
++    if (Filter->ContextCount203)
++        Count = Filter->ContextCount203;
++    else
++#endif
+     {
+-        FLT_CONTEXT_TYPE Type = Context[Count].ContextType;
+-        if (!Type || (Type & (Type - 1)) || !(Type & FLT_ALL_CONTEXTS) ||
+-            Context[Count].Reserved1 ||
+-            (!Context[Count].ContextAllocateCallback && !Context[Count].PoolTag))
+-            return STATUS_FLT_INVALID_CONTEXT_REGISTRATION;
+-        if (Count >= MAXULONG_PTR / sizeof(*Headers)) return STATUS_INSUFFICIENT_RESOURCES;
++        for (Count = 0; Context[Count].ContextType != FLT_CONTEXT_END; Count++)
++        {
++            if (!ValidContextRegistration(&Context[Count]))
++                return STATUS_FLT_INVALID_CONTEXT_REGISTRATION;
++            if (Count >= MAXULONG_PTR / sizeof(*Headers)) return STATUS_INSUFFICIENT_RESOURCES;
++        }
+     }
+     if (!Count) return STATUS_SUCCESS;
+ 
+diff --git a/drivers/filters/fltmgr/Filter.c b/drivers/filters/fltmgr/Filter.c
+index 44bc6895da7d2a74d2408bba20887883bf2849f7..8fb9d9dfbc7cb87ea8afed057b15e135ca495cf2 100644
+--- a/drivers/filters/fltmgr/Filter.c
++++ b/drivers/filters/fltmgr/Filter.c
+@@ -4,6 +4,7 @@
+ * FILE:            drivers/filters/fltmgr/Filter.c
+ * PURPOSE:         Handles registration of mini filters
+ * PROGRAMMERS:     Ged Murphy (gedmurphy@reactos.org)
++* MODIFIED:        2026-12-15, Kundows contributors: passive 2.03 context registration
+ */
+ 
+ /* INCLUDES ******************************************************************/
+@@ -40,11 +41,20 @@ C_ASSERT(FIELD_OFFSET(FLT_REGISTRATION, NormalizeContextCleanupCallback) + sizeo
+          sizeof(FLT_REGISTRATION));
+ C_ASSERT(sizeof(FLTP_REGISTRATION_0203_TAIL) == 3 * sizeof(PVOID));
+ 
++typedef struct _FLTP_REGISTRATION_CAPTURE
++{
++    FLT_REGISTRATION Prefix;
++#ifdef FLTMGR_NATIVE_FAT_VOLUME
++    FLTP_CONTEXT_CAPTURE Contexts;
++#endif
++} FLTP_REGISTRATION_CAPTURE;
++
+ static
+ NTSTATUS
+ FltpCaptureRegistration(_In_ const FLT_REGISTRATION *Input,
+-                        _Out_ PFLT_REGISTRATION Captured)
++                        _Out_ FLTP_REGISTRATION_CAPTURE *Capture)
+ {
++    PFLT_REGISTRATION Captured = &Capture->Prefix;
+     const UCHAR *Bytes = (const UCHAR *)Input;
+     USHORT Size, Version;
+     FLT_REGISTRATION_FLAGS Flags;
+@@ -89,18 +99,31 @@ FltpCaptureRegistration(_In_ const FLT_REGISTRATION *Input,
+     READ_REGISTRATION_FIELD(NormalizeNameComponentCallback, NormalizeName);
+     READ_REGISTRATION_FIELD(NormalizeContextCleanupCallback, NormalizeCleanup);
+ 
++#ifdef FLTMGR_NATIVE_FAT_VOLUME
++    Capture->Contexts.Count = 0;
++    Capture->Contexts.Types = 0;
++#endif
+     if (Version == FLT_REGISTRATION_VERSION_0203)
+     {
+-        /* Full 2.03 length has been checked, including the section slot.
+-         * Support only the existing lifecycle shape; even an END-only
+-         * operation table is outside this modern profile. */
+-        if (Context || Operations || GenerateName || NormalizeName || NormalizeCleanup)
++        /* Reject even END-only operation tables before reading any rows. */
++        if (Operations || GenerateName || NormalizeName || NormalizeCleanup)
+             return STATUS_NOT_SUPPORTED;
++#ifndef FLTMGR_NATIVE_FAT_VOLUME
++        if (Context) return STATUS_NOT_SUPPORTED;
++#endif
+         RtlCopyMemory(&Tail, Bytes + sizeof(FLT_REGISTRATION), sizeof(Tail));
+         if (Tail.TransactionNotificationCallback ||
+             Tail.NormalizeNameComponentExCallback ||
+             Tail.SectionNotificationCallback)
+             return STATUS_NOT_SUPPORTED;
++#ifdef FLTMGR_NATIVE_FAT_VOLUME
++        if (Context)
++        {
++            NTSTATUS Status = FltpCaptureDiskContexts(Context, &Capture->Contexts);
++            if (!NT_SUCCESS(Status)) return Status;
++            Context = Capture->Contexts.Count ? Capture->Contexts.Rows : NULL;
++        }
++#endif
+     }
+ 
+     /* Pass only the supported prefix to the old registration path. In
+@@ -281,7 +304,7 @@ FltRegisterFilter(_In_ PDRIVER_OBJECT DriverObject,
+                   _In_ const FLT_REGISTRATION *Registration,
+                   _Out_ PFLT_FILTER *RetFilter)
+ {
+-    FLT_REGISTRATION Captured;
++    FLTP_REGISTRATION_CAPTURE Captured;
+     PFLT_FILTER Filter;
+     PLIST_ENTRY Link, Before;
+     ULONG FilterBufferSize;
+@@ -296,7 +319,7 @@ FltRegisterFilter(_In_ PDRIVER_OBJECT DriverObject,
+ 
+     Status = FltpCaptureRegistration(Registration, &Captured);
+     if (!NT_SUCCESS(Status)) return Status;
+-    Registration = &Captured;
++    Registration = &Captured.Prefix;
+ 
+     /* Make sure our namespace callbacks are valid */
+     if ((!Registration->GenerateFileNameCallback && Registration->NormalizeNameComponentCallback) ||
+@@ -376,6 +399,10 @@ FltRegisterFilter(_In_ PDRIVER_OBJECT DriverObject,
+     /* Check if the caller requested any context data */
+     if (Registration->ContextRegistration)
+     {
++#ifdef FLTMGR_NATIVE_FAT_VOLUME
++        Filter->ContextCount203 = Captured.Contexts.Count;
++        Filter->ContextTypes203 = Captured.Contexts.Types;
++#endif
+         /* Register the contexts for this filter */
+         Status = FltpRegisterContexts(Filter, Registration->ContextRegistration);
+         if (!NT_SUCCESS(Status))
+diff --git a/drivers/filters/fltmgr/InstanceContext.c b/drivers/filters/fltmgr/InstanceContext.c
+index aff00728dd1a8d1a35046c4375557d7d3aac73cc..5aeeec9793e706fe26dba074c4f54d5b335bcf0b 100644
+--- a/drivers/filters/fltmgr/InstanceContext.c
++++ b/drivers/filters/fltmgr/InstanceContext.c
+@@ -78,8 +78,29 @@ FltpSupportsDiskInstanceContexts(_In_ PFLT_FILTER Filter)
+            IsFixedRegistration(Filter->SupportedContextsListHead, FLT_INSTANCE_CONTEXT);
+ }
+ 
+-/* FltpRegisterContexts owns immutable, single-bit rows. Validate the WHOLE
+- * list before using its first-per-type index. Zero means absent or unsupported;
++#ifdef FLTMGR_NATIVE_FAT_VOLUME
++/* Shared by early 2.03 capture and ordinary passive 2.00 admission.
++ * The structural check has already established a single context bit. */
++BOOLEAN
++FltpAcceptDiskContext(PCFLT_CONTEXT_REGISTRATION Reg, FLT_CONTEXT_TYPE *Seen)
++{
++    FLT_CONTEXT_TYPE Type = Reg->ContextType;
++    const FLT_CONTEXT_TYPE Allowed = FLT_VOLUME_CONTEXT | FLT_INSTANCE_CONTEXT |
++                                     FLT_STREAM_CONTEXT | FLT_STREAMHANDLE_CONTEXT;
++
++    /* Same-type size selection and custom allocation/free are not supported. */
++    if (!(Type & Allowed) || (*Seen & Type) ||
++        Reg->ContextAllocateCallback || Reg->ContextFreeCallback ||
++        (Reg->Flags & ~FLTFL_CONTEXT_REGISTRATION_NO_EXACT_SIZE_MATCH) ||
++        !Reg->Size || (Reg->Size > MAXUSHORT && Reg->Size != FLT_VARIABLE_SIZED_CONTEXTS))
++        return FALSE;
++    *Seen |= Type;
++    return TRUE;
++}
++#endif
++
++/* FltpRegisterContexts owns immutable, single-bit rows. Require whole-table
++ * approval before using the index. Zero means absent or unsupported;
+  * only the lifecycle caller may accept an actually empty list. */
+ FLT_CONTEXT_TYPE
+ FltpDiskContextTypes(_In_ PFLT_FILTER Filter)
+@@ -96,19 +117,11 @@ FltpDiskContextTypes(_In_ PFLT_FILTER Filter)
+         !Filter->NormalizeNameComponent && !Filter->NormalizeContextCleanup)
+     {
+         FLT_CONTEXT_TYPE Seen = 0;
++        if (Filter->ContextTypes203)
++            return Filter->ContextTypes203;
+         for (; Entry; Entry = Entry->Next)
+-        {
+-            PCFLT_CONTEXT_REGISTRATION Reg = &Entry->Registration;
+-            Type = Reg->ContextType;
+-            /* FIXME: same-type size selection and custom allocation/free
+-             * require their own matching and lifetime contracts. */
+-            if (!(Type & Allowed) || (Seen & Type) ||
+-                Reg->ContextAllocateCallback || Reg->ContextFreeCallback ||
+-                (Reg->Flags & ~FLTFL_CONTEXT_REGISTRATION_NO_EXACT_SIZE_MATCH) ||
+-                !Reg->Size || (Reg->Size > MAXUSHORT && Reg->Size != FLT_VARIABLE_SIZED_CONTEXTS))
++            if (!FltpAcceptDiskContext(&Entry->Registration, &Seen))
+                 return 0;
+-            Seen |= Type;
+-        }
+         return Seen;
+     }
+ #endif
+@@ -209,6 +222,12 @@ FltAllocateContext(_In_ PFLT_FILTER Filter,
+                 Header->Type = ContextType;
+                 Header->Filter = Filter;
+                 Header->Cleanup = Reg->ContextCleanupCallback;
++#ifdef FLTMGR_NATIVE_FAT_VOLUME
++                /* 2.03 also covers Windows 11 callers, which may rely on
++                 * zeroed variable-sized payloads. Fixed sizes have no such ABI. */
++                if (Filter->ContextTypes203 && Reg->Size == FLT_VARIABLE_SIZED_CONTEXTS)
++                    RtlZeroMemory(Header + 1, Size);
++#endif
+                 *ReturnedContext = Header + 1;
+                 return STATUS_SUCCESS;
+             }
+diff --git a/drivers/filters/fltmgr/fltmgrint.h b/drivers/filters/fltmgr/fltmgrint.h
+index 716da8bc7a67b0dfebc66f0f8b1b1f1a1364667c..fdf08704938294eb697327697b7d44b2cbc9b692 100644
+--- a/drivers/filters/fltmgr/fltmgrint.h
++++ b/drivers/filters/fltmgr/fltmgrint.h
+@@ -39,6 +39,21 @@ typedef struct _ALLOCATE_CONTEXT_HEADER
+ 
+ } ALLOCATE_CONTEXT_HEADER, *PALLOCATE_CONTEXT_HEADER;
+ 
++#ifdef FLTMGR_NATIVE_FAT_VOLUME
++/* Passive 2.03 context metadata added by Kundows contributors, 2026-12-15. */
++typedef struct _FLTP_CONTEXT_CAPTURE
++{
++    USHORT Count;
++    FLT_CONTEXT_TYPE Types;
++    FLT_CONTEXT_REGISTRATION Rows[4]; /* Volume, instance, stream, handle. */
++} FLTP_CONTEXT_CAPTURE;
++
++NTSTATUS FltpCaptureDiskContexts(_In_ PCFLT_CONTEXT_REGISTRATION Input,
++                                 _Out_ FLTP_CONTEXT_CAPTURE *Capture);
++BOOLEAN FltpAcceptDiskContext(_In_ PCFLT_CONTEXT_REGISTRATION Reg,
++                              _Inout_ FLT_CONTEXT_TYPE *Seen);
++#endif
++
+ typedef struct _FLT_RESOURCE_LIST_HEAD
+ {
+     ERESOURCE rLock;
+@@ -97,6 +112,11 @@ typedef struct _FLT_FILTER   // size = 0x120
+     UNICODE_STRING Name;
+     UNICODE_STRING DefaultAltitude;
+     FLT_FILTER_FLAGS Flags;
++#ifdef FLTMGR_NATIVE_FAT_VOLUME
++    /* Nonzero only for an immutable, prevalidated passive 2.03 table. */
++    USHORT ContextCount203;
++    FLT_CONTEXT_TYPE ContextTypes203;
++#endif
+     PDRIVER_OBJECT DriverObject;
+     FLT_RESOURCE_LIST_HEAD InstanceList;
+     PVOID VerifierExtension;

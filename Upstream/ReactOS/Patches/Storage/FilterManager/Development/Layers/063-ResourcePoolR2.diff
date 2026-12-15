@@ -1,0 +1,153 @@
+diff --git a/drivers/filters/fltmgr/Object.c b/drivers/filters/fltmgr/Object.c
+index 2aaca9649c028d1bad94de516f82d2786090a5ed..af5e32b8b8a56b29a31fcdaac8ef2e7da8df25a1 100644
+--- a/drivers/filters/fltmgr/Object.c
++++ b/drivers/filters/fltmgr/Object.c
+@@ -78,6 +78,131 @@ FltObjectDereference(_Inout_ PVOID Object)
+     FltpExReleaseRundownProtection(&((PFLT_OBJECT)Object)->RundownRef);
+ }
+ 
++/* The WS03 SP1 pairs enter before the waiting Lite acquire and leave
++ * after release. The acquire return value is a Win32 thread, not status. */
++_Acquires_lock_(_Global_critical_region_)
++_IRQL_requires_max_(APC_LEVEL)
++VOID
++FLTAPI
++FltAcquireResourceExclusive(_Inout_ PERESOURCE Resource)
++{
++    FLT_ASSERT(KeGetCurrentIrql() <= APC_LEVEL);
++    ExEnterCriticalRegionAndAcquireResourceExclusive(Resource);
++}
++
++_Acquires_lock_(_Global_critical_region_)
++_IRQL_requires_max_(APC_LEVEL)
++VOID
++FLTAPI
++FltAcquireResourceShared(_Inout_ PERESOURCE Resource)
++{
++    FLT_ASSERT(KeGetCurrentIrql() <= APC_LEVEL);
++    ExEnterCriticalRegionAndAcquireResourceShared(Resource);
++}
++
++_Releases_lock_(_Global_critical_region_)
++_IRQL_requires_max_(DISPATCH_LEVEL)
++VOID
++FLTAPI
++FltReleaseResource(_Inout_ PERESOURCE Resource)
++{
++    FLT_ASSERT(KeGetCurrentIrql() <= DISPATCH_LEVEL);
++    ExReleaseResourceAndLeaveCriticalRegion(Resource);
++}
++
++typedef struct _FLTP_ALIGNED_POOL_HEADER
++{
++    PVOID Base;
++    PFLT_INSTANCE Instance; /* Identity only; no reference across calls. */
++    ULONG Tag;
++    POOL_TYPE PoolType;
++} FLTP_ALIGNED_POOL_HEADER, *PFLTP_ALIGNED_POOL_HEADER;
++
++PVOID
++FLTAPI
++FltAllocatePoolAlignedWithTag(_In_ PFLT_INSTANCE Instance,
++                              _In_ POOL_TYPE PoolType,
++                              _In_ SIZE_T NumberOfBytes,
++                              _In_ ULONG Tag)
++{
++    PFLT_VOLUME Volume;
++    PFLTP_ALIGNED_POOL_HEADER Header;
++    PVOID Base, Buffer;
++    ULONG Mask, Alignment;
++    SIZE_T Extra;
++    KIRQL Irql = KeGetCurrentIrql();
++
++    /* ARM3 reserves ' GIB' and strips PROTECTED_POOL before checking tags. */
++    if (Irql > DISPATCH_LEVEL || !Instance || !Tag || Tag == ' GIB' || (Tag & PROTECTED_POOL))
++        return NULL;
++    if (PoolType == PagedPool || PoolType == PagedPoolCacheAligned)
++    {
++        if (Irql > APC_LEVEL) return NULL;
++    }
++    else if (PoolType != NonPagedPool && PoolType != NonPagedPoolCacheAligned)
++        return NULL; /* No Nx, session, must-succeed or exception flags on this path. */
++
++    /* The caller's live nonpaged instance pins the volume and its frame DO.
++     * Use the same mask as FltGetVolumeProperties, not SectorSize. */
++    if (!FlagOn(Instance->Base.Flags, FLT_OBFL_TYPE_INSTANCE) ||
++        FlagOn(Instance->Base.Flags, FLT_OBFL_DRAINING))
++        return NULL;
++    Volume = Instance->Volume;
++    if (!Volume || !Volume->DeviceObject || FlagOn(Volume->Base.Flags, FLT_OBFL_DRAINING))
++        return NULL;
++    Mask = Volume->DeviceObject->AlignmentRequirement;
++    if (Mask >= PAGE_SIZE || (Mask & (Mask + 1))) return NULL;
++    Alignment = max(Mask + 1, MEMORY_ALLOCATION_ALIGNMENT);
++    if (PoolType == NonPagedPoolCacheAligned || PoolType == PagedPoolCacheAligned)
++    {
++        /* ARM3 selects the base pool but does not align small blocks for us. */
++        ULONG Cache = KeGetRecommendedSharedDataAlignment();
++        if (!Cache || Cache > PAGE_SIZE || (Cache & (Cache - 1))) return NULL;
++        Alignment = max(Alignment, Cache);
++    }
++
++    /* Allow zero, but never issue a zero-byte Ex request. Bound the entire
++     * page-rounded request to 32 bits even on amd64 (ARM3 pool accounting). */
++    if (!NumberOfBytes) NumberOfBytes = 1;
++    Extra = sizeof(*Header) + Alignment - 1;
++    if (NumberOfBytes > MAXULONG - (PAGE_SIZE - 1) - Extra) return NULL;
++    Base = ExAllocatePoolWithTag(PoolType, NumberOfBytes + Extra, Tag);
++    if (!Base) return NULL;
++
++    Buffer = ALIGN_UP_POINTER_BY((PUCHAR)Base + sizeof(*Header), Alignment);
++    Header = (PFLTP_ALIGNED_POOL_HEADER)Buffer - 1;
++    Header->Base = Base;
++    Header->Instance = Instance;
++    Header->Tag = Tag;
++    Header->PoolType = PoolType;
++    return Buffer;
++}
++
++_IRQL_requires_max_(DISPATCH_LEVEL)
++VOID
++FLTAPI
++FltFreePoolAlignedWithTag(_In_ PFLT_INSTANCE Instance,
++                          _In_ PVOID Buffer,
++                          _In_ ULONG Tag)
++{
++    PFLTP_ALIGNED_POOL_HEADER Header;
++    KIRQL Irql = KeGetCurrentIrql();
++
++    if (Irql > DISPATCH_LEVEL || !Instance || !Buffer || !Tag) return;
++    /* As with ExFreePoolWithTag the caller must be at <= APC_LEVEL for
++     * paged buffers: their prefix is itself pageable. Never chase the
++     * volume or recompute alignment here, including during teardown. */
++    Header = (PFLTP_ALIGNED_POOL_HEADER)Buffer - 1;
++    if (Header->Instance != Instance || Header->Tag != Tag ||
++        (Irql > APC_LEVEL && Header->PoolType != NonPagedPool &&
++         Header->PoolType != NonPagedPoolCacheAligned))
++    {
++        FLT_ASSERT(FALSE);
++        return;
++    }
++    ExFreePoolWithTag(Header->Base, Tag);
++}
++
+ 
+ _Acquires_lock_(_Global_critical_region_)
+ _IRQL_requires_max_(APC_LEVEL)
+diff --git a/drivers/filters/fltmgr/fltmgr.spec b/drivers/filters/fltmgr/fltmgr.spec
+index 7ee14e9d23353198f50b0ed3816014f56c58f967..00cd23ad1bc2656ab3188396f418b60fc1d7c8c7 100644
+--- a/drivers/filters/fltmgr/fltmgr.spec
++++ b/drivers/filters/fltmgr/fltmgr.spec
+@@ -38,6 +38,12 @@
+  @ stdcall FltGetVolumeFromInstance(ptr ptr)
+  @ stdcall FltGetInstanceInformation(ptr long ptr long ptr)
+ 
++181 stdcall FltAcquireResourceExclusive(ptr)
++182 stdcall FltAcquireResourceShared(ptr)
++183 stdcall FltReleaseResource(ptr)
++184 stdcall FltAllocatePoolAlignedWithTag(ptr long ptr long)
++185 stdcall FltFreePoolAlignedWithTag(ptr ptr long)
++
+ 24 stdcall FltLoadFilter(ptr)
+ 25 stdcall FltUnloadFilter(ptr)
+ 26 stdcall FltObjectReference(ptr)

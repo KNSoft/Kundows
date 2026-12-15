@@ -1,0 +1,409 @@
+diff --git a/drivers/filters/fltmgr/CMakeLists.txt b/drivers/filters/fltmgr/CMakeLists.txt
+index 245f750cc55af4c6dd51d8555fa1657b8dd884c7..c251e6c4f8764beafd95dd34d8a9622ad8f0b86c 100644
+--- a/drivers/filters/fltmgr/CMakeLists.txt
++++ b/drivers/filters/fltmgr/CMakeLists.txt
+@@ -10,6 +10,7 @@ list(APPEND SOURCE
+     Context.c
+     Dispatch.c
+     Filter.c
++    InstanceContext.c
+     Interface.c
+     Lib.c
+     Messaging.c
+diff --git a/drivers/filters/fltmgr/DiskLifecycle.c b/drivers/filters/fltmgr/DiskLifecycle.c
+index 8de3b543821e3d73947edc89f6bc72080c896ef1..6d3e70721e289642b1b86698847e7e7f2ceb0fe9 100644
+--- a/drivers/filters/fltmgr/DiskLifecycle.c
++++ b/drivers/filters/fltmgr/DiskLifecycle.c
+@@ -61,7 +61,7 @@ FltpCaptureDiskMount(VOID)
+ static BOOLEAN
+ LifecycleOnly(PFLT_FILTER F)
+ {
+-    return !F->SupportedContextsListHead &&
++    return FltpSupportsDiskInstanceContexts(F) &&
+            (!F->Operations || F->Operations->MajorFunction == IRP_MJ_OPERATION_END) &&
+            !F->GenerateFileName && !F->NormalizeNameComponent && !F->NormalizeContextCleanup;
+ }
+@@ -89,7 +89,13 @@ FltpReleaseDiskInstance(PFLT_INSTANCE I)
+ {
+     if (!InterlockedDecrement((PLONG)&I->Base.PointerCount))
+     {
++        PFLT_CONTEXT Context = I->Context;
+         FLT_ASSERT(FlagOn(I->Base.Flags, FLT_OBFL_DRAINING));
++        /* The last storage ref is exclusive. Keep the slot readable through
++         * teardown callbacks and any outstanding instance references. This
++         * path also retires an unpublished instance after setup declines. */
++        I->Context = NULL;
++        if (Context) FltReleaseContext(Context);
+         FltObjectDereference(I->Volume);
+         FltObjectDereference(I->Filter);
+         ExFreePoolWithTag(I, TAG_INSTANCE);
+@@ -131,6 +137,16 @@ FinishTeardown(PFLT_INSTANCE I, FLT_INSTANCE_TEARDOWN_FLAGS Reason)
+     FltpReleaseDiskInstance(I);
+ }
+ 
++static VOID
++MarkInstanceDeleting(PFLT_INSTANCE I)
++{
++    KIRQL Irql;
++    KeAcquireSpinLock(&I->ContextLock, &Irql);
++    InterlockedOr((PLONG)&I->Base.Flags, FLT_OBFL_DRAINING);
++    I->Flags = INSFL_DELETING;
++    KeReleaseSpinLock(&I->ContextLock, Irql);
++}
++
+ /* Called under LockLifecycle. Ownership of the membership ref passes to
+  * the thread that unlinks; that thread alone calls FinishTeardown. */
+ static VOID
+@@ -156,8 +172,7 @@ ChangeMembership(PFLT_INSTANCE I, BOOLEAN Publish)
+     }
+     else
+     {
+-        InterlockedOr((PLONG)&I->Base.Flags, FLT_OBFL_DRAINING);
+-        I->Flags = INSFL_DELETING;
++        MarkInstanceDeleting(I);
+         RemoveEntryList(&I->Base.PrimaryLink);
+         RemoveEntryList(&I->FilterLink);
+         --V->rCount;
+@@ -217,6 +232,7 @@ AttachOne(PFLT_FILTER F, PFLT_VOLUME V, PCUNICODE_STRING Name,
+                 I->Base.Flags = FLT_OBFL_TYPE_INSTANCE;
+                 I->Base.PointerCount = 1;
+                 ExInitializeRundownProtection(&I->Base.RundownRef);
++                KeInitializeSpinLock(&I->ContextLock);
+                 I->Flags = INSFL_INITING;
+                 I->Filter = F;
+                 I->Volume = V;
+@@ -244,7 +260,7 @@ AttachOne(PFLT_FILTER F, PFLT_VOLUME V, PCUNICODE_STRING Name,
+         UnlockLifecycle();
+         return STATUS_SUCCESS;
+     }
+-    InterlockedOr((PLONG)&I->Base.Flags, FLT_OBFL_DRAINING);
++    MarkInstanceDeleting(I);
+     if (NT_SUCCESS(Status))
+     {
+         /* Accepted client setup racing removal: pair its teardown, but
+diff --git a/drivers/filters/fltmgr/InstanceContext.c b/drivers/filters/fltmgr/InstanceContext.c
+new file mode 100644
+index 0000000000000000000000000000000000000000..06b272305f01876fd0f232933c2aabe4514aef8b
+--- /dev/null
++++ b/drivers/filters/fltmgr/InstanceContext.c
+@@ -0,0 +1,283 @@
++/*
++ * Nonpaged, fixed-size instance contexts.
++ * Copyright (c) 2026 Kundows contributors
++ * SPDX-License-Identifier: MIT
++ *
++ * Permission is hereby granted, free of charge, to any person obtaining a copy
++ * of this software and associated documentation files (the "Software"), to deal
++ * in the Software without restriction, including without limitation the rights
++ * to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
++ * copies of the Software, and to permit persons to whom the Software is
++ * furnished to do so, subject to the following conditions:
++ *
++ * The above copyright notice and this permission notice shall be included in all
++ * copies or substantial portions of the Software.
++ *
++ * THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
++ * IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
++ * FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
++ * AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
++ * LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
++ * OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
++ * SOFTWARE.
++ */
++
++#include "fltmgr.h"
++#include "fltmgrint.h"
++
++typedef struct DECLSPEC_ALIGN(MEMORY_ALLOCATION_ALIGNMENT) _FLTP_INSTANCE_CONTEXT
++{
++    LONG References;
++    LONG Used; /* An attached context is retired, not reusable, after unlink. */
++    ULONG PoolTag;
++    PFLT_FILTER Filter;
++    PFLT_CONTEXT_CLEANUP_CALLBACK Cleanup;
++    WORK_QUEUE_ITEM Work;
++    /* Aligned client payload starts at Header + 1. */
++} FLTP_INSTANCE_CONTEXT, *PFLTP_INSTANCE_CONTEXT;
++
++static BOOLEAN
++IsFixedInstanceRegistration(_In_ const ALLOCATE_CONTEXT_HEADER *Entry)
++{
++    PCFLT_CONTEXT_REGISTRATION Reg = &Entry->Registration;
++
++    /* Accept exactly one ordinary instance definition, not arbitrary context
++     * tables, custom allocators, or variable-size entries. */
++    return !Entry->Next && Reg->ContextType == FLT_INSTANCE_CONTEXT &&
++           !(Reg->Flags & ~FLTFL_CONTEXT_REGISTRATION_NO_EXACT_SIZE_MATCH) &&
++           Reg->Size && Reg->Size <= MAXUSHORT &&
++           !Reg->ContextAllocateCallback && !Reg->ContextFreeCallback;
++}
++
++BOOLEAN
++FltpSupportsDiskInstanceContexts(_In_ PFLT_FILTER Filter)
++{
++    return !Filter->SupportedContextsListHead ||
++           IsFixedInstanceRegistration(Filter->SupportedContextsListHead);
++}
++
++_IRQL_requires_max_(APC_LEVEL)
++NTSTATUS
++FLTAPI
++FltAllocateContext(_In_ PFLT_FILTER Filter,
++                   _In_ FLT_CONTEXT_TYPE ContextType,
++                   _In_ SIZE_T ContextSize,
++                   _In_ POOL_TYPE PoolType,
++                   _Outptr_result_bytebuffer_(ContextSize) PFLT_CONTEXT *ReturnedContext)
++{
++    const ALLOCATE_CONTEXT_HEADER *Entry;
++    PCFLT_CONTEXT_REGISTRATION Reg;
++    PFLTP_INSTANCE_CONTEXT Header;
++    NTSTATUS Status;
++
++    PAGED_CODE();
++    if (!ReturnedContext)
++        return STATUS_INVALID_PARAMETER;
++    *ReturnedContext = NULL;
++    if (!Filter || !ContextSize || !ContextType ||
++        (ContextType & (ContextType - 1)) || !(ContextType & FLT_ALL_CONTEXTS))
++        return STATUS_INVALID_PARAMETER;
++    if (ContextSize > MAXUSHORT)
++        return STATUS_INVALID_BUFFER_SIZE;
++    if (ContextType != FLT_INSTANCE_CONTEXT || PoolType != NonPagedPool)
++        return STATUS_NOT_SUPPORTED;
++
++    /* The allocation, not the instance slot, owns this rundown reference
++     * until after the final cleanup callback and pool free. */
++    Status = FltObjectReference(Filter);
++    if (!NT_SUCCESS(Status))
++        return Status;
++
++    Entry = Filter->SupportedContextsListHead;
++    if (!Filter->SupportedContexts[1]) /* FLT_INSTANCE_CONTEXT: bit 1 */
++        Status = STATUS_FLT_CONTEXT_ALLOCATION_NOT_FOUND;
++    else if (!IsFixedInstanceRegistration(Entry))
++        Status = STATUS_NOT_SUPPORTED;
++    else
++    {
++        Reg = &Entry->Registration;
++        if (ContextSize > Reg->Size ||
++            (ContextSize != Reg->Size &&
++             !(Reg->Flags & FLTFL_CONTEXT_REGISTRATION_NO_EXACT_SIZE_MATCH)))
++            Status = STATUS_FLT_CONTEXT_ALLOCATION_NOT_FOUND;
++        else
++        {
++            Header = ExAllocatePoolWithTag(NonPagedPool, sizeof(*Header) + Reg->Size, Reg->PoolTag);
++            if (Header)
++            {
++                Header->References = 1;
++                Header->Used = 0;
++                Header->PoolTag = Reg->PoolTag;
++                Header->Filter = Filter;
++                Header->Cleanup = Reg->ContextCleanupCallback;
++                *ReturnedContext = Header + 1;
++                return STATUS_SUCCESS;
++            }
++            Status = STATUS_INSUFFICIENT_RESOURCES;
++        }
++    }
++
++    FltObjectDereference(Filter);
++    return Status;
++}
++
++_IRQL_requires_max_(DISPATCH_LEVEL)
++VOID
++FLTAPI
++FltReferenceContext(_In_ PFLT_CONTEXT Context)
++{
++    PFLTP_INSTANCE_CONTEXT Header = (PFLTP_INSTANCE_CONTEXT)Context - 1;
++    InterlockedIncrement(&Header->References);
++}
++
++_IRQL_requires_max_(APC_LEVEL)
++static VOID NTAPI
++DestroyInstanceContext(_In_ PVOID Parameter)
++{
++    PFLTP_INSTANCE_CONTEXT Header = Parameter;
++    PFLT_FILTER Filter = Header->Filter;
++
++    PAGED_CODE();
++    if (Header->Cleanup)
++        Header->Cleanup(Header + 1, FLT_INSTANCE_CONTEXT);
++    ExFreePoolWithTag(Header, Header->PoolTag);
++    FltObjectDereference(Filter);
++}
++
++_IRQL_requires_max_(DISPATCH_LEVEL)
++VOID
++FLTAPI
++FltReleaseContext(_In_ PFLT_CONTEXT Context)
++{
++    PFLTP_INSTANCE_CONTEXT Header = (PFLTP_INSTANCE_CONTEXT)Context - 1;
++
++    if (InterlockedDecrement(&Header->References) != 0)
++        return;
++
++    /* No allocation is permitted to fail at the last DISPATCH-level drop.
++     * The non-unloadable manager owns the routine; the context's filter
++     * rundown reference also pins the mini through deferred cleanup. */
++    if (KeGetCurrentIrql() == DISPATCH_LEVEL)
++    {
++        ExInitializeWorkItem(&Header->Work, DestroyInstanceContext, Header);
++        ExQueueWorkItem(&Header->Work, CriticalWorkQueue);
++    }
++    else
++        DestroyInstanceContext(Header);
++}
++
++_IRQL_requires_max_(APC_LEVEL)
++NTSTATUS
++FLTAPI
++FltGetInstanceContext(_In_ PFLT_INSTANCE Instance,
++                      _Outptr_ PFLT_CONTEXT *Context)
++{
++    PFLT_CONTEXT Current;
++    KIRQL Irql;
++
++    PAGED_CODE();
++    if (!Context)
++        return STATUS_INVALID_PARAMETER;
++    *Context = NULL;
++    if (!Instance)
++        return STATUS_INVALID_PARAMETER;
++
++    /* A valid borrowed (callback) or owned instance pointer pins the slot.
++     * Reads remain legal in teardown, even though writes are closed. */
++    KeAcquireSpinLock(&Instance->ContextLock, &Irql);
++    Current = Instance->Context;
++    if (Current)
++        FltReferenceContext(Current);
++    KeReleaseSpinLock(&Instance->ContextLock, Irql);
++    *Context = Current;
++    return Current ? STATUS_SUCCESS : STATUS_NOT_FOUND;
++}
++
++_IRQL_requires_max_(APC_LEVEL)
++NTSTATUS
++FLTAPI
++FltSetInstanceContext(_In_ PFLT_INSTANCE Instance,
++                      _In_ FLT_SET_CONTEXT_OPERATION Operation,
++                      _In_ PFLT_CONTEXT NewContext,
++                      _Outptr_opt_result_maybenull_ PFLT_CONTEXT *OldContext)
++{
++    PFLTP_INSTANCE_CONTEXT Header;
++    PFLT_CONTEXT Previous = NULL;
++    KIRQL Irql;
++    NTSTATUS Status;
++
++    PAGED_CODE();
++    if (OldContext)
++        *OldContext = NULL;
++    if (!Instance || !NewContext ||
++        (Operation != FLT_SET_CONTEXT_KEEP_IF_EXISTS && Operation != FLT_SET_CONTEXT_REPLACE_IF_EXISTS))
++        return STATUS_INVALID_PARAMETER;
++    Header = (PFLTP_INSTANCE_CONTEXT)NewContext - 1;
++    if (Header->Filter != Instance->Filter)
++        return STATUS_INVALID_PARAMETER;
++
++    KeAcquireSpinLock(&Instance->ContextLock, &Irql);
++    if (FlagOn(Instance->Base.Flags, FLT_OBFL_DRAINING))
++        Status = STATUS_FLT_DELETING_OBJECT;
++    else if (Operation == FLT_SET_CONTEXT_KEEP_IF_EXISTS && Instance->Context)
++    {
++        Status = STATUS_FLT_CONTEXT_ALREADY_DEFINED;
++        if (OldContext)
++        {
++            Previous = Instance->Context;
++            FltReferenceContext(Previous);
++        }
++    }
++    else if (InterlockedCompareExchange(&Header->Used, 1, 0) != 0)
++        Status = STATUS_FLT_CONTEXT_ALREADY_LINKED;
++    else
++    {
++        /* Consume a new slot reference, not the caller's. The old slot
++         * reference goes to the caller or is released after dropping the lock. */
++        FltReferenceContext(NewContext);
++        Previous = Instance->Context;
++        Instance->Context = NewContext;
++        Status = STATUS_SUCCESS;
++    }
++    KeReleaseSpinLock(&Instance->ContextLock, Irql);
++
++    if (OldContext)
++        *OldContext = Previous;
++    else if (Previous)
++        FltReleaseContext(Previous);
++    return Status;
++}
++
++_IRQL_requires_max_(APC_LEVEL)
++NTSTATUS
++FLTAPI
++FltDeleteInstanceContext(_In_ PFLT_INSTANCE Instance,
++                         _Outptr_opt_result_maybenull_ PFLT_CONTEXT *OldContext)
++{
++    PFLT_CONTEXT Previous = NULL;
++    KIRQL Irql;
++    NTSTATUS Status;
++
++    PAGED_CODE();
++    if (OldContext)
++        *OldContext = NULL;
++    if (!Instance)
++        return STATUS_INVALID_PARAMETER;
++
++    KeAcquireSpinLock(&Instance->ContextLock, &Irql);
++    if (FlagOn(Instance->Base.Flags, FLT_OBFL_DRAINING))
++        Status = STATUS_FLT_DELETING_OBJECT;
++    else
++    {
++        Previous = Instance->Context;
++        Instance->Context = NULL;
++        Status = Previous ? STATUS_SUCCESS : STATUS_NOT_FOUND;
++    }
++    KeReleaseSpinLock(&Instance->ContextLock, Irql);
++
++    if (OldContext)
++        *OldContext = Previous;
++    else if (Previous)
++        FltReleaseContext(Previous);
++    return Status;
++}
+diff --git a/drivers/filters/fltmgr/fltmgr.spec b/drivers/filters/fltmgr/fltmgr.spec
+index 842e585a821b020017f9b0e378a5c7b6a3b63194..757c783d356c6d96d1d04fbbc1d09e7e586516a1 100644
+--- a/drivers/filters/fltmgr/fltmgr.spec
++++ b/drivers/filters/fltmgr/fltmgr.spec
+@@ -52,3 +52,9 @@
+ 
+  148 stdcall FltEnumerateInstanceInformationByFilter(ptr long long ptr long ptr)
+  149 stdcall FltEnumerateInstanceInformationByVolume(ptr long long ptr long ptr)
++96 stdcall FltAllocateContext(ptr long ptr long ptr)
++97 stdcall FltReferenceContext(ptr)
++98 stdcall FltReleaseContext(ptr)
++99 stdcall FltGetInstanceContext(ptr ptr)
++100 stdcall FltSetInstanceContext(ptr long ptr ptr)
++101 stdcall FltDeleteInstanceContext(ptr ptr)
+diff --git a/drivers/filters/fltmgr/fltmgrint.h b/drivers/filters/fltmgr/fltmgrint.h
+index ba1e98dd09305c3a0f3f58ec7b8ecb6556c2dd7c..ebb848d75b3f1ab58b0dcec541d88711b8f3988e 100644
+--- a/drivers/filters/fltmgr/fltmgrint.h
++++ b/drivers/filters/fltmgr/fltmgrint.h
+@@ -154,8 +154,8 @@ typedef struct _FLT_INSTANCE   // size = 0x144 (324)
+     LIST_ENTRY FilterLink;
+     LIST_ENTRY DiskSlot;
+     BOOLEAN Querying;
+-    ERESOURCE ContextLock;
+-    PVOID Context; //PCONTEXT_NODE
++    KSPIN_LOCK ContextLock; /* Slot and FLT_OBFL_DRAINING transition. */
++    PFLT_CONTEXT Context;
+     PVOID TrackCompletionNodes; //PRACK_COMPLETION_NODES
+     PVOID CallbackNodes[50]; //PCALLBACK_NODE
+ 
+@@ -354,6 +354,7 @@ NTSTATUS FltpPrepareDiskBinding(PDEVICE_OBJECT Frame, PDEVICE_OBJECT Cdo, PDEVIC
+                                const ULONGLONG *MountCut, PDEVICE_OBJECT *FsVolume);
+ VOID FltpActivateDiskBinding(PDEVICE_OBJECT Frame);
+ VOID FltpCloseDiskBinding(PDEVICE_OBJECT Frame);
++BOOLEAN FltpSupportsDiskInstanceContexts(_In_ PFLT_FILTER Filter);
+ NTSTATUS FltpStartDiskInstances(PFLT_FILTER Filter);
+ VOID FltpRetireFilterInstances(PFLT_FILTER Filter);
+ LONG FltpCompareDiskAltitudes(PFLT_FILTER Left, PFLT_FILTER Right);

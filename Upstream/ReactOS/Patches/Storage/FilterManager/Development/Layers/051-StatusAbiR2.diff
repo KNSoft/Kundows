@@ -1,0 +1,62 @@
+diff --git a/drivers/filters/fltmgr/Misc.c b/drivers/filters/fltmgr/Misc.c
+index 165278bbb1778c9d0a55285b7051fe6b92d4123a..7b2082403dc3196d5e00837cb833e1b8ec486f46 100644
+--- a/drivers/filters/fltmgr/Misc.c
++++ b/drivers/filters/fltmgr/Misc.c
+@@ -112,6 +112,7 @@ FltGetFileNameInformationUnsafe(
+     UNREFERENCED_PARAMETER(FileObject);
+     UNREFERENCED_PARAMETER(Instance);
+     UNREFERENCED_PARAMETER(NameOptions);
++    /* FIXME: No provider for a referenced name from a file object. */
+     *FileNameInformation = NULL;
+     return STATUS_NOT_IMPLEMENTED;
+ }
+@@ -125,6 +126,7 @@ FltGetFileNameInformation(
+ {
+     UNREFERENCED_PARAMETER(CallbackData);
+     UNREFERENCED_PARAMETER(NameOptions);
++    /* FIXME: No provider for a referenced name from callback data. */
+     *FileNameInformation = NULL;
+     return STATUS_NOT_IMPLEMENTED;
+ }
+@@ -146,6 +148,7 @@ FltGetDestinationFileNameInformation(
+     UNREFERENCED_PARAMETER(FileName);
+     UNREFERENCED_PARAMETER(FileNameLength);
+     UNREFERENCED_PARAMETER(NameOptions);
++    /* FIXME: No resolver for the destination directory and target name. */
+     *RetFileNameInformation = NULL;
+     return STATUS_NOT_IMPLEMENTED;
+ }
+@@ -215,3 +218,21 @@ FltGetIrpName(_In_ UCHAR IrpMajorCode)
+         default: return "<Invalid IRP code>";
+     }
+ }
++
++_Must_inspect_result_
++_IRQL_requires_max_(DISPATCH_LEVEL)
++NTSTATUS
++FLTAPI
++FltRequestOperationStatusCallback(
++    _In_ PFLT_CALLBACK_DATA Data,
++    _In_ PFLT_GET_OPERATION_STATUS_CALLBACK CallbackRoutine,
++    _In_opt_ PVOID RequesterContext)
++{
++    UNREFERENCED_PARAMETER(Data);
++    UNREFERENCED_PARAMETER(CallbackRoutine);
++    UNREFERENCED_PARAMETER(RequesterContext);
++
++    /* FIXME: No owned request-time IOPB snapshot or teardown-safe callback
++     * lease to report IoCallDriver's immediate return (not the final IOSB). */
++    return STATUS_NOT_IMPLEMENTED;
++}
+diff --git a/drivers/filters/fltmgr/fltmgr.spec b/drivers/filters/fltmgr/fltmgr.spec
+index c9df31a8d8a601f70a0cb4e700a72b9f3716181f..7ee14e9d23353198f50b0ed3816014f56c58f967 100644
+--- a/drivers/filters/fltmgr/fltmgr.spec
++++ b/drivers/filters/fltmgr/fltmgr.spec
+@@ -84,5 +84,6 @@
+  170 stdcall FltIsOperationSynchronous(ptr)
+  171 stdcall FltIsDirectory(ptr ptr ptr)
+ 
+-# Public diagnostic name only. Operation-status callback @145 remains reserved.
++# Public diagnostic name. Operation-status requests are not implemented.
+  144 stdcall FltGetIrpName(long)
++ 145 stdcall FltRequestOperationStatusCallback(ptr ptr ptr)

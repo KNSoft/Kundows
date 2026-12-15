@@ -1,0 +1,55 @@
+diff --git a/dll/win32/fltlib/management.c b/dll/win32/fltlib/management.c
+index 2b62f7fc4268a24fb36603abb0da438545e6e958..e974e3ca6f009478f433b225864acbd5ead49025 100644
+--- a/dll/win32/fltlib/management.c
++++ b/dll/win32/fltlib/management.c
+@@ -426,14 +426,19 @@ FilterpInstanceFindFirst(ULONG Type, LPCWSTR Name, INSTANCE_INFORMATION_CLASS Cl
+     const BOOL Volume = Type == FLT_CTL_VOLUME_INSTANCE_SEARCH;
+     const SIZE_T Max = Volume ? FLT_CTL_VOLUME_NAME_MAX_CHARS : FILTER_NAME_MAX_CHARS;
+     SIZE_T Chars;
++    DWORD Transferred;
+     HANDLE File;
+     HRESULT hr;
+ 
+     if (Find) *Find = INVALID_HANDLE_VALUE;
+-    if (Bytes) *Bytes = 0;
+     if (!Find || !Bytes || !Name || (Size && !Buffer) || (ULONG)Class > InstanceFullInformation)
++    {
++        if (Bytes) *Bytes = 0;
+         return E_INVALIDARG;
++    }
+     Chars = FilterpBoundName(Name, Max);
++    if (Volume || !Chars || Chars > Max)
++        *Bytes = 0;
+     if (!Chars) return E_INVALIDARG;
+     if (Chars > Max)
+         return Volume ? HRESULT_FROM_WIN32(ERROR_NOT_SUPPORTED) : E_INVALIDARG;
+@@ -443,7 +448,8 @@ FilterpInstanceFindFirst(ULONG Type, LPCWSTR Name, INSTANCE_INFORMATION_CLASS Cl
+     Bind.Data.Offset = sizeof(Bind.Data);
+     Bind.Data.Length = (USHORT)(Chars * sizeof(WCHAR));
+     CopyMemory(Bind.Name, Name, Bind.Data.Length);
+-    hr = FilterpOpenManagement(&Bind.Open, sizeof(Bind.Open) + sizeof(Bind.Data) + Bind.Data.Length, Bytes, &File);
++    hr = FilterpOpenManagement(&Bind.Open, sizeof(Bind.Open) + sizeof(Bind.Data) + Bind.Data.Length,
++                                Volume ? Bytes : &Transferred, &File);
+     if (SUCCEEDED(hr))
+     {
+         hr = FilterpReadInstance(Type, File, IOCTL_FILTER_FIND_FIRST, Class, Buffer, Size, Bytes);
+@@ -452,6 +458,19 @@ FilterpInstanceFindFirst(ULONG Type, LPCWSTR Name, INSTANCE_INFORMATION_CLASS Cl
+         else
+             *Find = File;
+     }
++    else if (!Volume)
++    {
++        /* A path still reports zero, but must not mask an earlier manager error. */
++        SIZE_T i;
++        for (i = 0; i < Chars; ++i)
++        {
++            if (Bind.Name[i] == L'\\')
++            {
++                *Bytes = 0;
++                break;
++            }
++        }
++    }
+     return hr;
+ }
+ 

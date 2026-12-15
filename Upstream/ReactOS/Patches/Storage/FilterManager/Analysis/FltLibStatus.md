@@ -2,7 +2,7 @@
 
 > The joined host fixture runs both pairs of status controls: direct 045 transport and public 050 query/Next. The standalone and RC2 measurements below retain their original scopes.
 
-On the [ReactOS pin][pin], `FilterLoad` and `FilterUnload` translated the request's `NTSTATUS` to a DOS error before building an `HRESULT`. The pin's DOS table does not know the FLT facility: “filter not found” and “client refused” could both become `0x8007013D` (message ID not found). [045](../045-FltLibManagementStatus.patch) keeps the native result until the DLL can distinguish those outcomes.
+On the [ReactOS pin][pin], `FilterLoad` and `FilterUnload` translated the request's `NTSTATUS` to a DOS error before building an `HRESULT`. The pin's DOS table does not know the FLT facility: “filter not found” and “client refused” could both become `0x8007013D` (message ID not found). [045](../Development/Layers/023-045-FltLibManagementStatus.diff) keeps the native result until the DLL can distinguish those outcomes.
 
 ## Credit and Windows reference
 

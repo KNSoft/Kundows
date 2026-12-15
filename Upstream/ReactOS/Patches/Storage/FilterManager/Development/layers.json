@@ -1,0 +1,775 @@
+{
+  "S": "bcfeceb2b8d2def8737bce9ffb3c7e93756b2589",
+  "pin": "4fbbefd614b218afd3f0cbf09aa32998ea3ad7a6",
+  "pin_tree": "4235676edbfe14f665fbb72c5ad712d55e123d9f",
+  "loader_blob": "c25ae2c8e02669ac6564c08d2d515517f2d7f450",
+  "R2_seals_sha256": {
+    "NativeDevelopmentReplay": "1de8787bc7a067b369465e366f80ef0e47c0d8f4c9f66af929030b2581873a78",
+    "NativePublicOperationStatus": "924a6b9cb0d50e754ed8eb57ac78a0a1deead2b0891eb2d65b6834a84c799334",
+    "NativeUnsupportedContract": "7a234a1ed15eec986061b526fc05497788da4e9696e6ba8092afc61f4d59fefb",
+    "NativeReadSetOwner": "0615e4c6c7295142f73792424a620bcb05fc37d3f3e13ede86df3d79dc4fb9c7",
+    "NativeReadSetHandoff": "6cc449d27467a055597572a6ef8932709bc4eed24c482206dd74b40b59fdd74a"
+  },
+  "R2_prefix": {
+    "lineage.json": "c3966f9d34511841a2cfbaa76d15159f353609d944a021cf316f2f104a590803",
+    "originals.zip": "949753c59ee860d9218fab26a08f4c66f979c3e032e87d11b186e16afd51559d"
+  },
+  "R2_reviews_sha256": {
+    "NativeCoreJoinReview/REPORT.md": "bbb722f8efb2ab1dfb3787b1081bce47527e269035fd652a5f168bb76bb61cd3",
+    "NativePublicObjectQueryReview/REPORT.md": "a810766429ccad731d95dc2f9ce108e90570eed29e5b3143223f54654d0a8b1c",
+    "OrdinaryDataPlane/PublicCreateOwner/RetirementRepair/IndependentAdmission/README.md": "96a98dedc87de67d8669fa2925e9120faf2017735df53bc08026d4d80a0e23bb",
+    "OrdinaryDataPlane/PublicCreateOwner/RetirementRepair/IndependentAdmission/SOURCES.md": "8e0e9406b3e3b85574bf8c692b2d8d20e3c275ffd7ca799d15aab0e9c48f3d90",
+    "NativeStreamContexts/IndependentAdmission/Review.md": "7db9d16588b8f97167cbea28aa4faabff44daad801972838aa20fff8ec405696",
+    "NativeStreamContexts/DirectoryQualification/IndependentAdmission/Review.md": "a08d363b4b16bd4654755ceb3fadb9534f51ee4322228c66015a32301cd986f5",
+    "NativeInstanceControlCompletion/IndependentAdmission/REPORT.md": "35412cb172fffa834250e653c6e57060a3fddfe8c6ccf60f3fda9f89c6e8003e",
+    "NativeInstanceControlCompletion/IndependentAdmission/SOURCES.md": "abfb4a97ce8a7f7993bc792429215d58c062c5f15af6ed770638e1bf17120744",
+    "NativePublicOperationStatusReview/REPORT.md": "5e0514e05005302a4b51cd1fcbf93f98001e86171391b3274cb0cb017931ab52",
+    "NativeUnsupportedContractReview/REPORT.md": "6900c4d90d0eb227c63a2a194e644d9e76fd043b4dfe840f495f745bd1cd1bbc",
+    "NativeReadSetHandoffReview/REPORT.md": "b2496e2f0d6b9b9314e46c857165c41483ba00fe413026e3a8e4583b6608b1be"
+  },
+  "licenses_sha256": {
+    "licenses/Kundows-MIT.txt": "b0ce9936e640f4db9c84c143ca94d1e4fe00b98a2255bd1e7788926d2b5e5b88",
+    "licenses/ReactOS-COPYING": "5dd08524bb37f07b4a6f548439ffcd8ec0444bc0ae92e0fe929ea70185cdbc62"
+  },
+  "layers": [
+    {
+      "order": 1,
+      "origin": "bcfeceb2b8d2def8737bce9ffb3c7e93756b2589:Upstream/ReactOS/Patches/BuildSystem/Spec2DefCppExports/Spec2DefCppExports.patch",
+      "sha256": "63849f43fd8be666e2eed5568c80c41e626691ee27b0766e3325a17b1728a997",
+      "bytes": 1873,
+      "before_tree": "4235676edbfe14f665fbb72c5ad712d55e123d9f",
+      "after_tree": "c9c70c8762ebffc83a0796a44a40529ced46c40b"
+    },
+    {
+      "order": 2,
+      "origin": "bcfeceb2b8d2def8737bce9ffb3c7e93756b2589:Upstream/ReactOS/Patches/BuildSystem/FreeLdrTargetFile/FreeLdrTargetFile.patch",
+      "sha256": "c840ba4fe4dc77fa7c8f10319c9a7097fab91fa90a7dc07f9af9ac1d5d40cfed",
+      "bytes": 1035,
+      "before_tree": "c9c70c8762ebffc83a0796a44a40529ced46c40b",
+      "after_tree": "109051ae5257c048f90d3d4dd294bdcd92abf7ea"
+    },
+    {
+      "order": 3,
+      "origin": "bcfeceb2b8d2def8737bce9ffb3c7e93756b2589:Upstream/ReactOS/Patches/BuildSystem/GeneratedHeaderDeps/GeneratedHeaderDeps.patch",
+      "sha256": "5317c159b0730566dbb38bab4817aa413f47f90348d6fb26cb92bb1f0dc955a1",
+      "bytes": 1465,
+      "before_tree": "109051ae5257c048f90d3d4dd294bdcd92abf7ea",
+      "after_tree": "44e2fb36c739a082c549a8d50816bb9438e8f9d4"
+    },
+    {
+      "order": 4,
+      "origin": "bcfeceb2b8d2def8737bce9ffb3c7e93756b2589:Upstream/ReactOS/Patches/BuildSystem/VSMediaDeps/VSMediaDeps.patch",
+      "sha256": "36210c93bbdf993c004317d3281a52bb1a5a6e99e8adc5ae1c5540ccab5dc325",
+      "bytes": 2339,
+      "before_tree": "44e2fb36c739a082c549a8d50816bb9438e8f9d4",
+      "after_tree": "09fd49823bb7b18c224f6c7d4fc6c484b454530f"
+    },
+    {
+      "order": 5,
+      "origin": "bcfeceb2b8d2def8737bce9ffb3c7e93756b2589:Upstream/ReactOS/Patches/BuildSystem/OEMMedia/OEMMedia.patch",
+      "sha256": "791d7baf9210b98e664d881d191845bca989dc93953b156a4bf4f4d9c7d2a7cc",
+      "bytes": 3613,
+      "before_tree": "09fd49823bb7b18c224f6c7d4fc6c484b454530f",
+      "after_tree": "d84da2dec2ac9b158cb1ad203bf3de019b365603"
+    },
+    {
+      "order": 6,
+      "origin": "bcfeceb2b8d2def8737bce9ffb3c7e93756b2589:Upstream/ReactOS/Patches/Kernel/IoSyncStatus/IoSyncStatus.patch",
+      "sha256": "f97259a71e0d3759c293443631a3c19a1160d798f767fc1a2e589dbfd5afe1d0",
+      "bytes": 5271,
+      "before_tree": "d84da2dec2ac9b158cb1ad203bf3de019b365603",
+      "after_tree": "53f8a825e5fc6b25358b4892f58cac9aec5a42b7"
+    },
+    {
+      "order": 7,
+      "origin": "bcfeceb2b8d2def8737bce9ffb3c7e93756b2589:Upstream/ReactOS/Patches/Kernel/KdAutoProbe/KdAutoProbe.patch",
+      "sha256": "85b2edb8e4beb01ee5f7a38ce0cb9a22ee864cb6e991bc1986eda3507b272cb2",
+      "bytes": 3765,
+      "before_tree": "53f8a825e5fc6b25358b4892f58cac9aec5a42b7",
+      "after_tree": "1f294dc60a8b41c3397de33236429dc6c01063ba"
+    },
+    {
+      "order": 8,
+      "origin": "bcfeceb2b8d2def8737bce9ffb3c7e93756b2589:Upstream/ReactOS/Patches/Kernel/RtcPeriodic/RtcPeriodic.patch",
+      "sha256": "3af3d23847ab75bd4a056fa77307a052fd2df03929871ea0b737456740f0b54c",
+      "bytes": 3053,
+      "before_tree": "1f294dc60a8b41c3397de33236429dc6c01063ba",
+      "after_tree": "e32e9debe2db043d7f735d747385d9fc6951cf97"
+    },
+    {
+      "order": 9,
+      "origin": "bcfeceb2b8d2def8737bce9ffb3c7e93756b2589:Upstream/ReactOS/Patches/Storage/MMFlushWriteErrors/MmFlushStatus.patch",
+      "sha256": "936fb906927568603ce1aedf2dc7eb9f43dccf7a598daade872ffb62771182b5",
+      "bytes": 5450,
+      "before_tree": "e32e9debe2db043d7f735d747385d9fc6951cf97",
+      "after_tree": "0ab39e8d36cbaef65f29eaa025f486883f402b49"
+    },
+    {
+      "order": 10,
+      "origin": "bcfeceb2b8d2def8737bce9ffb3c7e93756b2589:Upstream/ReactOS/Patches/Storage/FAT32VolumeFlush/CcBcbOwnership.patch",
+      "sha256": "53279097c7282e2be88afa2230d7162efbb72f3491c0f7ea1bb585d37d4830b8",
+      "bytes": 70318,
+      "before_tree": "0ab39e8d36cbaef65f29eaa025f486883f402b49",
+      "after_tree": "87b1f0ce86a8fc8238022556460a7b5f2a187793"
+    },
+    {
+      "order": 11,
+      "origin": "bcfeceb2b8d2def8737bce9ffb3c7e93756b2589:Upstream/ReactOS/Patches/Graphics/VBoxVGATextMode/SetupBootFramebuffer.patch",
+      "sha256": "9843a1d81537068339abf8bd68a406f8007c3353ec7fa656f39b28eb46121f05",
+      "bytes": 21738,
+      "before_tree": "87b1f0ce86a8fc8238022556460a7b5f2a187793",
+      "after_tree": "df9900891e8bdf70868ebef7b815559093e90f54"
+    },
+    {
+      "order": 12,
+      "origin": "bcfeceb2b8d2def8737bce9ffb3c7e93756b2589:Upstream/ReactOS/Patches/Graphics/UserInitUnlock/UserInitUnlock.patch",
+      "sha256": "5420bf264100f5753963615e225e6768e3bf65efdc9539c4be3fd848121ac7be",
+      "bytes": 985,
+      "before_tree": "df9900891e8bdf70868ebef7b815559093e90f54",
+      "after_tree": "0080dfab9530bb929a4a559751453d4c9d80d5c1"
+    },
+    {
+      "order": 13,
+      "origin": "bcfeceb2b8d2def8737bce9ffb3c7e93756b2589:Upstream/ReactOS/Patches/Graphics/MonitorTargetRelation/MonitorRelationCompletion.patch",
+      "sha256": "57ad7f4f02d26b7244f771a31e927e64d96424b9395b7940ab91145e2a2cd86f",
+      "bytes": 3349,
+      "before_tree": "0080dfab9530bb929a4a559751453d4c9d80d5c1",
+      "after_tree": "b937b7ec3e48547950b3a4ae55aca2ef9cf7c82d"
+    },
+    {
+      "order": 14,
+      "origin": "bcfeceb2b8d2def8737bce9ffb3c7e93756b2589:Upstream/ReactOS/Patches/Graphics/MonitorListCompletion/MonitorListCompletion.patch",
+      "sha256": "1f8b82806353a9c69936fe46ef60bb625f5444b3cfd0c1d2dfad8862f7052df3",
+      "bytes": 3677,
+      "before_tree": "b937b7ec3e48547950b3a4ae55aca2ef9cf7c82d",
+      "after_tree": "31e9f5ec92ddd2b699cecda69439216c0148bbcf"
+    },
+    {
+      "order": 15,
+      "origin": "bcfeceb2b8d2def8737bce9ffb3c7e93756b2589:Upstream/ReactOS/Patches/Applications/SortEof/SortEof.patch",
+      "sha256": "84259c1db2f337b777871f4f7f99f39dd91e109fbb82196cf234be48c8f708be",
+      "bytes": 1163,
+      "before_tree": "31e9f5ec92ddd2b699cecda69439216c0148bbcf",
+      "after_tree": "4f992ab66729fb69f3595e261ea8b7c5952d27c3"
+    },
+    {
+      "order": 16,
+      "origin": "bcfeceb2b8d2def8737bce9ffb3c7e93756b2589:Upstream/ReactOS/Patches/Applications/WhereScopedSearch/WhereScoped.patch",
+      "sha256": "b8a4720b560a1392f80748ff4f98a3bd2226492350f04bee712e18d7ba534345",
+      "bytes": 2908,
+      "before_tree": "4f992ab66729fb69f3595e261ea8b7c5952d27c3",
+      "after_tree": "2d4f80a4212519896ad0829e69d8e16399f01b92"
+    },
+    {
+      "order": 17,
+      "origin": "bcfeceb2b8d2def8737bce9ffb3c7e93756b2589:Upstream/ReactOS/Patches/Applications/NotepadMixedLineEndings/NotepadMajorityEol.patch",
+      "sha256": "9afc6d60c567b3955b5b88547fd66e1cf17d82959613762f2fb5b2a08e5480e6",
+      "bytes": 1063,
+      "before_tree": "2d4f80a4212519896ad0829e69d8e16399f01b92",
+      "after_tree": "722841b37f78ca58ba2ad9f425cc226e6bcef0e7"
+    },
+    {
+      "order": 18,
+      "origin": "bcfeceb2b8d2def8737bce9ffb3c7e93756b2589:Upstream/ReactOS/Patches/Storage/FilterManager/005-InstallFltMgrDriver.patch",
+      "sha256": "0f5df5f42501984b869ef5b0970f8dc2454b29152463ea61f1aad56ba7f70c15",
+      "bytes": 519,
+      "before_tree": "722841b37f78ca58ba2ad9f425cc226e6bcef0e7",
+      "after_tree": "337c3ec5e0cd84ebd1a6f1e437c6ecb4ba5aebed"
+    },
+    {
+      "order": 19,
+      "origin": "bcfeceb2b8d2def8737bce9ffb3c7e93756b2589:Upstream/ReactOS/Patches/Storage/FilterManager/010-FilterLifetime.patch",
+      "sha256": "a115975839d7452604484886a84d1cc68864b3c0db572feecf89fb88b9b6b3a1",
+      "bytes": 78827,
+      "before_tree": "337c3ec5e0cd84ebd1a6f1e437c6ecb4ba5aebed",
+      "after_tree": "a1d89221f7cbebd3f251804b9dc631227b4dd019"
+    },
+    {
+      "order": 20,
+      "origin": "bcfeceb2b8d2def8737bce9ffb3c7e93756b2589:Upstream/ReactOS/Patches/Storage/FilterManager/012-RegistrationIrql.patch",
+      "sha256": "2b2575a10e0991ed086f8a83be098f57baeced95a2ca5c4216d9bde928c9d470",
+      "bytes": 31299,
+      "before_tree": "a1d89221f7cbebd3f251804b9dc631227b4dd019",
+      "after_tree": "92069cbb40a8ca3b29e6898327ec8d75efdcffb3"
+    },
+    {
+      "order": 21,
+      "origin": "bcfeceb2b8d2def8737bce9ffb3c7e93756b2589:Upstream/ReactOS/Patches/Storage/FilterManager/020-FilesystemServiceUnload.patch",
+      "sha256": "d9a69795494b1c528ef61a5a956f535d235e2d106c9f701636ef269292fe4d50",
+      "bytes": 29890,
+      "before_tree": "92069cbb40a8ca3b29e6898327ec8d75efdcffb3",
+      "after_tree": "ad395a145531095e4a78d82f14360ec90765f675"
+    },
+    {
+      "order": 22,
+      "origin": "bcfeceb2b8d2def8737bce9ffb3c7e93756b2589:Upstream/ReactOS/Patches/Storage/FilterManager/030-RegisteredFilterQueries.patch",
+      "sha256": "a660071298aecc52ae4d39662c0afcc054d23096df43bbe8daff181e4db765b5",
+      "bytes": 25387,
+      "before_tree": "ad395a145531095e4a78d82f14360ec90765f675",
+      "after_tree": "2928a2dbe45397cc5dddd12983d94bcd70fa56ec"
+    },
+    {
+      "order": 23,
+      "origin": "bcfeceb2b8d2def8737bce9ffb3c7e93756b2589:Upstream/ReactOS/Patches/Storage/FilterManager/045-FltLibManagementStatus.patch",
+      "sha256": "770abaa684534071c3432d4879ca5d4505943cb444b98a81df7f6bf68711e35f",
+      "bytes": 7520,
+      "before_tree": "2928a2dbe45397cc5dddd12983d94bcd70fa56ec",
+      "after_tree": "5c47c63a0204e964b54eb547036b2d0087cf300a"
+    },
+    {
+      "order": 24,
+      "origin": "bcfeceb2b8d2def8737bce9ffb3c7e93756b2589:Upstream/ReactOS/Patches/Storage/FilterManager/050-FltLibFilterQuery.patch",
+      "sha256": "d45b015b9e4235c80682b9a712b1581f0022ef9229dc695ed2bb0f304b383f85",
+      "bytes": 9412,
+      "before_tree": "5c47c63a0204e964b54eb547036b2d0087cf300a",
+      "after_tree": "9c82d065732275f0fa94705076b0d14c3e2b2c38"
+    },
+    {
+      "order": 25,
+      "origin": "bcfeceb2b8d2def8737bce9ffb3c7e93756b2589:Upstream/ReactOS/Patches/Storage/FilterManager/060-AggregateBasicFilterQueries.patch",
+      "sha256": "bdfc462ed30d51641f117a2f123ac21d8a8d27e21eebbc9593de7fe935a8807f",
+      "bytes": 10977,
+      "before_tree": "9c82d065732275f0fa94705076b0d14c3e2b2c38",
+      "after_tree": "fa736d3a1e662d68c119cc5090005455482dde3d"
+    },
+    {
+      "order": 26,
+      "origin": "bcfeceb2b8d2def8737bce9ffb3c7e93756b2589:Upstream/ReactOS/Patches/Storage/FilterManager/090-DefaultPortSecurity.patch",
+      "sha256": "ba3d3f97a5b6a86e2accadedf7e4a739eb0e3dfee111822fe8164f5db6f275d4",
+      "bytes": 2554,
+      "before_tree": "fa736d3a1e662d68c119cc5090005455482dde3d",
+      "after_tree": "da9f68d84e7fc8ff0c45ccd455b411b6703d1852"
+    },
+    {
+      "order": 27,
+      "origin": "bcfeceb2b8d2def8737bce9ffb3c7e93756b2589:Upstream/ReactOS/Patches/Storage/FilterManager/090-PublicPushLocks.patch",
+      "sha256": "eba0473134e766208cb00e24f97dabcb87b83116ff95bafaeb4af21419570662",
+      "bytes": 1859,
+      "before_tree": "da9f68d84e7fc8ff0c45ccd455b411b6703d1852",
+      "after_tree": "2366cdaa35b36e3231b14ea5c5181e87cfe13448"
+    },
+    {
+      "order": 28,
+      "origin": "bcfeceb2b8d2def8737bce9ffb3c7e93756b2589:Upstream/ReactOS/Patches/Storage/FilterManager/100-FltLibVolumeDosName.patch",
+      "sha256": "792301f78b2ac4f4e86c17d782c4f311cbb7c5baff0bde48903c81ff24419d11",
+      "bytes": 5006,
+      "before_tree": "2366cdaa35b36e3231b14ea5c5181e87cfe13448",
+      "after_tree": "af7d4fd32740b4451e1072e5d5495f729dea74e8"
+    },
+    {
+      "order": 29,
+      "origin": "NativeVolumeJoin/070-FastFatVolumeDetach.patch",
+      "sha256": "34f98a7bfa757756db5cf79fd02072ad536caecf173152d9b6e0b5d5bbbe3aeb",
+      "bytes": 15759,
+      "before_tree": "af7d4fd32740b4451e1072e5d5495f729dea74e8",
+      "after_tree": "e73cade0a1b8eeb4db1c7884aae4244ec9314e29",
+      "file": "Layers/029-070-FastFatVolumeDetach.diff"
+    },
+    {
+      "order": 30,
+      "origin": "NativeVolumeJoin/080-DiskInstanceLifecycle-Rebased.patch",
+      "sha256": "9e4c1eea2133f49c57bf59bb1609d233442dc3ef40e80b254ea15a80ffccd274",
+      "bytes": 58890,
+      "before_tree": "e73cade0a1b8eeb4db1c7884aae4244ec9314e29",
+      "after_tree": "5513d4eda3b72d4a7afb56718d3e5c628bf59958",
+      "file": "Layers/030-080-DiskInstanceLifecycle-Rebased.diff"
+    },
+    {
+      "order": 31,
+      "origin": "NativeVolumeJoin/082-NativeMountedFastFat.patch",
+      "sha256": "31a920ee664fdaaff6e8f3bac71fd4612695cb4538e81a4a4694328c24f56707",
+      "bytes": 44795,
+      "before_tree": "5513d4eda3b72d4a7afb56718d3e5c628bf59958",
+      "after_tree": "909e671c95b4b3a781926cc034bd731e7538c842",
+      "file": "Layers/031-082-NativeMountedFastFat.diff"
+    },
+    {
+      "order": 32,
+      "origin": "NativeVolumeJoin/RegistrationCompat.patch",
+      "sha256": "a787ee0edf06a30562f17f3cee6cb833f546d0dff8ddc484c39dda3d6c8508a6",
+      "bytes": 6646,
+      "before_tree": "909e671c95b4b3a781926cc034bd731e7538c842",
+      "after_tree": "4e09f46416d1968cc354b97f1b67ad2969b5febb",
+      "file": "Layers/032-RegistrationCompat.diff"
+    },
+    {
+      "order": 33,
+      "origin": "NativeVolumeJoin/082-Review-NativeFatStorage.patch",
+      "sha256": "230bdb5e2dd5ebc8821fa619028d9f948cd650e8d7e1b665e45ee162691c674b",
+      "bytes": 6240,
+      "before_tree": "4e09f46416d1968cc354b97f1b67ad2969b5febb",
+      "after_tree": "2c8ebd7559f7e864445045f6192891c56f3bea1b",
+      "file": "Layers/033-082-Review-NativeFatStorage.diff"
+    },
+    {
+      "order": 34,
+      "origin": "NativeControlPlane/layers/130-PublicVolumeQueries.patch",
+      "sha256": "ab03ce9dd157092a2ed8abbf335eb6539842f6ae454b9982460b35574bd3a048",
+      "bytes": 7507,
+      "before_tree": "2c8ebd7559f7e864445045f6192891c56f3bea1b",
+      "after_tree": "e5bc3c7eb5ad144e55371925807947a580c5fc27",
+      "file": "Layers/034-130-PublicVolumeQueries.diff"
+    },
+    {
+      "order": 35,
+      "origin": "NativeControlPlane/layers/135-VolumeNameQuery.patch",
+      "sha256": "c46ba377b1ccf35cb54056bcc8ed5021650a00d412c6f8ae78453b126b1da05d",
+      "bytes": 7618,
+      "before_tree": "e5bc3c7eb5ad144e55371925807947a580c5fc27",
+      "after_tree": "7db996d765df17811da585c4b9ed936cecea8651",
+      "file": "Layers/035-135-VolumeNameQuery.diff"
+    },
+    {
+      "order": 36,
+      "origin": "NativeControlPlane/layers/136-BasicVolumeEnumeration.patch",
+      "sha256": "d5fb06cde2dc1c383413d4981aec2887fbb9fed45530fc9a5b34ff5cbef87a6a",
+      "bytes": 17745,
+      "before_tree": "7db996d765df17811da585c4b9ed936cecea8651",
+      "after_tree": "c9fbed8b1cdcc930729bd4a20e1ed65199803960",
+      "file": "Layers/036-136-BasicVolumeEnumeration.diff"
+    },
+    {
+      "order": 37,
+      "origin": "NativeControlPlane/layers/ManualAttach.patch",
+      "sha256": "01d82ddf7e3933ba1f1ee3a10923d1a6e89a4746e8d5ea424b262c619d1e5c12",
+      "bytes": 22525,
+      "before_tree": "c9fbed8b1cdcc930729bd4a20e1ed65199803960",
+      "after_tree": "66384454ad7f928990b2a240a3f7f8dd3f1f816c",
+      "file": "Layers/037-ManualAttach.diff"
+    },
+    {
+      "order": 38,
+      "origin": "NativeControlPlane/layers/InstanceEnumeration.patch",
+      "sha256": "de7fdfed5910fad57c9cb0a5d1596ed6a03540d049ff344af073003c4cd9a0c8",
+      "bytes": 35738,
+      "before_tree": "66384454ad7f928990b2a240a3f7f8dd3f1f816c",
+      "after_tree": "2c6b5f466d99fe8527ece2609db8beadfe675035",
+      "file": "Layers/038-InstanceEnumeration.diff"
+    },
+    {
+      "order": 39,
+      "origin": "NativeControlPlane/optional/InstanceRelations.patch",
+      "sha256": "18e76e7c518a45b80afd69ad91df4d4ef0104bbb078e3f7cc4e2954f4fc0b0a0",
+      "bytes": 4742,
+      "before_tree": "2c6b5f466d99fe8527ece2609db8beadfe675035",
+      "after_tree": "2d721b301f929e921517e1e34d50c1d5f9b7730d",
+      "file": "Layers/039-InstanceRelations.diff"
+    },
+    {
+      "order": 40,
+      "origin": "NativeManagementJoin/131-NativeManagementInstanceContexts.patch",
+      "sha256": "45560c7421666f797e13c626937712f65101635407f5ecc51a4c73c0f74efdbc",
+      "bytes": 15465,
+      "before_tree": "2d721b301f929e921517e1e34d50c1d5f9b7730d",
+      "after_tree": "1f436e65a0a6cde59a6396030c529332d73f255c",
+      "file": "Layers/040-131-NativeManagementInstanceContexts.diff"
+    },
+    {
+      "order": 41,
+      "origin": "NativeManagementJoin/X1-NativeManagementVolumeContexts.patch",
+      "sha256": "85f72b9235a03ddca3c148f05eb6987bafe89123f9af99828317fc3680d5b548",
+      "bytes": 23744,
+      "before_tree": "1f436e65a0a6cde59a6396030c529332d73f255c",
+      "after_tree": "fa71ba9db37039bc6484c8ef5287045a3d806cca",
+      "file": "Layers/041-X1-NativeManagementVolumeContexts.diff"
+    },
+    {
+      "order": 42,
+      "origin": "OrdinaryDataPlane/PublicCreateOwner/PublicCreateOwner.patch",
+      "sha256": "9157a5b42f89560d689f544fc6f593127af394ecb1b2b1eade7574477d9cec98",
+      "bytes": 34873,
+      "before_tree": "fa71ba9db37039bc6484c8ef5287045a3d806cca",
+      "after_tree": "7e70173f0986a99bd16090fe0762290b4478aada",
+      "seal_sha256": "bd3953cc47ad86fe4ca2280a3ec8d018e1809c3615b02708663b0b3560c50aa2",
+      "replay_sha256": "b5544cf03ead3e30c507cc19968bd8ca93d4d707e55c227af631e7b82a207e19",
+      "path_count": 8,
+      "file": "Layers/042-PublicCreateOwner.diff"
+    },
+    {
+      "order": 43,
+      "origin": "OrdinaryDataPlane/PublicCreateOwner/RetirementRepair/RetirementRepair.patch",
+      "sha256": "81bec3383aef463d8018e142b4e016f9605ec67a8dc68c4320e31924b5947f22",
+      "bytes": 19639,
+      "before_tree": "7e70173f0986a99bd16090fe0762290b4478aada",
+      "after_tree": "1e74c8f7c3ddd73e8ddbb4724b101fe61770c96d",
+      "seal_sha256": "fc67004d1dd51ff6e558318e74a94f8f9c535e1bbf782d761925fdeb97ef56a6",
+      "replay_sha256": "25338232ed2ec43856c59de2620b1fdd5c7068928b71e73c2e1d085d82c65f7a",
+      "path_count": 5,
+      "file": "Layers/043-RetirementRepair.diff"
+    },
+    {
+      "order": 44,
+      "origin": "NativeCoreJoin/NativeCoreJoin.patch",
+      "sha256": "44c59d40e4b4ceb3a3f33bf15a827968c01b29a204689cc7bc9536a1b95adf89",
+      "bytes": 21430,
+      "before_tree": "1e74c8f7c3ddd73e8ddbb4724b101fe61770c96d",
+      "after_tree": "00cfd3896894a2a3fb25f8b25b8553676a76bc33",
+      "seal_sha256": "f5bc72d627f773aad07e95f6e73f1b4df2cf93349ce4eca367a2c604aa6213ee",
+      "replay_sha256": "bc1b464b2b4dad15514df12160233cb5dbf2d2c04ba37b0389fdc85d5bfd8399",
+      "path_count": 4,
+      "file": "Layers/044-NativeCoreJoin.diff"
+    },
+    {
+      "order": 45,
+      "origin": "NativeCoreInstanceJoin/NativeCoreInstanceJoin.patch",
+      "sha256": "e9bf4f41b45aa1bad8116f3fb274402f6381fa80ee122d9a60087c8953b3b45a",
+      "bytes": 53640,
+      "before_tree": "00cfd3896894a2a3fb25f8b25b8553676a76bc33",
+      "after_tree": "e9333c2f2a8a953248c4dfb1f25889d4656b2b1d",
+      "seal_sha256": "798fd287970cf0315e1be93fadf6f7457af4f54fdfd4f822b600288ba430acfa",
+      "replay_sha256": "f4416dc28b7d13aa79ebee9855f5dc925f2493845001ffe0c4b6216a0d0c10f7",
+      "path_count": 8,
+      "file": "Layers/045-NativeCoreInstanceJoin.diff"
+    },
+    {
+      "order": 46,
+      "origin": "NativePublicObjectQueries/NativePublicObjectQueries.patch",
+      "sha256": "9b10a78acdc59f84d3808c264e3f7656b7089004ae558c14632aff7eb61a6cc1",
+      "bytes": 18327,
+      "before_tree": "e9333c2f2a8a953248c4dfb1f25889d4656b2b1d",
+      "after_tree": "f4a350a3e26298b81293f44d215fdc93d774fde6",
+      "seal_sha256": "1eb13947813897cb4816b7e4747a1a4ac46a951bd5229e77772d4b3ba57af138",
+      "replay_sha256": "451eaa882dc835e5bf6fa6566b6bdeb0c71431323f1093c91568c166ddf943df",
+      "path_count": 6,
+      "file": "Layers/046-NativePublicObjectQueries.diff"
+    },
+    {
+      "order": 47,
+      "origin": "NativePublicOperationStatus/NativePublicOperationStatus.patch",
+      "file": "Layers/047-NativePublicOperationStatus.diff",
+      "sha256": "4e4598321a948d4c6e38f71344b287f212bc864027d5476a2cca24dc40ff97d2",
+      "bytes": 3122,
+      "before_tree": "f4a350a3e26298b81293f44d215fdc93d774fde6",
+      "after_tree": "84c2033cde5381abd8d06c26e8f618147a10523d",
+      "receipt": "NativePublicOperationStatus/replay.json",
+      "replay_sha256": "4b38f0880f04a17b3158fa47e79226251db289a5b676169cc68e4040e14867cf",
+      "review": "NativePublicOperationStatusReview/REPORT.md"
+    },
+    {
+      "order": 48,
+      "origin": "NativeUnsupportedContract/NativeUnsupportedContract.patch",
+      "file": "Layers/048-NativeUnsupportedContract.diff",
+      "sha256": "22924c2e0374128d668c1bac74eeca30f74a1d875b63b324a18e220cf5330357",
+      "bytes": 953,
+      "before_tree": "84c2033cde5381abd8d06c26e8f618147a10523d",
+      "after_tree": "a30133fb95f8690123c76a12e17465570459d34f",
+      "receipt": "NativeUnsupportedContract/evidence/replay.json",
+      "replay_sha256": "f2fc3ee034e138dc43acc8f985d36a5d4f9295b120f30384ae32563a8842cfcf",
+      "review": "NativeUnsupportedContractReview/REPORT.md"
+    },
+    {
+      "order": 49,
+      "origin": "NativeReadSetOwner/source/ReadSetCompletion.{c,h}",
+      "file": "Layers/049-NativeReadSetOwner.diff",
+      "sha256": "6b69960b1c36a82a3d9bfd95799a83fb4db3670655215fcde8a00ebe946d07ca",
+      "bytes": 3785,
+      "before_tree": "a30133fb95f8690123c76a12e17465570459d34f",
+      "after_tree": "4358dfb141e62dbe8022809cb90e674e7ad5d711",
+      "receipt": "NativeReadSetOwner/evidence/source.json",
+      "replay_sha256": "91e87653ea1217bd73f8ca340acc18a228007deec6d58e6167f2bbf9bc218441",
+      "review": "NativeReadSetHandoffReview/REPORT.md",
+      "leaf_payloads": {
+        "drivers/filters/fltmgr/ReadSetCompletion.c": {
+          "blob": "1c6c59fbbc02702996651145ae21261569dcac74",
+          "sha256": "88b788e5a5c873e0a315e0e445b383c3cfbac886b004ec91ffcaa9c731f1d114"
+        },
+        "drivers/filters/fltmgr/ReadSetCompletion.h": {
+          "blob": "ba70077da8d5964e14d7d4411da25ee2895ba89b",
+          "sha256": "3f811eee3859bf858818432963e672c92f8beda33f47e1125dde84cdfa0a8f94"
+        }
+      }
+    },
+    {
+      "order": 50,
+      "origin": "NativeReadSetHandoff/NativeReadSetHandoff.patch",
+      "file": "Layers/050-NativeReadSetHandoff.diff",
+      "sha256": "88e0bb52629d38186882bc59845c0492c355efe168e8c58d02c5da019b606e8a",
+      "bytes": 17104,
+      "before_tree": "4358dfb141e62dbe8022809cb90e674e7ad5d711",
+      "after_tree": "8c5c08c1e12cab51caa953e15b1619ee853507f5",
+      "receipt": "NativeReadSetHandoff/evidence/source.json",
+      "replay_sha256": "4b4038fbd3ddb4943d5010b829aed445ede24045357f2635be00ad2ca634c07f",
+      "review": "NativeReadSetHandoffReview/REPORT.md"
+    },
+    {
+      "origin": "StatusAbiR2.patch",
+      "before_tree": "8c5c08c1e12cab51caa953e15b1619ee853507f5",
+      "after_tree": "c8df66c1038a7585efa2f3fd1037edf01e40dc99",
+      "sha256": "90fb3d81da91d0d3656f7eada1967e2018117d069fe46c2467326470c1cc2b3c",
+      "review": "StatusAbi.md",
+      "review_sha256": "c8ebb932bd10a68cb58a2023b16555e11321819440a466c4c3227ce34f678b06",
+      "credit": "StatusAbiR2 / Kundows contributors; ReactOS FltMgr, Ged Murphy (Misc.c), GPL per ReactOS COPYING",
+      "scope": "FltRequestOperationStatusCallback @145 仅 STATUS_NOT_IMPLEMENTED + FIXME，无状态通知；AMD64 PassThrough 静态名称配对 5/5，活动表仍拒绝（STATUS_NOT_SUPPORTED）",
+      "order": 51,
+      "file": "Layers/051-StatusAbiR2.diff",
+      "review_file": "Reviews/051-StatusAbi.md",
+      "bytes": 2498
+    },
+    {
+      "origin": "SetSnapshotR2.patch",
+      "before_tree": "c8df66c1038a7585efa2f3fd1037edf01e40dc99",
+      "after_tree": "7e913e39148f279172baf72d8e95a0278f211c4f",
+      "sha256": "e4d9f265cf1f8bf44a4b590b718ad685e43b90fd2e0cca2d8bac65f789f05c70",
+      "review": "SetSnapshot.md",
+      "review_sha256": "cf76b2d4fa4af9e09bfae1f10973bcc9aa075831656f50c25350d50536b4f54e",
+      "credit": "SetSnapshotR2 / Kundows contributors, MIT additions; existing ReactOS notices retained",
+      "scope": "Native SET Basic/EOF internal snapshot, selection and rundown only; active registration still refused, no client callbacks",
+      "order": 52,
+      "file": "Layers/052-SetSnapshotR2.diff",
+      "review_file": "Reviews/052-SetSnapshot.md",
+      "bytes": 19725
+    },
+    {
+      "origin": "BootVidDibRows.patch",
+      "before_tree": "7e913e39148f279172baf72d8e95a0278f211c4f",
+      "after_tree": "d0722da4d6a00851faff516a13f4b61ca2654031",
+      "sha256": "96c558490e57ec10b02d49ba9529973473983e7d10e10ce84a283db393867ca4",
+      "review": "BootVid.md",
+      "review_sha256": "a88ba8d5753640e75bd76bfc31b8e7958be70e65e0217109099bbfb79ecf5572",
+      "credit": "PlainBootSourceR2 / ReactOS Boot Video Driver: Gregor Schneider, Rafal Harabien, Stanislav Motylkov; GPL-2.0-or-later",
+      "scope": "4 bpp uncompressed DIB row direction and stride only; RLE4, raw buffer ABI, OEM bitmap and menu preserved; source and desktop review only",
+      "order": 53,
+      "file": "Layers/053-BootVidDibRows.diff",
+      "review_file": "Reviews/053-BootVid.md",
+      "bytes": 2215
+    },
+    {
+      "origin": "FltmcCommandsR2.patch",
+      "before_tree": "d0722da4d6a00851faff516a13f4b61ca2654031",
+      "after_tree": "8207d76d925648172a2386c87d06d19eb8ee81cc",
+      "sha256": "a72009106961d9804ff1516d0f8b70838184702eafe4934a73df4f2c53933b79",
+      "review": "FltmcCommands.md",
+      "review_sha256": "ab2e4aa175f309216772dc33eddf9b082d7cb8c20325f1fb238b88bc2e89d0f8",
+      "credit": "FltmcCommandsR2 / ReactOS fltmc, Copyright 2016 Ged Murphy (GPL per ReactOS COPYING); original translation notices retained: Ștefan Fulea, Andrei Miloiu (ro-RO), Erdem Ersoy (tr-TR), Li Keqing, Wu Haotian (zh-CN), Chan Chilung (zh-TW); GPL-2.0-or-later where specified",
+      "scope": "仅准入开发源码，供后缀前像使用。fltmc instances、attach/detach、帮助、退出码与 17 份语言资源；首版未通过独立成品验收：系统 CRT 可静默截断 Unicode 输出，默认管理员另起进程挂脱时预期缺少已启用的 SeLoadDriverPrivilege",
+      "order": 54,
+      "file": "Layers/054-FltmcCommandsR2.diff",
+      "review_file": "Reviews/054-FltmcCommands.md",
+      "bytes": 71428
+    },
+    {
+      "origin": "ExLocksR2.patch",
+      "before_tree": "8207d76d925648172a2386c87d06d19eb8ee81cc",
+      "after_tree": "bfb830cd44c40d380b8852b1dc3d1896efd529a4",
+      "sha256": "d9f2351e446c789ea3286061f923391f1ae1fbf334b3f40bf6ec77b10efacef7",
+      "review": "ExLocks.md",
+      "review_sha256": "f119749be273ff60394e3f5f0e423f3561a90e8325a304290475041b80bbe0c9",
+      "credit": "Copyright (c) 2026 Kundows contributors, MIT (095, f93b2a29e2a89f14f0cd3d555b8abfdee80eda2d); existing ReactOS notices retained.",
+      "scope": "Explicit two-argument FltMgr Ex push locks @69–71 for 0x600+, legacy shared/exclusive backend for default and disable, no AutoBoost or one-argument redirection.",
+      "order": 55,
+      "file": "Layers/055-ExLocksR2.diff",
+      "review_file": "Reviews/055-ExLocks.md",
+      "bytes": 5862
+    },
+    {
+      "origin": "StreamHandleJoinR2.patch",
+      "before_tree": "bfb830cd44c40d380b8852b1dc3d1896efd529a4",
+      "after_tree": "db2aefe7632da808f5769a2ef20f1bfaa24ea4ba",
+      "sha256": "a3873006c435c2cd8312cf260e2936248bb29144815a11ed8c5a9276acfeff3b",
+      "review": "StreamHandleJoin.md",
+      "review_sha256": "a721ffcdfc463613b4b46c08a6a8df53253fab010d056322375bf207ba944901",
+      "credit": "StreamHandleR2 / Kundows contributors (MIT: DiskLifecycle.c, InstanceContext.c, nativefathandle.h); ReactOS FltMgr and kernel (GPL per COPYING), Pierre Schweitzer (filtrctx.c), Alex Ionescu, Gunnar Dalsnes, Eric Kohl, Filip Navara and Pierre Schweitzer (file.c).",
+      "scope": "独审②：在 FltmcCommandsR2、ExLocksR2 后接入重锚的 StreamHandleR2。限普通已打开的 FastFAT FO、同卷已发布实例、被动 2.00 单一定长 stream-handle context；Native 默认 OFF，ON 需同树同开关的内核、导入库、私有头和 FltMgr。保留 SET 准入和退订、活动登记早拒绝。0x600 下原七文件回归前像（第 52 层）为 76 项，本层前后均为 79 项（含 @69–71、@145），七个 context DDI 不变",
+      "order": 56,
+      "file": "Layers/056-StreamHandleJoinR2.diff",
+      "review_file": "Reviews/056-StreamHandleJoin.md",
+      "bytes": 25937
+    },
+    {
+      "origin": "InstanceOrderR2.patch",
+      "before_tree": "db2aefe7632da808f5769a2ef20f1bfaa24ea4ba",
+      "after_tree": "f04cc2940012d7ed872d17879774e6bae46dcffd",
+      "sha256": "f7f98a9066ac9084476c023c2192eb4abded6ddcbfdb68087e0670aa1338f7f6",
+      "review": "InstanceOrder.md",
+      "review_sha256": "d90233e2b705206c29fe48bb20fb48df7de2c60b13b9f32192e6add6245d67a6",
+      "credit": "InstanceOrderR2 / Copyright (c) 2026 Kundows contributors, MIT additions; existing ReactOS notices retained",
+      "scope": "Published instance stack queries @172–175 and effective altitude comparison @176; ordinary lifecycle only, offline validation",
+      "order": 57,
+      "file": "Layers/057-InstanceOrderR2.diff",
+      "review_file": "Reviews/057-InstanceOrder.md",
+      "bytes": 5948
+    },
+    {
+      "origin": "RelatedContextsR2.patch",
+      "before_tree": "f04cc2940012d7ed872d17879774e6bae46dcffd",
+      "after_tree": "0b4bedee1f168da8a6116be2b53119f5265d79f7",
+      "sha256": "952d71ddeadc39f8e07c06c6317d5d9d11ca7adc0d674670b12e3dee43bb5366",
+      "review": "RelatedContexts.md",
+      "review_sha256": "a3d171b891838646f0dcfc4b5e051f84298e3dce75cb2b8a248dc4cd154bac23",
+      "credit": "RelatedContextsR2 / ReactOS FltMgr, Ged Murphy (Context.c), GPL per ReactOS COPYING; existing notices retained",
+      "scope": "FltGetContexts @177、FltReleaseContexts @178：卷、实例、流、流句柄独立查询，每次命中转交一份引用；非原子快照，文件及事务槽留空，整表归还先清槽。限被动 2.00、每过滤器单一定长 NonPagedPool 类型，流及流句柄限支持的 FastFAT 打开。Native ON 须同树同开关的内核、导入库、私有头与 FltMgr；不含多型同时登记或活动操作表",
+      "order": 58,
+      "file": "Layers/058-RelatedContextsR2.diff",
+      "review_file": "Reviews/058-RelatedContexts.md",
+      "bytes": 3332
+    },
+    {
+      "origin": "FltmcParityR2.patch",
+      "before_tree": "0b4bedee1f168da8a6116be2b53119f5265d79f7",
+      "after_tree": "a9771402d68c3ec3cb10eff3c4c5ef7cb35186a4",
+      "sha256": "fdd33a8b68434e882be85d75f94c88c21c4aa9aba2334334ee809c2707361b96",
+      "review": "FltmcParity.md",
+      "review_sha256": "9582ce856d18e16061a654a3fee23d0c2788150645fc8125bfd59972f0af6118",
+      "credit": "FltmcParityR2 / ReactOS fltmc (fltmc.cpp), Copyright 2016 Ged Murphy, GPL per ReactOS COPYING; existing translation notices retained",
+      "scope": "仅 fltmc.cpp，限离线源码与模拟调用。修正 CLI 已有管理权的前置检查：load、unload、attach（含 -a）、detach 参数有效后各尝试启用本进程已获授的 SeLoadDriverPrivilege；TRUE + ERROR_NOT_ALL_ASSIGNED 也判失败，前置失败退出 1 且不发起变更。保留管理器独立检查；系统 CRT 的 Unicode 输出截断尚待另审",
+      "order": 59,
+      "file": "Layers/059-FltmcParityR2.diff",
+      "review_file": "Reviews/059-FltmcParity.md",
+      "bytes": 5749
+    },
+    {
+      "origin": "MultiContextsR2.patch",
+      "before_tree": "a9771402d68c3ec3cb10eff3c4c5ef7cb35186a4",
+      "after_tree": "75c8845e0ae4dcc963eacdb610c8bc52055d9c20",
+      "sha256": "34283b746851646e5520429abe736bdf44e138e9c5bcb3fd4afe29a160681bee",
+      "review": "MultiContexts.md",
+      "review_sha256": "297c0ff6db38aed7b2a9d06bd6d77b7f91657856ec9f89feab3626d9a364df32",
+      "credit": "MultiContextsR2 / Kundows contributors (DiskLifecycle.c and InstanceContext.c, MIT); ReactOS FltMgr internal header, GPL per ReactOS COPYING",
+      "scope": "NT5.2 Native ON 普通被动 2.00：instance、volume、stream、stream-handle 每型一条，定长或变长，NonPagedPool；保留 SET 单实例专门准入及 OFF 行为。无新增 DDI。",
+      "order": 60,
+      "file": "Layers/060-MultiContextsR2.diff",
+      "review_file": "Reviews/060-MultiContexts.md",
+      "bytes": 9747
+    },
+    {
+      "origin": "ParseFileName.patch",
+      "before_tree": "75c8845e0ae4dcc963eacdb610c8bc52055d9c20",
+      "after_tree": "fad230d327a00e18b0c78ecfe4652a33e1ff5fa3",
+      "sha256": "7eff980f93229b1f8ee2254876f6db4dc1a93dbb70854618cd37ba011ca6ddbf",
+      "review": "ParseFileName.md",
+      "review_sha256": "4b6b22329d312db7cc39954f8f9ed67c339f07b62d2310e3ac2152e9dd683266",
+      "credit": "ParseFileNameR2 / Independently written additions under existing ReactOS FltMgr file licenses; Lib.c: Ged Murphy, GPL per ReactOS COPYING",
+      "scope": "FltParseFileName @180（Lib.c、fltmgr.spec）：仅解析传入的计数 UTF-16 字符串。末段、扩展名和流可独立省略，非空结果借用原缓冲区。无分配、文件系统访问、名称生产、查询、缓存或回调",
+      "order": 61,
+      "file": "Layers/061-ParseFileName.diff",
+      "review_file": "Reviews/061-ParseFileName.md",
+      "bytes": 2511
+    },
+    {
+      "origin": "SetupDependenciesR2.patch",
+      "before_tree": "fad230d327a00e18b0c78ecfe4652a33e1ff5fa3",
+      "after_tree": "c8fbd31ad7776ee0fa9f929087249a5f2fee7fe8",
+      "sha256": "5ebe250b5f44c8d0ce5d44e33a6256b963c006837db458873cbffb3ba2267524",
+      "review": "SetupDependencies.md",
+      "review_sha256": "d0a1fb5dd8145988705f7424805ed46f67ae7c8b6368358992ba7c24d9c36860",
+      "credit": "SetupDependenciesR2 / ReactOS setupapi install.c, Copyright 2002 Alexandre Julliard for CodeWeavers, 2005–2006 Hervé Poussineau; LGPL-2.1-or-later (ReactOS COPYING.LIB), original notices retained",
+      "scope": "原件 OutDir/FilterManager-Completion/SetupDependenciesR2/SetupDependenciesR2.diff。仅系统 SetupAPI 的 dll/win32/setupapi/install.c：按 INF 字段构造服务 Dependencies 的 MULTI_SZ，区分缺键和显式空表。限离线源码；本层独立外发前尚须另审补齐修改者及修改日期声明，并提供完整对应源码",
+      "order": 62,
+      "file": "Layers/062-SetupDependenciesR2.diff",
+      "review_file": "Reviews/062-SetupDependencies.md",
+      "bytes": 2154
+    },
+    {
+      "origin": "ResourcePoolR2.patch",
+      "before_tree": "c8fbd31ad7776ee0fa9f929087249a5f2fee7fe8",
+      "after_tree": "831ea88bae67d7b0f24b9a419be82446e9eab71a",
+      "sha256": "9a4455a5c80d6c38a1e7c163c3e38ae40a33f5a3038cd7560e4ecc285c03d854",
+      "review": "ResourcePool.md",
+      "review_sha256": "9ba8eeeeee3808b92fcf4ae867fda58353845ba9e77ae97b65474e8dc4bcd29a",
+      "credit": "Kundows contributors; ReactOS fltmgr/Object.c (Ged Murphy), GPL per ReactOS COPYING",
+      "scope": "WS03 SP1，限 MSVC i386 / amd64 离线开发源码与 ABI。@181–183：ERESOURCE 独占或共享获取与同线程配对释放；@184–185：仅 NonPagedPool、PagedPool、NonPagedPoolCacheAligned、PagedPoolCacheAligned 四种池的对齐分配，以同一有效实例、原指针和原 tag 配对释放",
+      "order": 63,
+      "file": "Layers/063-ResourcePoolR2.diff",
+      "review_file": "Reviews/063-ResourcePool.md",
+      "bytes": 5905
+    },
+    {
+      "origin": "VolumeGuidR2.patch",
+      "before_tree": "831ea88bae67d7b0f24b9a419be82446e9eab71a",
+      "after_tree": "81f87b5e2f77311fc599fa256f5b906974e15604",
+      "sha256": "451e955f9e45fcff6f6b97e37dca00c57f2f9f3bea514fe574eab0d982ca35e5",
+      "review": "VolumeGuid.md",
+      "review_sha256": "7a801c5c09d25091efc051ab66240b2666d828842cf866e1b23d414d288bc198",
+      "credit": "Kundows contributors, 2026; GPL (ReactOS COPYING, as in VolumeName.c)",
+      "scope": "FltGetVolumeGuidName @179 only: read current online NT GUID links for a published existing local FastFAT disk. Two fltmgr files; Native default OFF. Source/unit evidence only.",
+      "order": 64,
+      "file": "Layers/064-VolumeGuidR2.diff",
+      "review_file": "Reviews/064-VolumeGuid.md",
+      "bytes": 10274
+    },
+    {
+      "origin": "SetupNoticeR3.patch",
+      "before_tree": "81f87b5e2f77311fc599fa256f5b906974e15604",
+      "after_tree": "2dc71eea5ce7003e6d80b32ddb0c19d6555733bc",
+      "sha256": "62d55e9943f334d4950d8832969fcdfab07a761eb1e020c6b493cf130d61a182",
+      "review": "SetupNotice.md",
+      "review_sha256": "3c4c559cb0547cb6f31e68cc741c63ee760b674a330f8e5d2bef26c3879016a1",
+      "credit": "ReactOS setupapi.dll (install.c), Copyright 2002 Alexandre Julliard for CodeWeavers, 2005-2006 Hervé Poussineau; modified by Kundows contributors on 2026-12-15; LGPL-2.1-or-later (ReactOS COPYING.LIB), original notices retained",
+      "scope": "仅在 dll/win32/setupapi/install.c 补齐第 62 层的文件内修改声明：按字段读取 INF AddService Dependencies 并构造双 NUL 结尾的 MULTI_SZ。仅增注释。分发 setupapi.dll 须附 COPYING.LIB 并提供完整对应的机器可读源码（含第 62、65 层、接口定义及编译安装脚本）",
+      "order": 65,
+      "file": "Layers/065-SetupNoticeR3.diff",
+      "review_file": "Reviews/065-SetupNotice.md",
+      "bytes": 620
+    },
+    {
+      "origin": "DeleteContextJoinR3.patch",
+      "before_tree": "2dc71eea5ce7003e6d80b32ddb0c19d6555733bc",
+      "after_tree": "7d86d0b036730200c1471aea13d73f094cd9f913",
+      "sha256": "47be986deea7b40a371703389e315a347ebbe77e44b9634b03b1ca31f1081ead",
+      "review": "DeleteContextJoinR3.md",
+      "review_sha256": "33326dc410fff7368bd1c3ef69b1908a0118caa1d95a3661dbeac039dc314d3a",
+      "credit": "Kundows contributors (MIT: InstanceContext.c, DiskLifecycle.c); Ged Murphy (Filter.c) and ReactOS FltMgr (GPL per COPYING: Filter.c, fltmgrint.h, fltmgr.spec). DeleteContextJoinR3 reanchors DeleteContextR2/DeleteContextR2.patch (SHA-256 c8eff10dc571f92f5f7122190e6efc1259f441192c0a8655fcb29917d77134b2)",
+      "scope": "普通被动 2.00：FltDeleteContext @186 按持有对象摘除实例、卷、流或流句柄的非分页上下文。只解除关联，调用方仍须另行释放所持引用。Native 默认 OFF，流句柄仍限 ON",
+      "order": 66,
+      "file": "Layers/066-DeleteContextJoinR3.diff",
+      "review_file": "Reviews/066-DeleteContextJoinR3.md",
+      "bytes": 15852
+    },
+    {
+      "origin": "FltmcUnicodeR2.patch",
+      "before_tree": "7d86d0b036730200c1471aea13d73f094cd9f913",
+      "after_tree": "1a3276d2805d7e495bf7fbd17b7acac8945aa91d",
+      "sha256": "d6c1319843763f671f87ced8ae90d5248718206279a35013ee5c9897cbb88862",
+      "review": "FltmcUnicodeJoinR3.md",
+      "review_sha256": "23491f75aea1d979d60d0c35891d31d8a410d73edc5d38117c3449596f5a8b4d",
+      "credit": "FltmcUnicodeR2/FltmcUnicodeR2.patch / ReactOS fltmc (base/applications/fltmc/fltmc.cpp), Copyright 2016 Ged Murphy, GPL per ReactOS COPYING; modified by Kundows contributors, original notices retained",
+      "scope": "fltmc 对可查模式的控制台用 WriteConsoleW，同步文件和字节管道写无 BOM 的 UTF-8。仅写控制台仍可能乱码而返回成功。首写失败不分派；挂接成功后输出失败退 1，不重发",
+      "order": 67,
+      "file": "Layers/067-FltmcUnicodeR2.diff",
+      "review_file": "Reviews/067-FltmcUnicodeJoinR3.md",
+      "bytes": 12853
+    },
+    {
+      "origin": "FltmcResultJoinR3.patch",
+      "before_tree": "1a3276d2805d7e495bf7fbd17b7acac8945aa91d",
+      "after_tree": "874e481fb2de8b34fcc01915b8a539803fbc37ee",
+      "sha256": "8658e84ea59a7280e08834b16f4a9a6a76039fa4ab9f5f2889d8f8c1ab7e1a4a",
+      "review": "FltmcResultJoinR3.md",
+      "review_sha256": "72fd5a6696ba1e8402f1333f977beb5426b221c0e83d6c3bc4e02d25aab19647",
+      "credit": "ReactOS fltmc (base/applications/fltmc/fltmc.cpp), Copyright 2016 Ged Murphy, GPL per ReactOS COPYING; modified by Kundows contributors, original notices retained. FltmcResultJoinR3 reanchors FltmcResultR3/FltmcResultR3.patch (SHA-256 122a8d01c956bfa8517b3b6322b3945dbcee1052d051971e94966d9c99c2cab9)",
+      "scope": "fltmc 装卸及两种挂接仅把负 HRESULT 判为调用失败；detach 仍仅 S_OK 成功。挂接成功后返回名无效或输出失败退 1，不重发。语法错仍退 2，不调用变更接口",
+      "order": 68,
+      "file": "Layers/068-FltmcResultJoinR3.diff",
+      "review_file": "Reviews/068-FltmcResultJoinR3.md",
+      "bytes": 1308
+    },
+    {
+      "origin": "Context203R3.patch",
+      "before_tree": "874e481fb2de8b34fcc01915b8a539803fbc37ee",
+      "after_tree": "01e721a14af16d212411770b39219900934e618f",
+      "sha256": "f922c4316f520b89fc618479e5958cb71bc83217cea89e63d5939018a216e71c",
+      "review": "Context203JoinR3.md",
+      "review_sha256": "4b863a8291887cfee0f70045741803d28c56c47f431e46bb21f6c3b6c1777044",
+      "credit": "ReactOS FltMgr (Filter.c, Context.c, Ged Murphy; fltmgrint.h), GPL per ReactOS COPYING; InstanceContext.c, Copyright (c) 2026 Kundows contributors, MIT. Context203R3 changes by Kundows contributors, 2026-12-15.",
+      "scope": "i386/AMD64 仅 Native FAT ON 接受带上下文的被动 2.03：操作表须为 NULL，名称及尾部回调全空。卷、实例、流、流句柄各至多一行，流及流句柄须有合格的同卷打开。仅 NonPagedPool（0），请求 1–65535 B，不支持自管分配。仅保证 2.03 变长载荷返回前清零；定长和 2.00 无此保证",
+      "order": 69,
+      "file": "Layers/069-Context203R3.diff",
+      "review_file": "Reviews/069-Context203JoinR3.md",
+      "bytes": 12449
+    },
+    {
+      "origin": "VolumeGuidParityR3.patch",
+      "before_tree": "01e721a14af16d212411770b39219900934e618f",
+      "after_tree": "a625574ba4f6af25b437f12b0eedde3b9d7286fa",
+      "sha256": "cb63ee0454e804c2c6db41b1711d6b3aed268cd6923abf89551f32ef0ceb1e35",
+      "review": "VolumeGuidParityJoinR3.md",
+      "review_sha256": "b39efe91500d71371a1f0f4258798c163bd8e2fccca9ed0589661d32b0cc63ff",
+      "credit": "Kundows contributors, 2026; GPL (ReactOS COPYING, as in VolumeName.c)",
+      "scope": "FltGetVolumeGuidName @179 仅限已发布的既有本地 FastFAT 磁盘卷。有效 NT 链接无尾或单尾反斜杠时为 96/98 B，不计 NUL。核名后短缓冲报 STATUS_BUFFER_TOO_SMALL，保留原字符串结构及缓冲字节。短缓冲和成功均向非空第三参 BufferSizeNeeded 写实际字节数；静态对照的 Windows fltMgr.sys 10.0.26100.9974 成功时不写第三参",
+      "order": 70,
+      "file": "Layers/070-VolumeGuidParityR3.diff",
+      "review_file": "Reviews/070-VolumeGuidParityJoinR3.md",
+      "bytes": 4753
+    }
+  ]
+}

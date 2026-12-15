@@ -1,0 +1,282 @@
+diff --git a/drivers/filters/fltmgr/Aggregate.c b/drivers/filters/fltmgr/Aggregate.c
+new file mode 100644
+index 0000000000000000000000000000000000000000..5efbc5c96c165caa6a7aefb87e0766ecfef5c576
+--- /dev/null
++++ b/drivers/filters/fltmgr/Aggregate.c
+@@ -0,0 +1,145 @@
++/*
++ * Indexed WS03 SP1 filter records for a single Filter Manager frame.
++ *
++ * Copyright (c) 2026 Kundows contributors
++ * SPDX-License-Identifier: MIT
++ *
++ * Permission is hereby granted, free of charge, to any person obtaining a copy
++ * of this software and associated documentation files (the "Software"), to deal
++ * in the Software without restriction, including without limitation the rights
++ * to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
++ * copies of the Software, and to permit persons to whom the Software is
++ * furnished to do so, subject to the following conditions:
++ *
++ * The above copyright notice and this permission notice shall be included in all
++ * copies or substantial portions of the Software.
++ *
++ * THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
++ * IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
++ * FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
++ * AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
++ * LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
++ * OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
++ * SOFTWARE.
++ */
++#include "fltmgr.h"
++#include "fltmgrint.h"
++
++static NTSTATUS
++FltpWriteLegacyBasic(_In_ PDRIVER_OBJECT Driver,
++                     _Out_writes_bytes_to_opt_(Size, *Bytes) PVOID Buffer,
++                     _In_ ULONG Size,
++                     _Out_ PULONG Bytes)
++{
++    const UNICODE_STRING *Name = &Driver->DriverName;
++    const USHORT Offset = RTL_SIZEOF_THROUGH_FIELD(FILTER_AGGREGATE_BASIC_INFORMATION, Type.LegacyFilter);
++    PFILTER_AGGREGATE_BASIC_INFORMATION Info = Buffer;
++    ULONG First, End;
++    USHORT Length;
++
++    /* The I/O manager owns the counted name for the lifetime of this
++     * referenced driver object. A driver's service key need not match it. */
++    if (Name->Length % sizeof(WCHAR) || Name->Length > Name->MaximumLength ||
++        (Name->Length && !Name->Buffer))
++        return STATUS_INVALID_DEVICE_STATE;
++    End = Name->Length / sizeof(WCHAR);
++    First = End;
++    while (First && Name->Buffer[First - 1] != L'\\')
++        --First;
++    Length = (USHORT)((End - First) * sizeof(WCHAR));
++    *Bytes = Offset + Length;
++    if (Size < *Bytes)
++        return STATUS_BUFFER_TOO_SMALL;
++
++    Info->NextEntryOffset = 0;
++    Info->Flags = FLTFL_AGGREGATE_INFO_IS_LEGACYFILTER;
++    Info->Type.LegacyFilter.FilterNameLength = Length;
++    Info->Type.LegacyFilter.FilterNameBufferOffset = Offset;
++    if (Length)
++        RtlCopyMemory((PUCHAR)Buffer + Offset, Name->Buffer + First, Length);
++    return STATUS_SUCCESS;
++}
++
++static NTSTATUS
++FltpQueryBasicRow(_In_reads_(Count) PDRIVER_OBJECT *Drivers,
++                  _In_ ULONG Count, _In_ ULONG Index,
++                  _Out_writes_bytes_to_opt_(Size, *Bytes) PVOID Buffer,
++                  _In_ ULONG Size, _Out_ PULONG Bytes)
++{
++    ULONG i, Frame = Count, Above;
++    NTSTATUS Status;
++
++    /* At this pin IoRegisterFsRegistrationChange inserts at the tail;
++     * IoEnumerateRegisteredFiltersList returns head to tail. Later peers
++     * are above frame zero. Locate the frame by identity, not its name. */
++    for (i = 0; i < Count; ++i)
++    {
++        if (Drivers[i] == DriverData.DriverObject)
++        {
++            if (Frame != Count)
++                return STATUS_NOT_SUPPORTED; /* More than the one frame we own. */
++            Frame = i;
++        }
++    }
++    if (Frame == Count)
++        return STATUS_INVALID_DEVICE_STATE;
++
++    Above = Count - Frame - 1;
++    if (Index < Above)
++        return FltpWriteLegacyBasic(Drivers[Count - 1 - Index], Buffer, Size, Bytes);
++
++    Index -= Above;
++    Status = FltpQueryMiniIndex(&Index, FilterAggregateBasicInformation, Buffer, Size, Bytes);
++    if (Status != STATUS_NO_MORE_ENTRIES)
++        return Status;
++    if (Index >= Frame)
++        return STATUS_NO_MORE_ENTRIES;
++    return FltpWriteLegacyBasic(Drivers[Frame - 1 - Index], Buffer, Size, Bytes);
++}
++
++CODE_SEG("PAGE")
++NTSTATUS
++FltpQueryAggregateBasic(_In_ ULONG Index,
++                        _Out_writes_bytes_to_opt_(BufferSize, *BytesReturned) PVOID Buffer,
++                        _In_ ULONG BufferSize,
++                        _Out_ PULONG BytesReturned)
++{
++    PDRIVER_OBJECT Local[8], *Drivers = Local;
++    ULONG Capacity = RTL_NUMBER_OF(Local), Count, Held, Attempt;
++    NTSTATUS Status;
++    BOOLEAN Short;
++
++    PAGED_CODE();
++    for (Attempt = 0; ; ++Attempt)
++    {
++        /* Capacity is derived solely from the registered drivers, never
++         * from the requested row or user buffer. No FltMgr list lock here. */
++        Status = IoEnumerateRegisteredFiltersList(Drivers, (ULONG)(Capacity * sizeof(*Drivers)), &Count);
++        if (Status != STATUS_SUCCESS && Status != STATUS_BUFFER_TOO_SMALL)
++            break;
++        Short = (Status == STATUS_BUFFER_TOO_SMALL);
++        Held = min(Count, Capacity); /* A short array owns the copied prefix. */
++        if (!Short)
++            Status = FltpQueryBasicRow(Drivers, Count, Index, Buffer, BufferSize, BytesReturned);
++        while (Held)
++            ObDereferenceObject(Drivers[--Held]);
++        if (!Short)
++            break;
++        if (Drivers != Local)
++        {
++            ExFreePoolWithTag(Drivers, FM_TAG_DRIVER_LIST);
++            Drivers = Local;
++        }
++        if (Attempt == 3)
++            return STATUS_RETRY; /* Persistent membership growth, no row consumed. */
++        if (Count > MAXULONG / sizeof(*Drivers))
++            return STATUS_INTEGER_OVERFLOW;
++        Capacity = Count;
++        Drivers = ExAllocatePoolWithTag(PagedPool, Capacity * sizeof(*Drivers), FM_TAG_DRIVER_LIST);
++        if (!Drivers)
++            return STATUS_INSUFFICIENT_RESOURCES;
++    }
++    if (Drivers != Local)
++        ExFreePoolWithTag(Drivers, FM_TAG_DRIVER_LIST);
++    return Status;
++}
+diff --git a/drivers/filters/fltmgr/CMakeLists.txt b/drivers/filters/fltmgr/CMakeLists.txt
+index 9fa59716c604671015b5a2525e40aecf923b66bd..c263d8071f4665c3b530d5a07ba07a3b6c6027b6 100644
+--- a/drivers/filters/fltmgr/CMakeLists.txt
++++ b/drivers/filters/fltmgr/CMakeLists.txt
+@@ -6,6 +6,7 @@ include_directories(
+ spec2def(fltmgr.sys fltmgr.spec ADD_IMPORTLIB)
+ 
+ list(APPEND SOURCE
++    Aggregate.c
+     Context.c
+     Dispatch.c
+     Filter.c
+diff --git a/drivers/filters/fltmgr/AggregateIndex.inc b/drivers/filters/fltmgr/AggregateIndex.inc
+new file mode 100644
+index 0000000000000000000000000000000000000000..1419a26097366c11754afdb8740ce853a2309c4d
+--- /dev/null
++++ b/drivers/filters/fltmgr/AggregateIndex.inc
+@@ -0,0 +1,62 @@
++/* SPDX-License-Identifier: MIT; included by Query.c, which carries the full license. */
++/* On exhaustion, Index counts rows still to skip after this frame. */
++CODE_SEG("PAGE")
++NTSTATUS
++FltpQueryMiniIndex(_Inout_ PULONG Index,
++                   _In_ FILTER_INFORMATION_CLASS InformationClass,
++                   _Out_writes_bytes_to_opt_(BufferSize, *BytesReturned) PVOID Buffer,
++                   _In_ ULONG BufferSize,
++                   _Out_ PULONG BytesReturned)
++{
++    PLIST_ENTRY Entry;
++    PFLT_FILTER Filter = NULL;
++    NTSTATUS Status = STATUS_NO_MORE_ENTRIES;
++
++    PAGED_CODE();
++    KeEnterCriticalRegion();
++    ExAcquireResourceSharedLite(&FilterListLock, TRUE);
++    /* Registration maintains the list in descending altitude order. */
++    for (Entry = FilterList.Flink; Entry != &FilterList; Entry = Entry->Flink)
++    {
++        if (*Index == 0)
++        {
++            Filter = CONTAINING_RECORD(Entry, FLT_FILTER, Base.PrimaryLink);
++            Status = FltpReferenceListedFilter(Filter);
++            break;
++        }
++        --*Index;
++    }
++    ExReleaseResourceLite(&FilterListLock);
++    KeLeaveCriticalRegion();
++    if (NT_SUCCESS(Status))
++    {
++        Status = FltpGetFilterInformation(Filter, InformationClass, Buffer, BufferSize, BytesReturned);
++        FltObjectDereference(Filter);
++    }
++    return Status;
++}
++
++CODE_SEG("PAGE")
++NTSTATUS
++FLTAPI
++FltEnumerateFilterInformation(_In_ ULONG Index,
++                              _In_ FILTER_INFORMATION_CLASS InformationClass,
++                              _Out_writes_bytes_to_opt_(BufferSize, *BytesReturned) PVOID Buffer,
++                              _In_ ULONG BufferSize,
++                              _Out_ PULONG BytesReturned)
++{
++    PAGED_CODE();
++    if (!BytesReturned)
++        return STATUS_INVALID_PARAMETER;
++    *BytesReturned = 0;
++    if (BufferSize && !Buffer)
++        return STATUS_INVALID_PARAMETER;
++    if (InformationClass != FilterFullInformation && InformationClass != FilterAggregateBasicInformation)
++        return STATUS_INVALID_PARAMETER;
++    if (!FltpRegistrationReady())
++        return STATUS_FLT_NOT_INITIALIZED;
++
++    if (InformationClass == FilterAggregateBasicInformation)
++        return FltpQueryAggregateBasic(Index, Buffer, BufferSize, BytesReturned);
++    return FltpQueryMiniIndex(&Index, InformationClass, Buffer, BufferSize, BytesReturned);
++}
+diff --git a/drivers/filters/fltmgr/fltmgr.h b/drivers/filters/fltmgr/fltmgr.h
+index 01a1b67935b4957594d0bf91bf589bfb268b3924..de71c9c14a787f0ecef813197867f9786a06b9a8 100644
+--- a/drivers/filters/fltmgr/fltmgr.h
++++ b/drivers/filters/fltmgr/fltmgr.h
+@@ -21,6 +21,7 @@
+ #define FM_TAG_FILTER           'lfMF'
+ #define FM_TAG_CONTEXT_REGISTA  'rcMF'
+ #define FM_TAG_CCB              'bcMF'
++#define FM_TAG_DRIVER_LIST      'rdMF'
+ #define FM_TAG_TEMP_REGISTRY    'rtMF'
+ 
+ #define MAX_DEVNAME_LENGTH  64
+@@ -40,6 +41,8 @@ typedef struct _DRIVER_DATA
+ 
+ } DRIVER_DATA, *PDRIVER_DATA;
+ 
++extern DRIVER_DATA DriverData;
++
+ typedef struct _FLTMGR_DEVICE_EXTENSION
+ {
+     /* The file system we're attached to */
+diff --git a/drivers/filters/fltmgr/fltmgrint.h b/drivers/filters/fltmgr/fltmgrint.h
+index 3867463bb8badbb0c16454b32905a60f9f9bc859..4b7f3f174a6aca8bc9af0021a92f488896e735f0 100644
+--- a/drivers/filters/fltmgr/fltmgrint.h
++++ b/drivers/filters/fltmgr/fltmgrint.h
+@@ -452,6 +452,25 @@ FltpDeviceControlHandler(
+     _Inout_ PIRP Irp
+ );
+ 
++#define FLTMGR_AGGREGATE_INDEX
++
++NTSTATUS
++FltpQueryMiniIndex(
++    _Inout_ PULONG Index,
++    _In_ FILTER_INFORMATION_CLASS InformationClass,
++    _Out_writes_bytes_to_opt_(BufferSize, *BytesReturned) PVOID Buffer,
++    _In_ ULONG BufferSize,
++    _Out_ PULONG BytesReturned
++);
++
++NTSTATUS
++FltpQueryAggregateBasic(
++    _In_ ULONG Index,
++    _Out_writes_bytes_to_opt_(BufferSize, *BytesReturned) PVOID Buffer,
++    _In_ ULONG BufferSize,
++    _Out_ PULONG BytesReturned
++);
++
+ NTSTATUS
+ FltpGetFilterQueryId(
+     _In_ PCUNICODE_STRING Name,

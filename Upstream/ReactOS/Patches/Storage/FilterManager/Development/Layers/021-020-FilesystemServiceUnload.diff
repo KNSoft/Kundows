@@ -1,0 +1,738 @@
+Retire a completed demand filesystem service on its referenced image.
+Classify it at name resolution before entry; take the ordinary unload slot after
+claim and propagate an undelivered driver STOP from SCM. ReactOS 4fbbefd614b218afd3f0cbf09aa32998ea3ad7a6.
+
+diff --git a/base/system/services/driver.c b/base/system/services/driver.c
+index cc4fe24b781d7476f2e9dfac00b7dbd19a08fa21..caf37b473536cbe54f8bd5cb63290b15eb88ddf8 100644
+--- a/base/system/services/driver.c
++++ b/base/system/services/driver.c
+@@ -364,6 +364,9 @@ ScmControlDriver(PSERVICE lpService,
+                 lpService->Status.dwControlsAccepted = 0;
+                 goto done;
+             }
++            /* A status query cannot turn an undelivered STOP into success. */
++            if (dwError != ERROR_SUCCESS)
++                goto done;
+ 
+             /* Make the driver 'stop pending' */
+             lpService->Status.dwCurrentState = SERVICE_STOP_PENDING;
+diff --git a/ntoskrnl/include/internal/io.h b/ntoskrnl/include/internal/io.h
+index f4e96886243ba08b54e3a170af09db2488318bfe..db1c69df8bd05c2caf61df5accc6c1957534379f 100644
+--- a/ntoskrnl/include/internal/io.h
++++ b/ntoskrnl/include/internal/io.h
+@@ -1112,20 +1112,23 @@ IopDeleteDriver(
+ NTSTATUS
+ IopLoadDriver(
+     _In_ HANDLE ServiceHandle,
+-    _Out_ PDRIVER_OBJECT *DriverObject);
++    _Out_ PDRIVER_OBJECT *DriverObject,
++    _Out_opt_ PBOOLEAN DemandFs);
+ 
+ NTSTATUS
+ IopGetDriverNames(
+     _In_ HANDLE ServiceHandle,
+     _Out_ PUNICODE_STRING DriverName,
+-    _Out_opt_ PUNICODE_STRING ServiceName);
++    _Out_opt_ PUNICODE_STRING ServiceName,
++    _Out_opt_ PBOOLEAN DemandFs);
+ 
+ NTSTATUS
+ IopInitializeDriverModule(
+     _In_ PLDR_DATA_TABLE_ENTRY ModuleObject,
+     _In_ HANDLE ServiceHandle,
+     _Out_ PDRIVER_OBJECT *DriverObject,
+-    _Out_ NTSTATUS *DriverEntryStatus);
++    _Out_ NTSTATUS *DriverEntryStatus,
++    _Out_opt_ PBOOLEAN DemandFs);
+ 
+ NTSTATUS
+ FASTCALL
+diff --git a/ntoskrnl/io/iomgr/device.c b/ntoskrnl/io/iomgr/device.c
+index 4081caa175ecb40e6dcd3850c93a0c1fe7a1609d..42ce03552d8b94100d6e738aff569ab04cb7eafc 100644
+--- a/ntoskrnl/io/iomgr/device.c
++++ b/ntoskrnl/io/iomgr/device.c
+@@ -36,8 +36,8 @@ IopReadyDeviceObjects(IN PDRIVER_OBJECT Driver)
+     PDEVICE_OBJECT DeviceObject;
+     PAGED_CODE();
+ 
+-    /* Set the driver as initialized */
+-    Driver->Flags |= DRVO_INITIALIZED;
++    /* The named driver may already have a manual unload claimant. */
++    InterlockedOr((PLONG)&Driver->Flags, DRVO_INITIALIZED);
+     DeviceObject = Driver->DeviceObject;
+     while (DeviceObject)
+     {
+diff --git a/ntoskrnl/io/iomgr/driver.c b/ntoskrnl/io/iomgr/driver.c
+index 431f6fb8a04a424bd9ab556196ea745ca52b200d..ae11324319c776fd057f8f435710bf79efb349fc 100644
+--- a/ntoskrnl/io/iomgr/driver.c
++++ b/ntoskrnl/io/iomgr/driver.c
+@@ -42,6 +42,8 @@ PLIST_ENTRY IopGroupTable;
+ 
+ /* TYPES *********************************************************************/
+ 
++typedef NTSTATUS (NTAPI *PIOP_FS_UNLOAD)(PDRIVER_OBJECT, PVOID);
++
+ // Parameters packet for Load/Unload work item's context
+ typedef struct _LOAD_UNLOAD_PARAMS
+ {
+@@ -50,16 +52,129 @@ typedef struct _LOAD_UNLOAD_PARAMS
+     WORK_QUEUE_ITEM WorkItem;
+     KEVENT Event;
+     PDRIVER_OBJECT DriverObject;
++    PDRIVER_UNLOAD Unload;
++    PIOP_FS_UNLOAD Notify;
++    PVOID Context;
+     BOOLEAN SetEvent;
+ } LOAD_UNLOAD_PARAMS, *PLOAD_UNLOAD_PARAMS;
+ 
+ NTSTATUS
+ IopDoLoadUnloadDriver(
+     _In_opt_ PUNICODE_STRING RegistryPath,
+-    _Inout_ PDRIVER_OBJECT *DriverObject);
++    _In_opt_ PDRIVER_OBJECT DriverObject,
++    _In_opt_ PDRIVER_UNLOAD Unload,
++    _In_opt_ PIOP_FS_UNLOAD Notify,
++    _In_opt_ PVOID Context);
+ 
+ /* PRIVATE FUNCTIONS **********************************************************/
+ 
++/* Private contract with fltmgr: the caller holds a reference to this particular
++ * image. Claim *before* calling a client that may release its registration.
++ * A veto gives the claim back; acceptance has no subsequent fallible lookup,
++ * allocation or device-drain handoff. Never infer this capability from the
++ * mutable service key, PnP classification or somebody else's object reference. */
++enum { IopFsNotEligible, IopFsReady, IopFsClaimed, IopServiceLoadRef, IopManualRetired };
++
++/* FltMgr publishes this single immutable dispatch word BEFORE making its
++ * final claim check. Read it AFTER claiming, BEFORE sampling DriverUnload.
++ * A driver with no such extension keeps the ordinary DRIVER_UNLOAD ABI. */
++static PIOP_FS_UNLOAD
++IopGetFilterStop(_In_ PDRIVER_OBJECT Driver)
++{
++    PVOID *Select = IoGetDriverObjectExtension(Driver, IOP_FILTER_STOP_KEY(Driver));
++    return Select ? InterlockedCompareExchangePointer((PVOID volatile *)Select, NULL, NULL) : NULL;
++}
++
++NTSTATUS NTAPI
++IopUnloadDemandFsDriver(
++    _In_ PDRIVER_OBJECT DriverObject,
++    _In_opt_ PIOP_FS_UNLOAD Notify,
++    _In_opt_ PVOID Context)
++{
++    PEXTENDED_DRIVER_EXTENSION Extension = IoGetDrvObjExtension(DriverObject);
++    PDRIVER_UNLOAD Unload;
++    NTSTATUS Status;
++    LONG Old;
++    PAGED_CODE();
++
++    Old = InterlockedCompareExchange(&Extension->ServiceUnloadState, IopFsClaimed, IopFsReady);
++    if (Old != IopFsReady)
++        return Old == IopFsClaimed ? STATUS_DELETE_PENDING : STATUS_INVALID_DEVICE_REQUEST;
++
++    if (DriverObject->DeviceObject || Extension->AddDevice || !DriverObject->DriverSection)
++        Status = STATUS_INVALID_DEVICE_REQUEST;
++    else if (InterlockedOr((PLONG)&DriverObject->Flags, DRVO_UNLOAD_INVOKED) & DRVO_UNLOAD_INVOKED)
++        Status = STATUS_DELETE_PENDING;
++    else
++    {
++        if (!Notify)
++        {
++            Notify = IopGetFilterStop(DriverObject);
++            Context = NULL; /* No legacy DO admission on the device-less lane. */
++        }
++        Unload = Notify ? NULL : DriverObject->DriverUnload;
++        Status = (Notify || Unload) ?
++                 IopDoLoadUnloadDriver(NULL, DriverObject, Unload, Notify, Context) :
++                 STATUS_INVALID_DEVICE_REQUEST;
++        if (!NT_SUCCESS(Status))
++            InterlockedAnd((PLONG)&DriverObject->Flags, ~DRVO_UNLOAD_INVOKED);
++    }
++
++    if (!NT_SUCCESS(Status))
++    {
++        InterlockedExchange(&Extension->ServiceUnloadState, IopFsReady);
++        return Status;
++    }
++    ObMakeTemporaryObject(DriverObject); /* The namespace drops its own ref. */
++    return STATUS_SUCCESS;               /* The caller still owns its ref. */
++}
++
++/* A missing/malformed optional value cannot grant the demand-FS capability.
++ * A failure to obtain a value is not evidence that it did not match. */
++static
++NTSTATUS
++IopReadServiceDword(_In_ HANDLE Service, _In_ PWSTR Name, _In_ BOOLEAN Optional, _Out_ PULONG Value)
++{
++    PKEY_VALUE_FULL_INFORMATION Info;
++    NTSTATUS Status;
++
++    *Value = 0;
++    Status = IopGetRegistryValue(Service, Name, &Info);
++    if (!NT_SUCCESS(Status))
++        return Optional && Status == STATUS_OBJECT_NAME_NOT_FOUND ? STATUS_SUCCESS : Status;
++
++    if (Info->Type == REG_DWORD && Info->DataLength == sizeof(*Value))
++        RtlCopyMemory(Value, (PUCHAR)Info + Info->DataOffset, sizeof(*Value));
++    else if (!Optional)
++        Status = STATUS_ILL_FORMED_SERVICE_ENTRY;
++    ExFreePool(Info);
++    return Status;
++}
++
++/* Only the NtLoadDriver worker transfers the returned reference here.
++ * Builtin/boot releases its own reference at IopInitializeBuiltinDriver:Cleanup;
++ * PiAttachFilterDriversCallback transfers its own to its device action. */
++static
++VOID
++IopFinishServiceLoad(_In_ PDRIVER_OBJECT DriverObject, _In_ BOOLEAN DemandFs)
++{
++    PLONG State = &IoGetDrvObjExtension(DriverObject)->ServiceUnloadState;
++    LONG NewState = IopServiceLoadRef;
++
++    if (DemandFs && DriverObject->DriverSection &&
++        !DriverObject->DeviceObject && !DriverObject->DriverExtension->AddDevice)
++    {
++        NewState = IopFsReady;
++    }
++    /* Only the new FS lane returns its ByHandle reference immediately.
++     * Other NtLoadDriver services retain the pin's load reference. Record
++     * that transfer, so an ordinary manual stop cannot spend a boot or PnP
++     * caller's reference instead. If manual stop won first, finish it here. */
++    if (InterlockedCompareExchange(State, NewState, IopFsNotEligible) == IopManualRetired ||
++        NewState == IopFsReady)
++        ObDereferenceObject(DriverObject);
++}
++
+ NTSTATUS
+ NTAPI
+ IopInvalidDeviceRequest(
+@@ -85,6 +200,11 @@ IopDeleteDriver(IN PVOID ObjectBody)
+     /* There must be no device objects remaining at this point */
+     ASSERT(!DriverObject->DeviceObject);
+ 
++    /* FsRtlRegisterFileSystemFilterCallbacks transferred its tagged copy to
++     * the driver extension, including when DriverEntry subsequently failed. */
++    if (IoGetDrvObjExtension(DriverObject)->FsFilterCallbacks)
++        ExFreePoolWithTag(IoGetDrvObjExtension(DriverObject)->FsFilterCallbacks, 'gmSF');
++
+     /* Get the extension and loop them */
+     DriverExtension = IoGetDrvObjExtension(DriverObject)->ClientDriverExtension;
+     while (DriverExtension)
+@@ -123,10 +243,12 @@ NTSTATUS
+ IopGetDriverNames(
+     _In_ HANDLE ServiceHandle,
+     _Out_ PUNICODE_STRING DriverName,
+-    _Out_opt_ PUNICODE_STRING ServiceName)
++    _Out_opt_ PUNICODE_STRING ServiceName,
++    _Out_opt_ PBOOLEAN DemandFs)
+ {
+     UNICODE_STRING driverName = {.Buffer = NULL}, serviceName;
+     PKEY_VALUE_FULL_INFORMATION kvInfo;
++    ULONG driverType = 0, startType;
+     NTSTATUS status;
+ 
+     PAGED_CODE();
+@@ -198,30 +320,32 @@ IopGetDriverNames(
+         serviceName.Buffer = basicInfo->Name;
+     }
+ 
+-    /* 2. There is no "ObjectName" - construct it ourselves. Depending on the driver type,
+-     * it will be either "\Driver\<ServiceName>" or "\FileSystem\<ServiceName>" */
+-    if (driverName.Buffer == NULL)
++    /* Use the same validated Type for naming and the NtLoadDriver handoff.
++     * With an explicit ObjectName, Type is optional for naming. Only the
++     * service worker asks for eligibility, and only Type 2 needs Start. */
++    if (!driverName.Buffer || DemandFs)
+     {
+-        ASSERT(basicInfo); // Container for serviceName
+-
+-        /* Retrieve the driver type */
+-        ULONG driverType;
+-        status = IopGetRegistryValue(ServiceHandle, L"Type", &kvInfo);
++        status = IopReadServiceDword(ServiceHandle, L"Type", driverName.Buffer != NULL, &driverType);
+         if (!NT_SUCCESS(status))
+-        {
+             goto Cleanup;
+-        }
+-        if (kvInfo->Type != REG_DWORD || kvInfo->DataLength != sizeof(ULONG))
++    }
++    if (DemandFs)
++    {
++        *DemandFs = FALSE;
++        if (driverType == SERVICE_FILE_SYSTEM_DRIVER)
+         {
+-            ExFreePool(kvInfo);
+-            status = STATUS_ILL_FORMED_SERVICE_ENTRY;
+-            goto Cleanup;
++            status = IopReadServiceDword(ServiceHandle, L"Start", TRUE, &startType);
++            if (!NT_SUCCESS(status))
++                goto Cleanup;
++            *DemandFs = startType == SERVICE_DEMAND_START;
+         }
++    }
+ 
+-        RtlMoveMemory(&driverType,
+-                      (PVOID)((ULONG_PTR)kvInfo + kvInfo->DataOffset),
+-                      sizeof(ULONG));
+-        ExFreePool(kvInfo);
++    /* 2. There is no "ObjectName" - construct it ourselves. Depending on the driver type,
++     * it will be either "\Driver\<ServiceName>" or "\FileSystem\<ServiceName>" */
++    if (driverName.Buffer == NULL)
++    {
++        ASSERT(basicInfo); // Container for serviceName
+ 
+         /* Compute the necessary driver name string size */
+         if (driverType == SERVICE_RECOGNIZER_DRIVER || driverType == SERVICE_FILE_SYSTEM_DRIVER)
+@@ -450,22 +574,14 @@ IopInitializeDriverModule(
+     _In_ PLDR_DATA_TABLE_ENTRY ModuleObject,
+     _In_ HANDLE ServiceHandle,
+     _Out_ PDRIVER_OBJECT *OutDriverObject,
+-    _Out_ NTSTATUS *DriverEntryStatus)
++    _Out_ NTSTATUS *DriverEntryStatus,
++    _Out_opt_ PBOOLEAN DemandFs)
+ {
+     UNICODE_STRING DriverName, RegistryPath, ServiceName;
+     NTSTATUS Status;
+ 
+     PAGED_CODE();
+ 
+-    Status = IopGetDriverNames(ServiceHandle, &DriverName, &ServiceName);
+-    if (!NT_SUCCESS(Status))
+-    {
+-        MmUnloadSystemImage(ModuleObject);
+-        return Status;
+-    }
+-
+-    DPRINT("Driver name: '%wZ'\n", &DriverName);
+-
+     /*
+      * Retrieve the driver's PE image NT header and perform some sanity checks.
+      * NOTE: We suppose that since the driver has been successfully loaded,
+@@ -477,6 +593,19 @@ IopInitializeDriverModule(
+     ASSERT(ModuleObject->SizeOfImage == ROUND_TO_PAGES(NtHeaders->OptionalHeader.SizeOfImage));
+     ASSERT(ModuleObject->EntryPoint == RVA(ModuleObject->DllBase, NtHeaders->OptionalHeader.AddressOfEntryPoint));
+ 
++    if (DemandFs)
++        *DemandFs = FALSE;
++    Status = IopGetDriverNames(ServiceHandle, &DriverName, &ServiceName,
++                               (NtHeaders->OptionalHeader.DllCharacteristics & IMAGE_DLLCHARACTERISTICS_WDM_DRIVER)
++                               ? NULL : DemandFs);
++    if (!NT_SUCCESS(Status))
++    {
++        MmUnloadSystemImage(ModuleObject);
++        return Status;
++    }
++
++    DPRINT("Driver name: '%wZ'\n", &DriverName);
++
+     /* Obtain the registry path for the DriverInit routine */
+     PKEY_NAME_INFORMATION nameInfo;
+     ULONG infoLength;
+@@ -664,7 +793,8 @@ IopInitializeDriverModule(
+      * Other parts of the I/O manager depend on this behavior */
+     if (!driverObject->DeviceObject)
+     {
+-        driverObject->Flags &= ~DRVO_LEGACY_DRIVER;
++        /* The object already has a name; do not overwrite an unload claim. */
++        InterlockedAnd((PLONG)&driverObject->Flags, ~DRVO_LEGACY_DRIVER);
+     }
+ 
+     /* Windows does this fixup, keep it for compatibility */
+@@ -919,7 +1049,8 @@ IopInitializeBuiltinDriver(IN PLDR_DATA_TABLE_ENTRY BootLdrEntry)
+     Status = IopInitializeDriverModule(LdrEntry,
+                                        serviceHandle,
+                                        &DriverObject,
+-                                       &driverEntryStatus);
++                                       &driverEntryStatus,
++                                       NULL);
+ 
+     if (!NT_SUCCESS(Status))
+     {
+@@ -1262,6 +1393,72 @@ IopInitializeSystemDrivers(VOID)
+                         NULL);
+ }
+ 
++/* Only Type 2 opts into the load-time ObjectName resolution. A matched
++ * object outside the pin's legacy namespace must have a real worker claim;
++ * a registry edit cannot make a boot driver or recognizer unloadable. */
++static BOOLEAN
++IopTryUnloadFsService(_In_ PUNICODE_STRING Path, _Out_ PNTSTATUS Result)
++{
++    UNICODE_STRING Name, ServiceName, Root = RTL_CONSTANT_STRING(DRIVER_ROOT_NAME);
++    HANDLE Key;
++    PDRIVER_OBJECT Driver;
++    BOOLEAN Handled = TRUE;
++    ULONG Type;
++    NTSTATUS Status;
++
++    Status = IopOpenRegistryKeyEx(&Key, NULL, Path, KEY_READ);
++    if (!NT_SUCCESS(Status)) return FALSE;
++    Status = IopReadServiceDword(Key, L"Type", TRUE, &Type);
++    if (!NT_SUCCESS(Status) || Type != SERVICE_FILE_SYSTEM_DRIVER)
++    {
++        ZwClose(Key);
++        *Result = Status;
++        return !NT_SUCCESS(Status); /* Do not guess another namespace on a read error. */
++    }
++    Status = IopGetDriverNames(Key, &Name, &ServiceName, NULL);
++    ZwClose(Key);
++    if (NT_SUCCESS(Status))
++    {
++        Status = ObReferenceObjectByName(&Name, OBJ_CASE_INSENSITIVE, NULL, 0,
++                                         IoDriverObjectType, KernelMode, NULL, (PVOID *)&Driver);
++        if (NT_SUCCESS(Status))
++        {
++            LONG State = InterlockedCompareExchange(&IoGetDrvObjExtension(Driver)->ServiceUnloadState, 0, 0);
++            if (!RtlEqualUnicodeString(&Driver->DriverExtension->ServiceKeyName, &ServiceName, TRUE))
++                Status = STATUS_OBJECT_NAME_NOT_FOUND;
++            else if (State == IopFsReady || State == IopFsClaimed)
++                Status = IopUnloadDemandFsDriver(Driver, NULL, NULL);
++            else if (Name.Length == Root.Length + ServiceName.Length &&
++                     RtlPrefixUnicodeString(&Root, &Name, TRUE) &&
++                     IopSuffixUnicodeString(&ServiceName, &Name, TRUE))
++                Handled = FALSE; /* pin's ordinary \Driver\<service> case */
++            else
++                Status = STATUS_INVALID_DEVICE_REQUEST;
++            ObDereferenceObject(Driver); /* lookup, including veto/busy */
++        }
++        ExFreePoolWithTag(Name.Buffer, TAG_IO);
++        ExFreePoolWithTag(ServiceName.Buffer, TAG_IO);
++    }
++    *Result = Status;
++    return Handled;
++}
++
++/* Preserve the ordinary busy-device handoff. No callbacks or waits here.
++ * For a managed driver FltMgr calls this only after it has a cleanup owner. */
++static BOOLEAN NTAPI
++IopMarkUnloadPending(_In_ PDRIVER_OBJECT Driver)
++{
++    PDEVICE_OBJECT Device;
++    BOOLEAN Ready = TRUE;
++
++    for (Device = Driver->DeviceObject; Device; Device = Device->NextDevice)
++    {
++        IoGetDevObjExtension(Device)->ExtensionFlags |= DOE_UNLOAD_PENDING;
++        if (Device->ReferenceCount || Device->AttachedDevice) Ready = FALSE;
++    }
++    return Ready;
++}
++
+ /*
+  * IopUnloadDriver
+  *
+@@ -1292,11 +1489,10 @@ IopUnloadDriver(PUNICODE_STRING DriverServiceName, BOOLEAN UnloadPnpDrivers)
+     UNICODE_STRING ServiceName;
+     UNICODE_STRING ObjectName;
+     PDRIVER_OBJECT DriverObject;
+-    PDEVICE_OBJECT DeviceObject;
+-    PEXTENDED_DEVOBJ_EXTENSION DeviceExtension;
+     NTSTATUS Status;
++    PDRIVER_UNLOAD Unload;
++    PIOP_FS_UNLOAD Select;
+     USHORT LastBackslash;
+-    BOOLEAN SafeToUnload = TRUE;
+     KPROCESSOR_MODE PreviousMode;
+     UNICODE_STRING CapturedServiceName;
+ 
+@@ -1329,6 +1525,12 @@ IopUnloadDriver(PUNICODE_STRING DriverServiceName, BOOLEAN UnloadPnpDrivers)
+         return STATUS_INVALID_PARAMETER;
+     }
+ 
++    if (IopTryUnloadFsService(&CapturedServiceName, &Status))
++    {
++        ReleaseCapturedUnicodeString(&CapturedServiceName, PreviousMode);
++        return Status;
++    }
++
+     /*
+      * Get the service name from the registry key name
+      */
+@@ -1420,11 +1622,9 @@ IopUnloadDriver(PUNICODE_STRING DriverServiceName, BOOLEAN UnloadPnpDrivers)
+                                     NULL,
+                                     NULL);
+ 
+-    /* We no longer need service name */
+-    ReleaseCapturedUnicodeString(&CapturedServiceName, PreviousMode);
+-
+     if (!NT_SUCCESS(Status))
+     {
++        ReleaseCapturedUnicodeString(&CapturedServiceName, PreviousMode);
+         DPRINT1("RtlQueryRegistryValues() failed (Status %x)\n", Status);
+         ObDereferenceObject(DriverObject);
+         return Status;
+@@ -1434,6 +1634,8 @@ IopUnloadDriver(PUNICODE_STRING DriverServiceName, BOOLEAN UnloadPnpDrivers)
+      * Normalize the image path for all later processing.
+      */
+     Status = IopNormalizeImagePath(&ImagePath, &ServiceName);
++    /* ServiceName was a view into the capture. */
++    ReleaseCapturedUnicodeString(&CapturedServiceName, PreviousMode);
+ 
+     if (!NT_SUCCESS(Status))
+     {
+@@ -1450,50 +1652,49 @@ IopUnloadDriver(PUNICODE_STRING DriverServiceName, BOOLEAN UnloadPnpDrivers)
+      */
+ 
+     /* Call the load/unload routine, depending on current process */
+-    if (DriverObject->DriverUnload && DriverObject->DriverSection &&
++    if (DriverObject->DriverSection &&
+         (UnloadPnpDrivers || (DriverObject->Flags & DRVO_LEGACY_DRIVER)))
+     {
+-        /* Loop through each device object of the driver
+-           and set DOE_UNLOAD_PENDING flag */
+-        DeviceObject = DriverObject->DeviceObject;
+-        while (DeviceObject)
++        /* A registration can replace, suppress or restore the callback up to
++         * the claim. Sample the slot only on the claimed object, before
++         * publishing any device-pending bits. */
++        if (InterlockedOr((PLONG)&DriverObject->Flags, DRVO_UNLOAD_INVOKED) & DRVO_UNLOAD_INVOKED)
+         {
+-            /* Set the unload pending flag for the device */
+-            DeviceExtension = IoGetDevObjExtension(DeviceObject);
+-            DeviceExtension->ExtensionFlags |= DOE_UNLOAD_PENDING;
+-
+-            /* Make sure there are no attached devices or no reference counts */
+-            if ((DeviceObject->ReferenceCount) || (DeviceObject->AttachedDevice))
+-            {
+-                /* Not safe to unload */
+-                DPRINT1("Drivers device object is referenced or has attached devices\n");
+-
+-                SafeToUnload = FALSE;
+-            }
+-
+-            DeviceObject = DeviceObject->NextDevice;
++            ObDereferenceObject(DriverObject);
++            return STATUS_DELETE_PENDING;
++        }
++        Select = IopGetFilterStop(DriverObject);
++        if (Select)
++            Status = IopDoLoadUnloadDriver(NULL, DriverObject, NULL, Select, IopMarkUnloadPending);
++        else
++        {
++            Unload = DriverObject->DriverUnload;
++            if (!Unload)
++                Status = STATUS_INVALID_DEVICE_REQUEST;
++            else if (!IopMarkUnloadPending(DriverObject))
++                Status = STATUS_PENDING;
++            else
++                Status = IopDoLoadUnloadDriver(NULL, DriverObject, Unload, NULL, NULL);
+         }
+ 
+-        /* If not safe to unload, then return success */
+-        if (!SafeToUnload)
++        if (Status != STATUS_SUCCESS)
+         {
++            /* STATUS_PENDING here means only the legacy busy-DO handoff.
++             * No make-temporary or load-reference transfer on either exit. */
++            InterlockedAnd((PLONG)&DriverObject->Flags, ~DRVO_UNLOAD_INVOKED);
+             ObDereferenceObject(DriverObject);
+-            return STATUS_SUCCESS;
++            return Status == STATUS_PENDING ? STATUS_SUCCESS : Status;
+         }
+ 
+-        DPRINT1("Unloading driver '%wZ' (manual)\n", &DriverObject->DriverName);
+-
+-        /* Set the unload invoked flag and call the unload routine */
+-        DriverObject->Flags |= DRVO_UNLOAD_INVOKED;
+-        Status = IopDoLoadUnloadDriver(NULL, &DriverObject);
+-        ASSERT(Status == STATUS_SUCCESS);
+-
+         /* Mark the driver object temporary, so it could be deleted later */
+         ObMakeTemporaryObject(DriverObject);
+ 
+-        /* Dereference it 2 times */
+-        ObDereferenceObject(DriverObject);
+-        ObDereferenceObject(DriverObject);
++        /* Boot already returned its ByHandle reference. Only the ordinary
++         * service worker can have transferred one to manual unload. */
++        if (InterlockedExchange(&IoGetDrvObjExtension(DriverObject)->ServiceUnloadState,
++                                IopManualRetired) == IopServiceLoadRef)
++            ObDereferenceObject(DriverObject);
++        ObDereferenceObject(DriverObject); /* name lookup */
+ 
+         return Status;
+     }
+@@ -1527,8 +1728,8 @@ IopReinitializeDrivers(VOID)
+         /* Increment reinitialization counter */
+         ReinitItem->DriverObject->DriverExtension->Count++;
+ 
+-        /* Remove the device object flag */
+-        ReinitItem->DriverObject->Flags &= ~DRVO_REINIT_REGISTERED;
++        /* This queue is also drained at the end of a normal named load. */
++        InterlockedAnd((PLONG)&ReinitItem->DriverObject->Flags, ~DRVO_REINIT_REGISTERED);
+ 
+         /* Call the routine */
+         ReinitItem->ReinitRoutine(ReinitItem->DriverObject,
+@@ -1833,7 +2034,7 @@ IoRegisterDriverReinitialization(IN PDRIVER_OBJECT DriverObject,
+     ReinitItem->Context = Context;
+ 
+     /* Set the Driver Object flag and insert the entry into the list */
+-    DriverObject->Flags |= DRVO_REINIT_REGISTERED;
++    InterlockedOr((PLONG)&DriverObject->Flags, DRVO_REINIT_REGISTERED);
+     ExInterlockedInsertTailList(&DriverReinitListHead,
+                                 &ReinitItem->ItemEntry,
+                                 &DriverReinitListLock);
+@@ -1958,7 +2159,8 @@ IoGetDriverObjectExtension(IN PDRIVER_OBJECT DriverObject,
+ NTSTATUS
+ IopLoadDriver(
+     _In_ HANDLE ServiceHandle,
+-    _Out_ PDRIVER_OBJECT *DriverObject)
++    _Out_ PDRIVER_OBJECT *DriverObject,
++    _Out_opt_ PBOOLEAN DemandFs)
+ {
+     UNICODE_STRING ImagePath;
+     NTSTATUS Status;
+@@ -2062,7 +2264,8 @@ IopLoadDriver(
+     Status = IopInitializeDriverModule(ModuleObject,
+                                        ServiceHandle,
+                                        DriverObject,
+-                                       &driverEntryStatus);
++                                       &driverEntryStatus,
++                                       DemandFs);
+     if (!NT_SUCCESS(Status))
+     {
+         DPRINT1("IopInitializeDriverModule() failed (Status %lx)\n", Status);
+@@ -2087,8 +2290,13 @@ IopLoadUnloadDriverWorker(
+     if (LoadParams->DriverObject)
+     {
+         // unload request
+-        LoadParams->DriverObject->DriverUnload(LoadParams->DriverObject);
+-        LoadParams->Status = STATUS_SUCCESS;
++        if (LoadParams->Notify)
++            LoadParams->Status = LoadParams->Notify(LoadParams->DriverObject, LoadParams->Context);
++        else
++        {
++            LoadParams->Unload(LoadParams->DriverObject);
++            LoadParams->Status = STATUS_SUCCESS;
++        }
+     }
+     else
+     {
+@@ -2102,7 +2310,10 @@ IopLoadUnloadDriverWorker(
+         }
+         else
+         {
+-            LoadParams->Status = IopLoadDriver(serviceHandle, &LoadParams->DriverObject);
++            BOOLEAN DemandFs;
++            LoadParams->Status = IopLoadDriver(serviceHandle, &LoadParams->DriverObject, &DemandFs);
++            if (NT_SUCCESS(LoadParams->Status))
++                IopFinishServiceLoad(LoadParams->DriverObject, DemandFs);
+             ZwClose(serviceHandle);
+         }
+     }
+@@ -2125,13 +2336,19 @@ IopLoadUnloadDriverWorker(
+ NTSTATUS
+ IopDoLoadUnloadDriver(
+     _In_opt_ PUNICODE_STRING RegistryPath,
+-    _Inout_ PDRIVER_OBJECT *DriverObject)
++    _In_opt_ PDRIVER_OBJECT DriverObject,
++    _In_opt_ PDRIVER_UNLOAD Unload,
++    _In_opt_ PIOP_FS_UNLOAD Notify,
++    _In_opt_ PVOID Context)
+ {
+     LOAD_UNLOAD_PARAMS LoadParams;
+ 
+     /* Prepare parameters block */
+     LoadParams.RegistryPath = RegistryPath;
+-    LoadParams.DriverObject = *DriverObject;
++    LoadParams.DriverObject = DriverObject;
++    LoadParams.Unload = Unload;
++    LoadParams.Notify = Notify;
++    LoadParams.Context = Context;
+ 
+     if (PsGetCurrentProcess() != PsInitialSystemProcess)
+     {
+@@ -2175,7 +2392,6 @@ NtLoadDriver(IN PUNICODE_STRING DriverServiceName)
+ {
+     UNICODE_STRING CapturedServiceName = { 0, 0, NULL };
+     KPROCESSOR_MODE PreviousMode;
+-    PDRIVER_OBJECT DriverObject;
+     NTSTATUS Status;
+ 
+     PAGED_CODE();
+@@ -2208,8 +2424,7 @@ NtLoadDriver(IN PUNICODE_STRING DriverServiceName)
+     }
+ 
+     /* Load driver and call its entry point */
+-    DriverObject = NULL;
+-    Status = IopDoLoadUnloadDriver(&CapturedServiceName, &DriverObject);
++    Status = IopDoLoadUnloadDriver(&CapturedServiceName, NULL, NULL, NULL, NULL);
+ 
+     ReleaseCapturedUnicodeString(&CapturedServiceName, PreviousMode);
+     return Status;
+diff --git a/ntoskrnl/io/iomgr/volume.c b/ntoskrnl/io/iomgr/volume.c
+index 782f6bf3a4b98df4540aac026afa896ad00b2822..8998bced27cb9b25a1e831319568834efc59375b 100644
+--- a/ntoskrnl/io/iomgr/volume.c
++++ b/ntoskrnl/io/iomgr/volume.c
+@@ -1110,6 +1110,7 @@ IoRegisterFsRegistrationChange(IN PDRIVER_OBJECT DriverObject,
+         {
+             /* Release the lock */
+             ExReleaseResourceLite(&IopDatabaseResource);
++            KeLeaveCriticalRegion();
+ 
+             return STATUS_DEVICE_ALREADY_ATTACHED;
+         }
+@@ -1123,6 +1124,7 @@ IoRegisterFsRegistrationChange(IN PDRIVER_OBJECT DriverObject,
+     {
+         /* Release the lock */
+         ExReleaseResourceLite(&IopDatabaseResource);
++        KeLeaveCriticalRegion();
+ 
+         return STATUS_INSUFFICIENT_RESOURCES;
+     }
+diff --git a/ntoskrnl/io/pnpmgr/devaction.c b/ntoskrnl/io/pnpmgr/devaction.c
+index f03babcd5010bbb01a82bce8489bc89fae5a5b9d..e1903b2267f8269e0ec537fa19dc694c28f8a43f 100644
+--- a/ntoskrnl/io/pnpmgr/devaction.c
++++ b/ntoskrnl/io/pnpmgr/devaction.c
+@@ -447,7 +447,7 @@ PiAttachFilterDriversCallback(
+ 
+     // check if the driver is already loaded
+     UNICODE_STRING driverName;
+-    Status = IopGetDriverNames(serviceHandle, &driverName, NULL);
++    Status = IopGetDriverNames(serviceHandle, &driverName, NULL, NULL);
+     if (!NT_SUCCESS(Status))
+     {
+         DPRINT1("Unable to obtain the driver name for \"%wZ\"\n", &serviceName);
+@@ -470,7 +470,7 @@ PiAttachFilterDriversCallback(
+     {
+         if (loadDrivers)
+         {
+-            Status = IopLoadDriver(serviceHandle, &DriverObject);
++            Status = IopLoadDriver(serviceHandle, &DriverObject, NULL);
+         }
+         else
+         {
+diff --git a/ntoskrnl/ntoskrnl.spec b/ntoskrnl/ntoskrnl.spec
+index e1ce6963d35642c77c1be34c5e225dfaa02a41e2..00b0a3c08d3beca2e5608c92e6bbd0bb33622bbc 100644
+--- a/ntoskrnl/ntoskrnl.spec
++++ b/ntoskrnl/ntoskrnl.spec
+@@ -1667,3 +1667,6 @@
+ @ stdcall -arch=arm __rt_udiv()
+ @ stdcall -arch=arm __rt_udiv64()
+ @ stdcall -arch=arm __rt_srsh()
++
++# Private ReactOS FltMgr/I/O manager handshake; append after existing exports.
++@ stdcall IopUnloadDemandFsDriver(ptr ptr ptr)
+diff --git a/sdk/include/ndk/iotypes.h b/sdk/include/ndk/iotypes.h
+index d043c0719b6476ec641166c84656380658ff16a5..c2b63e9ccc18aaccdc385cff87291bc6b9647052 100644
+--- a/sdk/include/ndk/iotypes.h
++++ b/sdk/include/ndk/iotypes.h
+@@ -1128,8 +1128,18 @@ typedef struct _EXTENDED_DRIVER_EXTENSION
+     PVOID VerifierContext;
+ #endif
+ #endif
++#ifdef __REACTOS__
++    /* Private to the I/O manager: service worker handoff / manual unload claim. */
++    LONG ServiceUnloadState;
++#endif
+ } EXTENDED_DRIVER_EXTENSION, *PEXTENDED_DRIVER_EXTENSION;
+ 
++#ifdef __REACTOS__
++/* Reserve the ADDRESS (never the contents) of this I/O-manager-owned word
++ * as the FltMgr service-stop extension key for this particular driver. */
++#define IOP_FILTER_STOP_KEY(Driver) (&((PEXTENDED_DRIVER_EXTENSION)(Driver)->DriverExtension)->ServiceUnloadState)
++#endif
++
+ #endif // !NTOS_MODE_USER
+ 
+ //
