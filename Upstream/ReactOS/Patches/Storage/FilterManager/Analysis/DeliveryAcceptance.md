@@ -42,6 +42,10 @@ Microsoft's unmodified `nullFilter.c` (AMD64/Win10, COFF only) compiled with `/e
 - **Commands.** Load, unload and both attach forms now use `FAILED(hr)` to match the sample. Nonnegative results pass; detach still requires `S_OK`.
   For these commands Windows exits 1 on bad syntax and adjusts privileges only for load/unload. This CLI keeps exit 2 for syntax errors.
   It also accepts a positional instance name and rejects empty or unterminated attach results. Windows accepts a terminated empty name.
+- **RELOAD (Windows, static only).** For a duplicate load, the predicted path is `ntoskrnl` NTSTATUS `STATUS_IMAGE_ALREADY_LOADED` (`0xC000010E`) via FltMgr
+  → Win32 1056 (`ERROR_SERVICE_ALREADY_RUNNING`) → FltLib `FilterLoad` HRESULT `0x80070420` → `fltMC` exit 1.
+  A Windows handle should stay bound to the original filter object. After unregistration and a same-name reload, `FilterGetInformation` on that handle should return `0x801F000B` (`ERROR_FLT_DELETING_OBJECT`).
+  Kundows uses `QueryId`. Only its host model tested an old handle: `0x801F000B` and 0 B for both Full and AggregateBasic.
 - **`FltStartFiltering` (existing volumes).** Windows enumerates all instance subkeys for each eligible volume in the filter's frame.
   It checks name and altitude conflicts per volume. Instance `Flags` bit `0x1` blocks automatic attachment even with a NULL `InstanceSetupCallback`.
   Layer 70 skips the volume snapshot if that bit is set. With a single valid default definition cached and automatic attachment allowed,
@@ -222,6 +226,34 @@ Each command reappeared in full after scrolling. The recheck exited 0.
 After VM removal (VMMS `7081:13003`), no VM, CIM or storage references remained. Neither disk was attached.
 
 **[Windows](Runtime.md#observed-public-calls).** `FilterFindNext` returned `0x8007007A` at 21 B. The same-handle 22 B retry matched the control: `UCPD` second, `WdFilter` third.
+
+**[RELOAD](../Tests/UnloadGuest/README.md#reload-nullfilter-with-zero-instances) — NullFilter, zero instances.** [Offline checker](../Tests/UnloadGuest/CheckReload.py).
+VM `fca2b62a-aafd-4624-8953-a22af8ac044b`, Worker PID 16208, one x64 Debug boot `134418930979531250` (Native ON).
+`before` listed neither `fltmgr.sys` nor `NullFilter.sys`. FltMgr was `STOPPED` both before and after installation with the original NullFilter INF (`Flags=1`).
+`sc.exe start FltMgr` brought it to `RUNNING` before `c0`, `x0` and `n0`. All five later module tables listed `fltmgr.sys`.
+Actual `fltmc` exits: load 0 → duplicate load 1 → unload 0 → reload 0 → unload 0. Only `dup` printed output:
+
+    Failed to load the filter (0x80070420)
+    An instance of the service is already running.
+
+`GuestId` module tables, `fltmc filters` (`c0`–`c5`) and fresh FltLib Full searches (`x0`–`x5`) agreed on NullFilter in all six phases:
+
+- **Absent** (`before`, `m3`, `end`): `FilterFindFirst` returned `0x80070103` (0 B). `FilterCreate` returned `0x801F0013` at `n0`, `n3` and `n5`.
+- **Present** (`m1`, `m2`, `m4`): one `NullFilter.sys` and one 34 B Full row, zero instances, frame 0. `f1`, `f2` and `f4` reported `No instances found`.
+  `FilterFindNext` returned `0x80070103` (0 B) and `FilterFindClose` succeeded in each search.
+- **After reload** (`n4`): a fresh `FilterCreate` succeeded, `FilterGetInformation` matched the 34 B row and `FilterClose` succeeded.
+
+Both volumes remained visible after the final unload. The guest tested only fresh handles. The snapshots cannot establish the kernel `NTSTATUS`, object identity or release of the last reference.
+
+**Evidence.** 33 TXT files (72,123 B); 49 guest exits: 43 × 0, 6 × 1 (`nokey`, `nosys`, `n0`, `dup`, `n3`, `n5`).
+Reviewers cross-checked fields partly obscured by the mouse pointer against the cold-disk logs and either scrolled views or the remaining visible pixels;
+the captures showed the duplicate-load diagnostic, all five change commands and all 49 guest exit codes in full.
+After clean shutdown (Worker `19842:18508`), 9/9 system files on the cold disk matched by SHA-256: seven from `install.json` and two from `SetupMedia70.json`.
+The data disk differed in 203 bytes across six sectors (`data_identical=false`). The 42 B `KW-070.TXT` marker was unchanged in all six samples. Writer unknown.
+After VM removal (VMMS `7086:13003`), no VM, CIM or storage references remained. Both disks and their verified archives were retained.
+
+`CheckReload.py` exited 0: 25 of 33 TXT files, the 30 required recorded guest exit codes and all five change records were consistent.
+The check covered only the six snapshots, not the entire run.
 
 **AUTO (separate INF, `Flags=0`).** VM `c0e8d587-d90b-4e6a-9d56-43c632867ba5`, Worker PID 21704, Debug boot `134418176458281250`.
 `fltmc load` and `unload` both exited 0. **0 → 2 → 0** instances without an attach command.
