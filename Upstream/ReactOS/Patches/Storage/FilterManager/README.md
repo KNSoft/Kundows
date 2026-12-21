@@ -1,6 +1,6 @@
 # Filter Manager — NT 5.2 development
 
-**83 source layers.** `fltmgr.sys` and `fltlib.dll` target `NTDDI_WS03SP1`.
+**90 source layers.** `fltmgr.sys` and `fltlib.dll` target `NTDDI_WS03SP1`.
 `DLL_EXPORT_VERSION=0x600` sets the export level, not the target OS.
 
 **Layer 71 — `fltmc filters` (default).** `fltmgr.sys` and `fltmc.exe` **must come from the same build**.
@@ -22,8 +22,8 @@ Layer 70 tests and ISOs do not cover later layers. See the [layer reviews](Devel
   `MaximumLength`, `Length > MaximumLength` and a missing buffer with nonzero capacity.
 - **Layer 75.** FltMgr still targets `NTDDI_WS03SP1`. Client headers select `FLT_REGISTRATION`
   2.00 for WS03 SP1, 2.02 for Vista through Windows 7 and 2.03 for Windows 8+. `FltRegisterFilter`
-  accepts only passive registrations of the exact size with flags 0 or 1. Only 2.00 permits an
-  END-only operation table. For 2.02/2.03, the operation table pointer, three name callbacks and
+  accepts only passive registrations of the exact size with flags 0 or 1. Through layer 85,
+  2.02/2.03 required a NULL operation table. For both versions, the three name callbacks and
   version-specific tail slots must be NULL. For these two versions (not 2.00), Native FAT OFF requires
   a NULL context table; ON allows at most one entry each for volume, instance, stream and stream handle.
 - **Layer 76.** On open or bind failure, FltLib's `FilterInstanceFindFirst` (classes 0–2) preserves
@@ -53,6 +53,27 @@ Layer 70 tests and ISOs do not cover later layers. See the [layer reviews](Devel
   (`@187`, `0x600+` only) and six-argument `FltEnumerateVolumeInformation` (`@136`) support both
   Basic and Standard. `FilterVolumeFindFirst` and `FilterVolumeFindNext` accept either class per call.
   On an index miss, `@136` preserves `BytesReturned`. Management reports zero bytes at end of list.
+- **Layer 84.** `FltIsFltMgrVolumeDeviceObject` (`@191`, `0x600+`) checks FltMgr ownership and
+  the FastFAT volume marker at or below `APC_LEVEL`. Hold a device reference throughout.
+  The marker can outlive the attachment.
+- **Layer 85.** `FltGetContextsEx`/`FltReleaseContextsEx` (`@192`/`@193`, `0x600+`) process up to
+  seven whole slots; `@177`/`@178` keep six. Only volume, instance, stream and (with Native FAT ON)
+  stream handle lookups can return references. File, transaction and section have no producers.
+- **Layer 86.** `FltRegisterFilter` treats an END-only operation table as NULL for 2.02/2.03
+  as well as 2.00. Active tables, even post-only ones, still fail with `STATUS_NOT_SUPPORTED`.
+  Neither mode delivers minifilter I/O callbacks.
+- **Layer 87.** `FltGetIrpName` (`@144`) now uses a lookup table. It keeps all 50 diagnostic
+  names and returns `<Invalid IRP Code>` for the other 206 byte values.
+- **Layer 88.** `FltParseFileNameInformation` (`@194`, at or below `APC_LEVEL`) parses only an
+  existing `FLT_FILE_NAME_INFORMATION` record in place. It does not query or create names.
+  The additions to `fltmgr.spec` in layers 84–88 preserve prior export names and ordinals.
+- **Layer 89.** `fltmc volumes` prints DOS name, volume name, file system and status (`Detached`
+  if flagged, otherwise blank). The SDK and CLI add ReFS, OpenAFS and CIMFS labels. Unmapped types
+  show `<Unknown>`. Native FAT ON still reports only attached FastFAT volumes.
+- **Layer 90.** Adds modification notices dated 2026-12-22 for the `IrpNames` table in `Misc.c`
+  and the `fltmc volumes` display in `fltmc.cpp`. No behavior changes.
+
+**Do not distribute layers 087–089 separately.**
 
 **Layer 70 (source).** Both modes manage passive minifilters. Native **OFF** (default) publishes
 no volumes. **ON** adds instances and four context types on eligible, already mounted FastFAT volumes.
@@ -149,7 +170,7 @@ or in a separate layer 70 checkout. Never stack options.
 
 ## Source identity
 
-ReactOS tree **`cb449ca3d940e7db28c89bb98f09a73eb99aac7d`**.
+ReactOS tree **`8aaffd2e1c5f2ea9f8fc7e0500839eea5f642f40`**.
 Kundows S `bcfeceb2b8d2def8737bce9ffb3c7e93756b2589`, ReactOS pin `4fbbefd614b218afd3f0cbf09aa32998ea3ad7a6`.
 For i386/amd64 the [single Series](../../Series.tsv) selects 18 rows through 005 and
 [one aggregate from 010](010-NativeDevelopment.patch). Never apply the archived diffs separately.
@@ -158,8 +179,8 @@ The [source ledger](Development/layers.json) records layer order, hashes and tre
 | Input | SHA-256 |
 | --- | --- |
 | Series | `c251607c93de00606a1771d4957b011525743f4302c40de21fa28b59bb5182ba` |
-| Aggregate | `35f44e1d5b3a36d3845479a90fd769352ce887ebe0841c0245a4ed23e33cc4f1` |
-| Layer lock | `cf275eef5a7d3799d73de5027a8a5d7f4ed1b1721e366946550dd9753876ca6a` |
+| Aggregate | `8f10074e639f3dbbd1c59d4ae66744219e3587b02adf11f423744621f4363a93` |
+| Layer lock | `d9e2aae417f09fc7737552e72556b12bd480abf66c6aeddcff276a469d6d644d` |
 
 [Scope, attribution, verification and updates](Development/STATUS.md) ·
 [Kundows MIT](Development/licenses/Kundows-MIT.txt) · [ReactOS COPYING](Development/licenses/ReactOS-COPYING).

@@ -438,6 +438,13 @@ def query_layer(rows):
         ("ParseTail.patch", "a17dbc7916bd55be8fc77c96ad2a375773cfb9ae"),
         ("ContextInit.patch", "a2181f92604cd90d18dd59b5c2a9db984de07217"),
         ("VolumeInfo.patch", "cb449ca3d940e7db28c89bb98f09a73eb99aac7d"),
+        ("VolumeDevice.patch", "a7a7f6788649d76d86cd95548ca7e563c3b0880a"),
+        ("Contexts.patch", "aa597a386184fac5ea6c595f414f45bf1f5c2c2c"),
+        ("PassiveEnd.patch", "c99eb0824c1baaa9e528bb63224e657cd0a8adad"),
+        ("IrpTable.patch", "048579294a45b609c96527a9ac914e3107c434f2"),
+        ("ParseInfo.patch", "a8233555410d4033693e4ca8423f7fc9bbb5343f"),
+        ("VolumeColumns.patch", "064237ab98155c7758ee9cde1c2d5d0483be7db7"),
+        ("ModificationDates.patch", "8aaffd2e1c5f2ea9f8fc7e0500839eea5f642f40"),
     )
     layer, before = 70, "a625574ba4f6af25b437f12b0eedde3b9d7286fa"
     for row, (origin, after) in zip(rows[70:], series):
@@ -496,10 +503,14 @@ Layer 70 tests and ISOs do not cover later layers. See the [layer reviews](Devel
   `MaximumLength`, `Length > MaximumLength` and a missing buffer with nonzero capacity.
 """
         if layer >= 75:
-            query += """- **Layer 75.** FltMgr still targets `NTDDI_WS03SP1`. Client headers select `FLT_REGISTRATION`
+            table_rule = """Only 2.00 permits an
+  END-only operation table. For 2.02/2.03, the operation table pointer, three name callbacks and"""
+            if layer >= 86:
+                table_rule = """Through layer 85,
+  2.02/2.03 required a NULL operation table. For both versions, the three name callbacks and"""
+            query += f"""- **Layer 75.** FltMgr still targets `NTDDI_WS03SP1`. Client headers select `FLT_REGISTRATION`
   2.00 for WS03 SP1, 2.02 for Vista through Windows 7 and 2.03 for Windows 8+. `FltRegisterFilter`
-  accepts only passive registrations of the exact size with flags 0 or 1. Only 2.00 permits an
-  END-only operation table. For 2.02/2.03, the operation table pointer, three name callbacks and
+  accepts only passive registrations of the exact size with flags 0 or 1. {table_rule}
   version-specific tail slots must be NULL. For these two versions (not 2.00), Native FAT OFF requires
   a NULL context table; ON allows at most one entry each for volume, instance, stream and stream handle.
 """
@@ -546,6 +557,41 @@ Layer 70 tests and ISOs do not cover later layers. See the [layer reviews](Devel
   Basic and Standard. `FilterVolumeFindFirst` and `FilterVolumeFindNext` accept either class per call.
   On an index miss, `@136` preserves `BytesReturned`. Management reports zero bytes at end of list.
 """
+        if layer >= 84:
+            query += """- **Layer 84.** `FltIsFltMgrVolumeDeviceObject` (`@191`, `0x600+`) checks FltMgr ownership and
+  the FastFAT volume marker at or below `APC_LEVEL`. Hold a device reference throughout.
+  The marker can outlive the attachment.
+"""
+        if layer >= 85:
+            query += """- **Layer 85.** `FltGetContextsEx`/`FltReleaseContextsEx` (`@192`/`@193`, `0x600+`) process up to
+  seven whole slots; `@177`/`@178` keep six. Only volume, instance, stream and (with Native FAT ON)
+  stream handle lookups can return references. File, transaction and section have no producers.
+"""
+        if layer >= 86:
+            query += """- **Layer 86.** `FltRegisterFilter` treats an END-only operation table as NULL for 2.02/2.03
+  as well as 2.00. Active tables, even post-only ones, still fail with `STATUS_NOT_SUPPORTED`.
+  Neither mode delivers minifilter I/O callbacks.
+"""
+        if layer >= 87:
+            query += """- **Layer 87.** `FltGetIrpName` (`@144`) now uses a lookup table. It keeps all 50 diagnostic
+  names and returns `<Invalid IRP Code>` for the other 206 byte values.
+"""
+        if layer >= 88:
+            query += """- **Layer 88.** `FltParseFileNameInformation` (`@194`, at or below `APC_LEVEL`) parses only an
+  existing `FLT_FILE_NAME_INFORMATION` record in place. It does not query or create names.
+  The additions to `fltmgr.spec` in layers 84–88 preserve prior export names and ordinals.
+"""
+        if layer >= 89:
+            query += """- **Layer 89.** `fltmc volumes` prints DOS name, volume name, file system and status (`Detached`
+  if flagged, otherwise blank). The SDK and CLI add ReFS, OpenAFS and CIMFS labels. Unmapped types
+  show `<Unknown>`. Native FAT ON still reports only attached FastFAT volumes.
+"""
+        if layer >= 90:
+            query += """- **Layer 90.** Adds modification notices dated 2026-12-22 for the `IrpNames` table in `Misc.c`
+  and the `fltmc volumes` display in `fltmc.cpp`. No behavior changes.
+"""
+        if layer >= 87:
+            query += "\n**Do not distribute layers 087–089 separately.**\n"
         option = """
 Use the retained `Development/Options/` only at commit `0b25b85248cc54431ac0466afb6404ee942bad89`
 or in a separate layer 70 checkout. Never stack options.
@@ -728,6 +774,11 @@ The [ledger](layers.json) binds patch and review SHA-256, predecessor and result
     if layer >= 74:
         text += ("\nLayer 074 supplies the `fltmgrint.h` modification notice and date missing from layer 071 "
                  "(both changes were made on 2026-12-21). Do not distribute layers 071–073 separately.\n")
+    if layer >= 90:
+        text += ("\nLayer 090 supplies the missing modification notices for `Misc.c` (layer 087) and "
+                 "`fltmc.cpp` (layer 089). Both credit Kundows contributors and are dated 2026-12-22.\n")
+    if layer >= 87:
+        text += "\nDo not distribute layers 087–089 separately.\n"
     for r in rows[50:]:
         text += (f"\n- {r['order']}: [{r['origin']}]({r['file']}) · [{r['review']}]({r['review_file']}) "
                  f"→ `{r['after_tree']}`. {r['scope']} — {r['credit']}.\n")

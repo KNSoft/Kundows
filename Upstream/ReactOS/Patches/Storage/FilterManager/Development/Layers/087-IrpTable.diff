@@ -1,0 +1,148 @@
+diff --git a/drivers/filters/fltmgr/Misc.c b/drivers/filters/fltmgr/Misc.c
+index 3041f2b3dfe5d01af542d1f4d2a1075915b13624..2a4489389aeb55a423f8cde5fd45f9e7526a6127 100644
+--- a/drivers/filters/fltmgr/Misc.c
++++ b/drivers/filters/fltmgr/Misc.c
+@@ -19,7 +19,66 @@
+ /* DATA *********************************************************************/
+ 
+ #define FM_TAG_PORT_SD 'dsMF'
+ 
++const PCSTR IrpNames[] =
++{
++    /* 0xEA-0xFF: pseudo-majors and reserved codes. */
++    "IRP_MJ_CREATE_DESTINATION_FILE_NAME_INFORMATION",
++    "IRP_MJ_CREATE_FILE_NAME_INFORMATION",
++    "IRP_MJ_VOLUME_DISMOUNT",
++    "IRP_MJ_VOLUME_MOUNT",
++    "IRP_MJ_MDL_WRITE_COMPLETE",
++    "IRP_MJ_PREPARE_MDL_WRITE",
++    "IRP_MJ_MDL_READ_COMPLETE",
++    "IRP_MJ_MDL_READ",
++    "IRP_MJ_NETWORK_QUERY_OPEN",
++    "IRP_MJ_FAST_IO_CHECK_IF_POSSIBLE",
++    "IRP_MJ_RESERVED-12",
++    "IRP_MJ_RESERVED-11",
++    "IRP_MJ_RESERVED-10",
++    "IRP_MJ_RESERVED-9",
++    "IRP_MJ_RESERVED-8",
++    "IRP_MJ_QUERY_OPEN",
++    "IRP_MJ_RELEASE_FOR_CC_FLUSH",
++    "IRP_MJ_ACQUIRE_FOR_CC_FLUSH",
++    "IRP_MJ_RELEASE_FOR_MOD_WRITE",
++    "IRP_MJ_ACQUIRE_FOR_MOD_WRITE",
++    "IRP_MJ_RELEASE_FOR_SECTION_SYNCHRONIZATION",
++    "IRP_MJ_ACQUIRE_FOR_SECTION_SYNCHRONIZATION",
++
++    /* 0x00-0x1B: IRP major functions. */
++    "IRP_MJ_CREATE",
++    "IRP_MJ_CREATE_NAMED_PIPE",
++    "IRP_MJ_CLOSE",
++    "IRP_MJ_READ",
++    "IRP_MJ_WRITE",
++    "IRP_MJ_QUERY_INFORMATION",
++    "IRP_MJ_SET_INFORMATION",
++    "IRP_MJ_QUERY_EA",
++    "IRP_MJ_SET_EA",
++    "IRP_MJ_FLUSH_BUFFERS",
++    "IRP_MJ_QUERY_VOLUME_INFORMATION",
++    "IRP_MJ_SET_VOLUME_INFORMATION",
++    "IRP_MJ_DIRECTORY_CONTROL",
++    "IRP_MJ_FILE_SYSTEM_CONTROL",
++    "IRP_MJ_DEVICE_CONTROL",
++    "IRP_MJ_INTERNAL_DEVICE_CONTROL",
++    "IRP_MJ_SHUTDOWN",
++    "IRP_MJ_LOCK_CONTROL",
++    "IRP_MJ_CLEANUP",
++    "IRP_MJ_CREATE_MAILSLOT",
++    "IRP_MJ_QUERY_SECURITY",
++    "IRP_MJ_SET_SECURITY",
++    "IRP_MJ_POWER",
++    "IRP_MJ_SYSTEM_CONTROL",
++    "IRP_MJ_DEVICE_CHANGE",
++    "IRP_MJ_QUERY_QUOTA",
++    "IRP_MJ_SET_QUOTA",
++    "IRP_MJ_PNP",
++};
++
++C_ASSERT(RTL_NUMBER_OF(IrpNames) ==
++         FLT_INTERNAL_OPERATION_COUNT + IRP_MJ_PNP + 1);
+ 
+ 
+ /* EXPORTED FUNCTIONS ******************************************************/
+@@ -167,68 +226,15 @@
+ PCHAR
+ FLTAPI
+ FltGetIrpName(_In_ UCHAR IrpMajorCode)
+ {
+-    switch (IrpMajorCode)
+-    {
+-#define IRP_NAME(Code) case Code: return #Code
+-        IRP_NAME(IRP_MJ_CREATE);
+-        IRP_NAME(IRP_MJ_CREATE_NAMED_PIPE);
+-        IRP_NAME(IRP_MJ_CLOSE);
+-        IRP_NAME(IRP_MJ_READ);
+-        IRP_NAME(IRP_MJ_WRITE);
+-        IRP_NAME(IRP_MJ_QUERY_INFORMATION);
+-        IRP_NAME(IRP_MJ_SET_INFORMATION);
+-        IRP_NAME(IRP_MJ_QUERY_EA);
+-        IRP_NAME(IRP_MJ_SET_EA);
+-        IRP_NAME(IRP_MJ_FLUSH_BUFFERS);
+-        IRP_NAME(IRP_MJ_QUERY_VOLUME_INFORMATION);
+-        IRP_NAME(IRP_MJ_SET_VOLUME_INFORMATION);
+-        IRP_NAME(IRP_MJ_DIRECTORY_CONTROL);
+-        IRP_NAME(IRP_MJ_FILE_SYSTEM_CONTROL);
+-        IRP_NAME(IRP_MJ_DEVICE_CONTROL);
+-        IRP_NAME(IRP_MJ_INTERNAL_DEVICE_CONTROL);
+-        IRP_NAME(IRP_MJ_SHUTDOWN);
+-        IRP_NAME(IRP_MJ_LOCK_CONTROL);
+-        IRP_NAME(IRP_MJ_CLEANUP);
+-        IRP_NAME(IRP_MJ_CREATE_MAILSLOT);
+-        IRP_NAME(IRP_MJ_QUERY_SECURITY);
+-        IRP_NAME(IRP_MJ_SET_SECURITY);
+-        IRP_NAME(IRP_MJ_POWER);
+-        IRP_NAME(IRP_MJ_SYSTEM_CONTROL);
+-        IRP_NAME(IRP_MJ_DEVICE_CHANGE);
+-        IRP_NAME(IRP_MJ_QUERY_QUOTA);
+-        IRP_NAME(IRP_MJ_SET_QUOTA);
+-        IRP_NAME(IRP_MJ_PNP);
+-
+-        /* The pin's named FLT_CALLBACK_DATA pseudo-majors; END is not one. */
+-        IRP_NAME(IRP_MJ_ACQUIRE_FOR_SECTION_SYNCHRONIZATION);
+-        IRP_NAME(IRP_MJ_RELEASE_FOR_SECTION_SYNCHRONIZATION);
+-        IRP_NAME(IRP_MJ_ACQUIRE_FOR_MOD_WRITE);
+-        IRP_NAME(IRP_MJ_RELEASE_FOR_MOD_WRITE);
+-        IRP_NAME(IRP_MJ_ACQUIRE_FOR_CC_FLUSH);
+-        IRP_NAME(IRP_MJ_RELEASE_FOR_CC_FLUSH);
+-        IRP_NAME(IRP_MJ_FAST_IO_CHECK_IF_POSSIBLE);
+-        IRP_NAME(IRP_MJ_NETWORK_QUERY_OPEN);
+-        IRP_NAME(IRP_MJ_MDL_READ);
+-        IRP_NAME(IRP_MJ_MDL_READ_COMPLETE);
+-        IRP_NAME(IRP_MJ_PREPARE_MDL_WRITE);
+-        IRP_NAME(IRP_MJ_MDL_WRITE_COMPLETE);
+-        IRP_NAME(IRP_MJ_VOLUME_MOUNT);
+-        IRP_NAME(IRP_MJ_VOLUME_DISMOUNT);
+-#undef IRP_NAME
+-
+-        /* Match Windows x64 10.0.26100.9974, including "Code" rather than
+-         * Learn's "code". Names do not imply registration or dispatch. */
+-        case 0xEA: return "IRP_MJ_CREATE_DESTINATION_FILE_NAME_INFORMATION";
+-        case 0xEB: return "IRP_MJ_CREATE_FILE_NAME_INFORMATION";
+-        case 0xF4: return "IRP_MJ_RESERVED-12";
+-        case 0xF5: return "IRP_MJ_RESERVED-11";
+-        case 0xF6: return "IRP_MJ_RESERVED-10";
+-        case 0xF7: return "IRP_MJ_RESERVED-9";
+-        case 0xF8: return "IRP_MJ_RESERVED-8";
+-        case 0xF9: return "IRP_MJ_QUERY_OPEN";
+-        default: return "<Invalid IRP Code>";
+-    }
++    UCHAR Index;
++
++    /* Wrap the negative pseudo-majors to the front of the table. */
++    Index = (UCHAR)(IrpMajorCode + FLT_INTERNAL_OPERATION_COUNT);
++    if (Index < RTL_NUMBER_OF(IrpNames))
++        return (PCHAR)IrpNames[Index];
++
++    return "<Invalid IRP Code>"; /* Windows 10.0.26100.9974 spelling. */
+ }
+ 
+ _Must_inspect_result_

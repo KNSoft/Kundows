@@ -1,0 +1,114 @@
+diff --git a/drivers/filters/fltmgr/Filter.c b/drivers/filters/fltmgr/Filter.c
+index b6908cf1c656f90f2e6dc6dda83720ca43ac4136..743fece489ef732c752334e353d516bc118aa74a 100644
+--- a/drivers/filters/fltmgr/Filter.c
++++ b/drivers/filters/fltmgr/Filter.c
+@@ -7,6 +7,7 @@
+ * MODIFIED:        2026-12-15, Kundows contributors: passive 2.03 context registration
+ * MODIFIED:        2026-12-15, Kundows contributors: passive Vista 2.02 registration
+ * MODIFIED:        2026-12-21, Kundows contributors: resident filter and instance name comparison
++* MODIFIED:        2026-12-21, Kundows contributors: passive 2.02/2.03 END-only registration
+ */
+ 
+ /* INCLUDES ******************************************************************/
+@@ -64,10 +65,11 @@ FltpCaptureRegistration(_In_ const FLT_REGISTRATION *Input,
+     FLT_REGISTRATION_FLAGS Flags;
+     FLTP_REGISTRATION_0203_TAIL Tail;
+     const FLT_CONTEXT_REGISTRATION *Context;
+-    const FLT_OPERATION_REGISTRATION *Operations;
++    const volatile FLT_OPERATION_REGISTRATION *Operations;
+     PFLT_GENERATE_FILE_NAME GenerateName;
+     PFLT_NORMALIZE_NAME_COMPONENT NormalizeName;
+     PFLT_NORMALIZE_CONTEXT_CLEANUP NormalizeCleanup;
++    BOOLEAN Extended;
+ 
+     /* Read fields as bytes, not as a larger struct or through a differently
+      * typed callback pointer. The native caller supplies the whole record. */
+@@ -107,14 +109,11 @@ FltpCaptureRegistration(_In_ const FLT_REGISTRATION *Input,
+     READ_REGISTRATION_FIELD(NormalizeNameComponentCallback, NormalizeName);
+     READ_REGISTRATION_FIELD(NormalizeContextCleanupCallback, NormalizeCleanup);
+ 
+-#ifdef FLTMGR_NATIVE_FAT_VOLUME
+-    Capture->Contexts.Count = 0;
+-    Capture->Contexts.Types = 0;
+-#endif
+-    if (Version == FLT_REGISTRATION_VERSION_0202 || Version == FLT_REGISTRATION_VERSION_0203)
++    Extended = (Version == FLT_REGISTRATION_VERSION_0202 ||
++                Version == FLT_REGISTRATION_VERSION_0203);
++    if (Extended)
+     {
+-        /* Reject even END-only operation tables before reading any rows. */
+-        if (Operations || GenerateName || NormalizeName || NormalizeCleanup)
++        if (GenerateName || NormalizeName || NormalizeCleanup)
+             return STATUS_NOT_SUPPORTED;
+ #ifndef FLTMGR_NATIVE_FAT_VOLUME
+         if (Context) return STATUS_NOT_SUPPORTED;
+@@ -130,16 +129,26 @@ FltpCaptureRegistration(_In_ const FLT_REGISTRATION *Input,
+             Tail.NormalizeNameComponentExCallback ||
+             Tail.SectionNotificationCallback)
+             return STATUS_NOT_SUPPORTED;
++    }
++
++    /* NULL and END-only register no operations. Check the first major code
++     * once and reject all active tables, even post-only, before capturing
++     * contexts or allocating the filter. */
++    if (Operations && Operations->MajorFunction != IRP_MJ_OPERATION_END)
++        return STATUS_NOT_SUPPORTED;
++    Captured->OperationRegistration = NULL;
++
+ #ifdef FLTMGR_NATIVE_FAT_VOLUME
+-        if (Context)
+-        {
+-            /* Both versions use the same bounded rows and 2.03 allocation policy. */
+-            NTSTATUS Status = FltpCaptureDiskContexts(Context, &Capture->Contexts);
+-            if (!NT_SUCCESS(Status)) return Status;
+-            Context = Capture->Contexts.Count ? Capture->Contexts.Rows : NULL;
+-        }
++    Capture->Contexts.Count = 0;
++    Capture->Contexts.Types = 0;
++    if (Extended && Context)
++    {
++        /* Both versions use the same bounded rows and 2.03 allocation policy. */
++        NTSTATUS Status = FltpCaptureDiskContexts(Context, &Capture->Contexts);
++        if (!NT_SUCCESS(Status)) return Status;
++        Context = Capture->Contexts.Count ? Capture->Contexts.Rows : NULL;
++    }
+ #endif
+-    }
+ 
+     /* Pass only the supported prefix to the old registration path. In
+      * particular, neither the caller's Size nor its tail sizes any copy
+@@ -148,21 +157,6 @@ FltpCaptureRegistration(_In_ const FLT_REGISTRATION *Input,
+     Captured->Version = FLT_REGISTRATION_VERSION_0200;
+     Captured->Flags = Flags;
+     Captured->ContextRegistration = Context;
+-    /* Table storage is not execution support. Neither CREATE nor SET can
+-     * restrict legal outcomes by callback shape (including post-only).
+-     * Reject every active table before allocation, config or publication. */
+-#ifdef FLTMGR_NATIVE_FAT_VOLUME
+-    /* Normalize END-only once. Never consult that caller buffer again
+-     * after deciding that this is a passive registration. */
+-    Captured->OperationRegistration =
+-        (Operations && Operations->MajorFunction != IRP_MJ_OPERATION_END) ? Operations : NULL;
+-    if (Captured->OperationRegistration)
+-        return STATUS_NOT_SUPPORTED;
+-#else
+-    if (Operations && Operations->MajorFunction != IRP_MJ_OPERATION_END)
+-        return STATUS_NOT_SUPPORTED;
+-    Captured->OperationRegistration = NULL; /* 2.00 END-only is passive. */
+-#endif
+     READ_REGISTRATION_FIELD(FilterUnloadCallback, Captured->FilterUnloadCallback);
+     READ_REGISTRATION_FIELD(InstanceSetupCallback, Captured->InstanceSetupCallback);
+     READ_REGISTRATION_FIELD(InstanceQueryTeardownCallback, Captured->InstanceQueryTeardownCallback);
+diff --git a/drivers/filters/fltmgr/InstanceContext.c b/drivers/filters/fltmgr/InstanceContext.c
+index 68cf135947b147eb1b779e3e76f2f66874f069ab..88bff8368dabb1c7116f33de9b02b72f221f3422 100644
+--- a/drivers/filters/fltmgr/InstanceContext.c
++++ b/drivers/filters/fltmgr/InstanceContext.c
+@@ -113,7 +113,7 @@ FltpDiskContextTypes(_In_ PFLT_FILTER Filter)
+     if (!Entry) return 0;
+ #ifdef FLTMGR_NATIVE_FAT_VOLUME
+     Allowed |= FLT_STREAMHANDLE_CONTEXT;
+-    /* Passive 2.00 END-only tables were normalized to NULL at capture. */
++    /* All supported versions normalize END-only operation tables to NULL at capture. */
+     if (!Filter->Operations && !Filter->SetOperation && !Filter->GenerateFileName &&
+         !Filter->NormalizeNameComponent && !Filter->NormalizeContextCleanup)
+     {

@@ -1,0 +1,65 @@
+diff --git a/drivers/filters/fltmgr/RoutineAddress.c.in b/drivers/filters/fltmgr/RoutineAddress.c.in
+index 27ca720cbad151905726f4c60c0886760569dad6..4ffa314f5b6cae7b10970bbca2b2c7982dd11019 100644
+--- a/drivers/filters/fltmgr/RoutineAddress.c.in
++++ b/drivers/filters/fltmgr/RoutineAddress.c.in
+@@ -43,6 +43,13 @@
+     _Out_writes_bytes_to_opt_(BufferSize,*BytesReturned) PVOID Buffer,
+     _In_ ULONG BufferSize,
+     _Out_ PULONG BytesReturned);
++
++/* 2026-12-21 Kundows contributors: Add the volume device predicate. */
++_IRQL_requires_max_(APC_LEVEL)
++BOOLEAN
++FLTAPI
++FltIsFltMgrVolumeDeviceObject(
++    _In_ PDEVICE_OBJECT DeviceObject);
+ #endif
+ 
+ /* Keep the lookup and table resident. Exported stubs are valid entries. */
+diff --git a/drivers/filters/fltmgr/Volume.c b/drivers/filters/fltmgr/Volume.c
+index d9e14bf7d16e3e9caec0466308ec10f8e4a6fb92..3d05080f0416fea5a15a3fd20ff80e65536345d9 100644
+--- a/drivers/filters/fltmgr/Volume.c
++++ b/drivers/filters/fltmgr/Volume.c
+@@ -7,6 +7,7 @@
+ * MODIFIED:        2026-12-16, Kundows contributors: FltGetFileSystemType
+ * MODIFIED:        2026-12-15, Kundows contributors: counted volume queries by object and index
+ * MODIFIED:        2026-12-21, Kundows contributors: preserve the DDI byte count on an index miss
++* MODIFIED:        2026-12-21, Kundows contributors: FltIsFltMgrVolumeDeviceObject
+ */
+ 
+ /* INCLUDES ******************************************************************/
+@@ -442,6 +443,23 @@
+     return Status;
+ }
+ 
++_IRQL_requires_max_(APC_LEVEL)
++BOOLEAN
++FLTAPI
++FltIsFltMgrVolumeDeviceObject(
++    _In_ PDEVICE_OBJECT DeviceObject)
++{
++    const FLTMGR_DEVICE_EXTENSION *Extension;
++
++    if (!DeviceObject || DeviceObject->DriverObject != DriverData.DriverObject)
++        return FALSE;
++
++    /* The caller's DO reference pins the extension. Its volume marker
++     * is fixed before attachment and survives retirement of the binding. */
++    Extension = DeviceObject->DeviceExtension;
++    return Extension && Extension->IsFastFatVolume;
++}
++
+ _IRQL_requires_max_(DISPATCH_LEVEL)
+ NTSTATUS
+ FLTAPI
+diff --git a/drivers/filters/fltmgr/fltmgr.spec b/drivers/filters/fltmgr/fltmgr.spec
+index 86db6b3a600f3b97912f3ea64826e397bc52e72f..b847e435bb455a6bdd55b1b4ad8db645d35affd8 100644
+--- a/drivers/filters/fltmgr/fltmgr.spec
++++ b/drivers/filters/fltmgr/fltmgr.spec
+@@ -116,3 +116,6 @@
+ 189 stdcall -version=0x600+ FltGetFileSystemType(ptr ptr)
+ 
+ 190 stdcall FltGetRoutineAddress(ptr)
++
++# 2026-12-21 Kundows contributors: Added FltIsFltMgrVolumeDeviceObject at ordinal 191.
++191 stdcall -version=0x600+ FltIsFltMgrVolumeDeviceObject(ptr)

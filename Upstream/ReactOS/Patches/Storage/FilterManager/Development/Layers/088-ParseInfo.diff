@@ -1,0 +1,105 @@
+diff --git a/drivers/filters/fltmgr/Lib.c b/drivers/filters/fltmgr/Lib.c
+index 811cde4237780fe60439e787bf41a779b3e50eba..d254008fcf78e67fb3685244f32e29a36e72efbe 100644
+--- a/drivers/filters/fltmgr/Lib.c
++++ b/drivers/filters/fltmgr/Lib.c
+@@ -5,6 +5,7 @@
+ * PURPOSE:         Miscellaneous library functions
+ * PROGRAMMERS:     Ged Murphy (gedmurphy@reactos.org)
+ * MODIFIED:        2026-12-21, Kundows contributors: FltParseFileName: retained the extension pointer after a trailing dot
++* MODIFIED:        2026-12-22, Kundows contributors: parse existing file name information
+ */
+ 
+ /* INCLUDES ******************************************************************/
+@@ -69,6 +70,81 @@ FltParseFileName(
+     return STATUS_SUCCESS;
+ }
+ 
++_IRQL_requires_max_(APC_LEVEL)
++CODE_SEG("PAGE")
++NTSTATUS
++FLTAPI
++FltParseFileNameInformation(
++    _Inout_ PFLT_FILE_NAME_INFORMATION FileNameInformation)
++{
++    const FLT_FILE_NAME_PARSED_FLAGS ComponentFlags =
++        FLTFL_FILE_NAME_PARSED_FINAL_COMPONENT |
++        FLTFL_FILE_NAME_PARSED_EXTENSION |
++        FLTFL_FILE_NAME_PARSED_STREAM;
++    const FLT_FILE_NAME_PARSED_FLAGS AllFlags =
++        ComponentFlags | FLTFL_FILE_NAME_PARSED_PARENT_DIR;
++    FLT_FILE_NAME_PARSED_FLAGS Missing;
++    UNICODE_STRING Name;
++    ULONG PrefixLength;
++    NTSTATUS Status;
++
++    PAGED_CODE();
++
++    if (!FileNameInformation)
++        return STATUS_INVALID_PARAMETER;
++
++    Missing = (FLT_FILE_NAME_PARSED_FLAGS)(AllFlags & ~FileNameInformation->NamesParsed);
++    if (!Missing)
++        return STATUS_SUCCESS;
++
++    if (FileNameInformation->Name.Length == FileNameInformation->Volume.Length)
++        goto Publish;
++
++    Name = FileNameInformation->Name;
++    PrefixLength = FileNameInformation->Volume.Length + FileNameInformation->Share.Length;
++    if (!Name.Buffer || Name.Length > Name.MaximumLength || Name.Length % sizeof(WCHAR) ||
++        FileNameInformation->Volume.Length % sizeof(WCHAR) ||
++        FileNameInformation->Share.Length % sizeof(WCHAR) || PrefixLength > Name.Length)
++        return STATUS_INVALID_PARAMETER;
++
++    if (Missing & ComponentFlags)
++    {
++        /* Only a fresh component parse may trim a non-root trailing separator. */
++        if (FileNameInformation->Format == FLT_FILE_NAME_OPENED &&
++            Name.Length > PrefixLength + sizeof(WCHAR) &&
++            Name.Buffer[Name.Length / sizeof(WCHAR) - 1] == L'\\')
++        {
++            Name.Length = (USHORT)(Name.Length - sizeof(WCHAR));
++        }
++
++        Status = FltParseFileName(&Name,
++                                  &FileNameInformation->Extension,
++                                  &FileNameInformation->Stream,
++                                  &FileNameInformation->FinalComponent);
++        if (!NT_SUCCESS(Status))
++            return Status;
++    }
++
++    if ((Missing & FLTFL_FILE_NAME_PARSED_PARENT_DIR) &&
++        FileNameInformation->Format != FLT_FILE_NAME_SHORT)
++    {
++        PUNICODE_STRING Parent = &FileNameInformation->ParentDir;
++        USHORT FinalLength = FileNameInformation->FinalComponent.Length;
++
++        if (FinalLength % sizeof(WCHAR) || PrefixLength + FinalLength > Name.Length)
++            return STATUS_INVALID_PARAMETER;
++
++        /* Even an empty parent starts immediately after the volume and share. */
++        Parent->Buffer = Name.Buffer + PrefixLength / sizeof(WCHAR);
++        Parent->Length = Parent->MaximumLength = (USHORT)(Name.Length - PrefixLength - FinalLength);
++    }
++
++Publish:
++    KeMemoryBarrier();
++    FileNameInformation->NamesParsed |= AllFlags;
++    return STATUS_SUCCESS;
++}
++
+ VOID
+ FltpFreeUnicodeString(_In_ PUNICODE_STRING String)
+ {
+diff --git a/drivers/filters/fltmgr/fltmgr.spec b/drivers/filters/fltmgr/fltmgr.spec
+index 223c862d676fbb999a15c20949b121a256c07afe..8e0b048920af186adf53bd937c15f4e20fceefbe 100644
+--- a/drivers/filters/fltmgr/fltmgr.spec
++++ b/drivers/filters/fltmgr/fltmgr.spec
+@@ -122,3 +122,6 @@
+ 
+ # 2026-12-21 Kundows contributors: Added FltIsFltMgrVolumeDeviceObject at ordinal 191.
+ 191 stdcall -version=0x600+ FltIsFltMgrVolumeDeviceObject(ptr)
++
++# 2026-12-22 Kundows contributors: export the file name information parser.
++194 stdcall FltParseFileNameInformation(ptr)

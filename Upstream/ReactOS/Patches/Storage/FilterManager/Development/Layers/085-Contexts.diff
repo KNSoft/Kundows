@@ -1,0 +1,404 @@
+diff --git a/drivers/filters/fltmgr/Context.c b/drivers/filters/fltmgr/Context.c
+index bbc6bbc9b3cc69a70211d44ec34f5b7ab4e9c640..90564e0fcf062e4efadeec43bb2f757f7536fb52 100644
+--- a/drivers/filters/fltmgr/Context.c
++++ b/drivers/filters/fltmgr/Context.c
+@@ -5,6 +5,7 @@
+ * PURPOSE:         Contains context routines
+ * PROGRAMMERS:     Ged Murphy (gedmurphy@reactos.org)
+ * MODIFIED:        2026-12-15, Kundows contributors: bounded 2.03 context capture
++* MODIFIED:        2026-12-21, Kundows contributors: bounded context index and Ex lookups
+ */
+ 
+ /* INCLUDES ******************************************************************/
+@@ -18,10 +19,13 @@
+ 
+ /* DATA *********************************************************************/
+ 
+-/* EXPORTED FUNCTIONS ******************************************************/
+-
+-
+-
++/* The WS03 SP1 build needs only the tag. Access complete slots as bytes. */
++#if !FLT_MGR_WIN8
++typedef struct _FLT_RELATED_CONTEXTS_EX *PFLT_RELATED_CONTEXTS_EX;
++#endif
++
++#define FLTP_CONTEXTS_EX_SLOTS 7
++#define FLTP_CONTEXTS_EX_MASK  ((1u << FLTP_CONTEXTS_EX_SLOTS) - 1u)
+ 
+ /* INTERNAL FUNCTIONS ******************************************************/
+ 
+@@ -29,7 +33,7 @@ static BOOLEAN
+ ValidContextRegistration(PCFLT_CONTEXT_REGISTRATION Reg)
+ {
+     FLT_CONTEXT_TYPE Type = Reg->ContextType;
+-    return Type && !(Type & (Type - 1)) && (Type & FLT_ALL_CONTEXTS) &&
++    return Type && !(Type & (Type - 1)) && (Type & FLTP_CONTEXT_SLOT_MASK) &&
+            !Reg->Reserved1 && (Reg->ContextAllocateCallback || Reg->PoolTag);
+ }
+ 
+@@ -63,6 +67,7 @@ FltpRegisterContexts(_In_ PFLT_FILTER Filter,
+                      _In_ const FLT_CONTEXT_REGISTRATION *Context)
+ {
+     PALLOCATE_CONTEXT_HEADER Headers;
++    PALLOCATE_CONTEXT_HEADER Slots[MAX_CONTEXT_TYPES] = {NULL};
+     SIZE_T i, Count;
+     ULONG Slot;
+ 
+@@ -85,23 +90,101 @@ FltpRegisterContexts(_In_ PFLT_FILTER Filter,
+ 
+     Headers = ExAllocatePoolWithTag(NonPagedPool, Count * sizeof(*Headers), FM_TAG_CONTEXT_REGISTA);
+     if (!Headers) return STATUS_INSUFFICIENT_RESOURCES;
++
++    /* Index the owned rows on both paths. Publish only a complete index,
++     * retaining the first registration of each type. */
+     for (i = 0; i < Count; i++)
+     {
+-        for (Slot = 0; (1u << Slot) != Context[i].ContextType; Slot++)
+-            NOTHING;
+-        ASSERT(Slot < MAX_CONTEXT_TYPES);
++        Headers[i].Registration = Context[i];
++        for (Slot = 0; Slot < MAX_CONTEXT_TYPES; Slot++)
++            if (Headers[i].Registration.ContextType == (1u << Slot))
++                break;
++        if (Slot == MAX_CONTEXT_TYPES)
++        {
++            ExFreePoolWithTag(Headers, FM_TAG_CONTEXT_REGISTA);
++            return STATUS_FLT_INVALID_CONTEXT_REGISTRATION;
++        }
+         Headers[i].Filter = Filter;
+-        Headers[i].Registration = Context[i];
+         Headers[i].Next = (i + 1 < Count) ? &Headers[i + 1] : NULL;
+-        if (!Filter->SupportedContexts[Slot]) Filter->SupportedContexts[Slot] = &Headers[i];
++        if (!Slots[Slot]) Slots[Slot] = &Headers[i];
+     }
++    RtlCopyMemory(Filter->SupportedContexts, Slots, sizeof(Slots));
+     Filter->SupportedContextsListHead = Headers;
+     return STATUS_SUCCESS;
+ }
+ 
+-/* Independent lookups, not an atomic snapshot. Each hit transfers the
+- * single getter's reference to the caller. File and transaction are reserved
+- * on this target; a lifecycle callback need not have a file object. */
++static SIZE_T
++ContextSlotCountEx(SIZE_T ContextsSize)
++{
++    SIZE_T Count = ContextsSize / sizeof(PFLT_CONTEXT);
++    return Count < FLTP_CONTEXTS_EX_SLOTS ? Count : FLTP_CONTEXTS_EX_SLOTS;
++}
++
++/* Walk in type-bit order, leaving later slots untouched until their turn.
++ * Each hit transfers one reference. File, transaction and section have no
++ * producer here. Callers must not reuse the table from callbacks. */
++static VOID
++FltpGetContexts(PCFLT_RELATED_OBJECTS Objects, FLT_CONTEXT_TYPE DesiredContexts,
++                SIZE_T SlotCount, PUCHAR Contexts)
++{
++    SIZE_T i;
++
++    if (!Contexts)
++        return;
++
++    for (i = 0; i < SlotCount; i++)
++    {
++        FLT_CONTEXT_TYPE Type = (FLT_CONTEXT_TYPE)(1u << i);
++        PUCHAR Slot = Contexts + i * sizeof(PFLT_CONTEXT);
++        PFLT_CONTEXT Context;
++        NTSTATUS Status;
++
++        RtlZeroMemory(Slot, sizeof(Context));
++        if (!Objects || !(DesiredContexts & Type))
++            continue;
++
++        if (Type == FLT_VOLUME_CONTEXT && Objects->Filter && Objects->Volume)
++            Status = FltGetVolumeContext(Objects->Filter, Objects->Volume, &Context);
++        else if (Type == FLT_INSTANCE_CONTEXT && Objects->Instance)
++            Status = FltGetInstanceContext(Objects->Instance, &Context);
++        else if (Type == FLT_STREAM_CONTEXT && Objects->Instance && Objects->FileObject)
++            Status = FltGetStreamContext(Objects->Instance, Objects->FileObject, &Context);
++        else if (Type == FLT_STREAMHANDLE_CONTEXT && Objects->Instance && Objects->FileObject)
++            Status = FltGetStreamHandleContext(Objects->Instance, Objects->FileObject, &Context);
++        else
++            continue;
++
++        if (NT_SUCCESS(Status))
++            RtlCopyMemory(Slot, &Context, sizeof(Context));
++    }
++}
++
++/* Each non-NULL slot, even a reserved one, must own one reference.
++ * A final drop can run cleanup before we clear the current slot. */
++static VOID
++FltpReleaseContexts(SIZE_T SlotCount, PUCHAR Contexts)
++{
++    SIZE_T i;
++
++    if (!Contexts)
++        return;
++
++    for (i = 0; i < SlotCount; i++)
++    {
++        PUCHAR Slot = Contexts + i * sizeof(PFLT_CONTEXT);
++        PFLT_CONTEXT Context;
++
++        RtlCopyMemory(&Context, Slot, sizeof(Context));
++        if (Context)
++        {
++            FltReleaseContext(Context);
++            RtlZeroMemory(Slot, sizeof(Context));
++        }
++    }
++}
++
++/* EXPORTED FUNCTIONS ******************************************************/
++
+ _IRQL_requires_max_(APC_LEVEL)
+ VOID
+ FLTAPI
+@@ -109,33 +192,8 @@ FltGetContexts(_In_ PCFLT_RELATED_OBJECTS FltObjects,
+                _In_ FLT_CONTEXT_TYPE DesiredContexts,
+                _Out_ PFLT_RELATED_CONTEXTS Contexts)
+ {
+-    PFLT_CONTEXT Context;
+-
+     PAGED_CODE();
+-    if (!Contexts)
+-        return;
+-    RtlZeroMemory(Contexts, sizeof(*Contexts));
+-    if (!FltObjects || !DesiredContexts)
+-        return;
+-
+-    if (FlagOn(DesiredContexts, FLT_VOLUME_CONTEXT) && FltObjects->Filter && FltObjects->Volume &&
+-        NT_SUCCESS(FltGetVolumeContext(FltObjects->Filter, FltObjects->Volume, &Context)))
+-        Contexts->VolumeContext = Context;
+-
+-    if (!FltObjects->Instance)
+-        return;
+-    if (FlagOn(DesiredContexts, FLT_INSTANCE_CONTEXT) &&
+-        NT_SUCCESS(FltGetInstanceContext(FltObjects->Instance, &Context)))
+-        Contexts->InstanceContext = Context;
+-
+-    if (!FltObjects->FileObject)
+-        return;
+-    if (FlagOn(DesiredContexts, FLT_STREAM_CONTEXT) &&
+-        NT_SUCCESS(FltGetStreamContext(FltObjects->Instance, FltObjects->FileObject, &Context)))
+-        Contexts->StreamContext = Context;
+-    if (FlagOn(DesiredContexts, FLT_STREAMHANDLE_CONTEXT) &&
+-        NT_SUCCESS(FltGetStreamHandleContext(FltObjects->Instance, FltObjects->FileObject, &Context)))
+-        Contexts->StreamHandleContext = Context;
++    FltpGetContexts(FltObjects, (FLT_CONTEXT_TYPE)(DesiredContexts & 0x3F), 6, (PUCHAR)Contexts);
+ }
+ 
+ _IRQL_requires_max_(APC_LEVEL)
+@@ -143,21 +201,32 @@ VOID
+ FLTAPI
+ FltReleaseContexts(_In_ PFLT_RELATED_CONTEXTS Contexts)
+ {
+-    FLT_RELATED_CONTEXTS Held;
+-
+-    if (!Contexts)
+-        return;
+-
+-    /* Empty the caller's record before any final drop can run cleanup.
+-     * Stay resident: nonpaged last drops can also go to the existing worker. */
+-    Held = *Contexts;
+-    RtlZeroMemory(Contexts, sizeof(*Contexts));
+-    if (Held.VolumeContext)
+-        FltReleaseContext(Held.VolumeContext);
+-    if (Held.InstanceContext)
+-        FltReleaseContext(Held.InstanceContext);
+-    if (Held.StreamContext)
+-        FltReleaseContext(Held.StreamContext);
+-    if (Held.StreamHandleContext)
+-        FltReleaseContext(Held.StreamHandleContext);
++    FltpReleaseContexts(6, (PUCHAR)Contexts);
++}
++
++_Must_inspect_result_
++_IRQL_requires_max_(APC_LEVEL)
++NTSTATUS
++FLTAPI
++FltGetContextsEx(_In_ PCFLT_RELATED_OBJECTS FltObjects,
++                 _In_ FLT_CONTEXT_TYPE DesiredContexts,
++                 _In_ SIZE_T ContextsSize,
++                 _Out_ PFLT_RELATED_CONTEXTS_EX Contexts)
++{
++    PAGED_CODE();
++    if (DesiredContexts & ~FLTP_CONTEXTS_EX_MASK)
++        return STATUS_INVALID_PARAMETER;
++
++    FltpGetContexts(FltObjects, DesiredContexts, ContextSlotCountEx(ContextsSize),
++                    (PUCHAR)Contexts);
++    return STATUS_SUCCESS;
++}
++
++_IRQL_requires_max_(APC_LEVEL)
++VOID
++FLTAPI
++FltReleaseContextsEx(_In_ SIZE_T ContextsSize,
++                     _In_ PFLT_RELATED_CONTEXTS_EX Contexts)
++{
++    FltpReleaseContexts(ContextSlotCountEx(ContextsSize), (PUCHAR)Contexts);
+ }
+diff --git a/drivers/filters/fltmgr/InstanceContext.c b/drivers/filters/fltmgr/InstanceContext.c
+index 61dda15067d6b43e561ed32ac63000c6809bb9d4..68cf135947b147eb1b779e3e76f2f66874f069ab 100644
+--- a/drivers/filters/fltmgr/InstanceContext.c
++++ b/drivers/filters/fltmgr/InstanceContext.c
+@@ -2,6 +2,7 @@
+  * Nonpaged instance, volume, stream and stream-handle contexts.
+  * Copyright (c) 2026 Kundows contributors
+  * SPDX-License-Identifier: MIT
++ * 2026-12-21 Kundows contributors: Bound allocation to the registration slots.
+  *
+  * Permission is hereby granted, free of charge, to any person obtaining a copy
+  * of this software and associated documentation files (the "Software"), to deal
+@@ -155,7 +156,7 @@ FltAllocateContext(_In_ PFLT_FILTER Filter,
+         return STATUS_INVALID_PARAMETER;
+     *ReturnedContext = NULL;
+     if (!Filter || !ContextSize || !ContextType ||
+-        (ContextType & (ContextType - 1)) || !(ContextType & FLT_ALL_CONTEXTS))
++        (ContextType & (ContextType - 1)) || !(ContextType & FLTP_CONTEXT_SLOT_MASK))
+         return STATUS_INVALID_PARAMETER;
+     if (ContextSize > MAXUSHORT)
+         return STATUS_INVALID_BUFFER_SIZE;
+diff --git a/drivers/filters/fltmgr/RoutineAddress.c.in b/drivers/filters/fltmgr/RoutineAddress.c.in
+index 4ffa314f5b6cae7b10970bbca2b2c7982dd11019..23a821a423552b454bdb44728453c52402063c13 100644
+--- a/drivers/filters/fltmgr/RoutineAddress.c.in
++++ b/drivers/filters/fltmgr/RoutineAddress.c.in
+@@ -52,6 +52,27 @@ FltIsFltMgrVolumeDeviceObject(
+     _In_ PDEVICE_OBJECT DeviceObject);
+ #endif
+ 
++/* 2026-12-21 Kundows contributors: The 0x600 DEF can name the Win8 pair
++ * even in this WS03 SP1 unit built without the driver PCH. */
++#if !FLT_MGR_WIN8
++typedef struct _FLT_RELATED_CONTEXTS_EX *PFLT_RELATED_CONTEXTS_EX;
++
++_Must_inspect_result_
++_IRQL_requires_max_(APC_LEVEL)
++NTSTATUS
++FLTAPI
++FltGetContextsEx(_In_ PCFLT_RELATED_OBJECTS FltObjects,
++                 _In_ FLT_CONTEXT_TYPE DesiredContexts,
++                 _In_ SIZE_T ContextsSize,
++                 _Out_ PFLT_RELATED_CONTEXTS_EX Contexts);
++
++_IRQL_requires_max_(APC_LEVEL)
++VOID
++FLTAPI
++FltReleaseContextsEx(_In_ SIZE_T ContextsSize,
++                     _In_ PFLT_RELATED_CONTEXTS_EX Contexts);
++#endif
++
+ /* Keep the lookup and table resident. Exported stubs are valid entries. */
+ static const struct
+ {
+diff --git a/drivers/filters/fltmgr/fltmgr.spec b/drivers/filters/fltmgr/fltmgr.spec
+index b847e435bb455a6bdd55b1b4ad8db645d35affd8..223c862d676fbb999a15c20949b121a256c07afe 100644
+--- a/drivers/filters/fltmgr/fltmgr.spec
++++ b/drivers/filters/fltmgr/fltmgr.spec
+@@ -79,6 +79,9 @@
+  152 stdcall FltDeleteVolumeContext(ptr ptr ptr)
+  177 stdcall FltGetContexts(ptr long ptr)
+  178 stdcall FltReleaseContexts(ptr)
++# 2026-12-21 Kundows contributors: Backport the Windows 8 context pair.
++ 192 stdcall -version=0x600+ FltGetContextsEx(ptr long ptr ptr)
++ 193 stdcall -version=0x600+ FltReleaseContextsEx(ptr ptr)
+ 
+ # Additive named CREATE owner DDIs. Do not renumber existing exports.
+  153 stdcall FltSetCallbackDataDirty(ptr)
+diff --git a/drivers/filters/fltmgr/fltmgrint.h b/drivers/filters/fltmgr/fltmgrint.h
+index dda11676b9d126f12b843f9b9ead3d3491d0c804..4e79af78bb2e834af8777821d0a3c61fbf599830 100644
+--- a/drivers/filters/fltmgr/fltmgrint.h
++++ b/drivers/filters/fltmgr/fltmgrint.h
+@@ -2,7 +2,10 @@
+ #define _FLTMGR_INTERNAL_H
+ 
+ 
++/* 2026-12-21 Kundows contributors: Registration stops at transaction,
++ * independently of the public context query mask. */
+ #define MAX_CONTEXT_TYPES   6
++#define FLTP_CONTEXT_SLOT_MASK ((1u << MAX_CONTEXT_TYPES) - 1u)
+ 
+ 
+ typedef enum _FLT_OBJECT_FLAGS
+diff --git a/sdk/include/ddk/fltkernel.h b/sdk/include/ddk/fltkernel.h
+index b12e543d15bbda8aab50ce2d27259e4f32b33925..65d78975ab416b46c6e229150cbd28738d3d1b41 100644
+--- a/sdk/include/ddk/fltkernel.h
++++ b/sdk/include/ddk/fltkernel.h
+@@ -5,6 +5,8 @@
+  *
+  * Contributors:
+  *   Amine Khaldi (amine.khaldi@reactos.org)
++ *
++ * Modified 2026-12-21 by Kundows contributors: Windows 8 context declarations.
+  *
+  * THIS SOFTWARE IS NOT COPYRIGHTED
+  *
+@@ -440,11 +442,21 @@ typedef USHORT FLT_CONTEXT_TYPE;
+ #define FLT_STREAM_CONTEXT       0x0008
+ #define FLT_STREAMHANDLE_CONTEXT 0x0010
+ #define FLT_TRANSACTION_CONTEXT  0x0020
++#if FLT_MGR_WIN8
++#define FLT_SECTION_CONTEXT      0x0040
++#endif /* FLT_MGR_WIN8 */
+ #define FLT_CONTEXT_END          0xffff
+ 
++#if FLT_MGR_WIN8
++#define FLT_ALL_CONTEXTS (FLT_VOLUME_CONTEXT | FLT_INSTANCE_CONTEXT | \
++                          FLT_FILE_CONTEXT | FLT_STREAM_CONTEXT |     \
++                          FLT_STREAMHANDLE_CONTEXT |                  \
++                          FLT_TRANSACTION_CONTEXT | FLT_SECTION_CONTEXT)
++#else
+ #define FLT_ALL_CONTEXTS (FLT_VOLUME_CONTEXT | FLT_INSTANCE_CONTEXT | \
+                           FLT_FILE_CONTEXT | FLT_STREAM_CONTEXT |     \
+                           FLT_STREAMHANDLE_CONTEXT | FLT_TRANSACTION_CONTEXT)
++#endif /* FLT_MGR_WIN8 */
+ 
+ typedef ULONG FLT_CALLBACK_DATA_FLAGS;
+ 
+@@ -488,6 +500,18 @@ typedef struct _FLT_RELATED_CONTEXTS {
+   PFLT_CONTEXT StreamHandleContext;
+   PFLT_CONTEXT TransactionContext;
+ } FLT_RELATED_CONTEXTS, *PFLT_RELATED_CONTEXTS;
++
++#if FLT_MGR_WIN8
++typedef struct _FLT_RELATED_CONTEXTS_EX {
++  PFLT_CONTEXT VolumeContext;
++  PFLT_CONTEXT InstanceContext;
++  PFLT_CONTEXT FileContext;
++  PFLT_CONTEXT StreamContext;
++  PFLT_CONTEXT StreamHandleContext;
++  PFLT_CONTEXT TransactionContext;
++  PFLT_CONTEXT SectionContext;
++} FLT_RELATED_CONTEXTS_EX, *PFLT_RELATED_CONTEXTS_EX;
++#endif /* FLT_MGR_WIN8 */
+ 
+ typedef VOID
+ (FLTAPI *PFLT_CONTEXT_CLEANUP_CALLBACK)(
+@@ -1471,6 +1495,25 @@ FLTAPI
+ FltReleaseContexts(
+     _In_ PFLT_RELATED_CONTEXTS Contexts);
+ 
++#if FLT_MGR_WIN8
++_Must_inspect_result_
++_IRQL_requires_max_(APC_LEVEL)
++NTSTATUS
++FLTAPI
++FltGetContextsEx(
++    _In_ PCFLT_RELATED_OBJECTS FltObjects,
++    _In_ FLT_CONTEXT_TYPE DesiredContexts,
++    _In_ SIZE_T ContextsSize,
++    _Out_ PFLT_RELATED_CONTEXTS_EX Contexts);
++
++_IRQL_requires_max_(APC_LEVEL)
++VOID
++FLTAPI
++FltReleaseContextsEx(
++    _In_ SIZE_T ContextsSize,
++    _In_ PFLT_RELATED_CONTEXTS_EX Contexts);
++#endif /* FLT_MGR_WIN8 */
++
+ _IRQL_requires_max_(APC_LEVEL)
+ NTSTATUS
+ FLTAPI

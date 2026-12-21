@@ -1,0 +1,24 @@
+diff --git a/base/applications/fltmc/fltmc.cpp b/base/applications/fltmc/fltmc.cpp
+index e101d316eae91c33ff51bcbd5572b3aaa6b7f726..c927d03ddf42470f22aae5340f7524f71bb67ec4 100644
+--- a/base/applications/fltmc/fltmc.cpp
++++ b/base/applications/fltmc/fltmc.cpp
+@@ -5,6 +5,7 @@
+ * PURPOSE:     Control utility for file system filter drivers
+ * PROGRAMMERS: Copyright 2016 Ged Murphy (gedmurphy@gmail.com)
+ * MODIFIED:    2026-12-21 (Kundows) - Align filter columns, batch handling, fallback and diagnostics.
++* MODIFIED:    2026-12-22 (Kundows contributors) - Update volume columns and file system labels.
+ */
+ 
+ // Please leave this temporary hack in place
+diff --git a/drivers/filters/fltmgr/Misc.c b/drivers/filters/fltmgr/Misc.c
+index 2a4489389aeb55a423f8cde5fd45f9e7526a6127..050256328797aae61e606787d8be8297b14aa89b 100644
+--- a/drivers/filters/fltmgr/Misc.c
++++ b/drivers/filters/fltmgr/Misc.c
+@@ -5,6 +5,7 @@
+  * PURPOSE:         Uncataloged functions
+  * PROGRAMMERS:     Ged Murphy (gedmurphy@reactos.org)
+  * MODIFIED:        2026-12-21, Kundows contributors: FltGetIrpName: added eight names and capitalized "Code"
++ * MODIFIED:        2026-12-22, Kundows contributors: use the IrpNames table in FltGetIrpName
+  */
+ 
+ /* INCLUDES ******************************************************************/
