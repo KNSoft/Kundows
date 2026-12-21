@@ -770,6 +770,62 @@
       "file": "Layers/070-VolumeGuidParityR3.diff",
       "review_file": "Reviews/070-VolumeGuidParityJoinR3.md",
       "bytes": 4753
+    },
+    {
+      "origin": "FilterQueryWinABI.patch",
+      "before_tree": "a625574ba4f6af25b437f12b0eedde3b9d7286fa",
+      "after_tree": "4fb35654041681223eeffd90cca4bfa3c2cfa1d6",
+      "sha256": "2a0a68a105045f0a4153b9cf10f5a98174d4cd33e26b278912040db91f343f60",
+      "review": "FilterQueryWinABI.md",
+      "review_sha256": "b8d669536b30beaa2240eb42b5659f2b607913443451de6d5308e3acb13d7a81",
+      "credit": "ReactOS fltmc (Copyright 2016 Ged Murphy) and FltMgr fltmgrint.h, GPL per ReactOS COPYING; changes by Kundows contributors, 2026-12-21. Query.c, Aggregate.c and AggregateIndex.inc: Copyright (c) 2026 Kundows contributors, MIT",
+      "scope": "仅内部开发源码：`NT 5.2` 单帧合法数据，聚合查询与 `fltmc filters`；直接按名仅 `PASSIVE_LEVEL` 的 mini，legacy 高度空，`Full` 四列留空高度为近似。对外分发前须补 `fltmgrint.h` 修改及日期声明",
+      "order": 71,
+      "file": "Layers/071-FilterQueryWinABI.diff",
+      "review_file": "Reviews/071-FilterQueryWinABI.md",
+      "bytes": 31830
+    },
+    {
+      "origin": "LegacyGroupAltitude.patch",
+      "before_tree": "4fb35654041681223eeffd90cca4bfa3c2cfa1d6",
+      "after_tree": "9db3ff9a9d61e1e9bc623805fd5bd31c485d1976",
+      "sha256": "c1071d0dcf1ad927fef1996723e439b5caf119eee5eb22dcc5a72b727e2101bf",
+      "review": "LegacyGroupAltitude.md",
+      "review_sha256": "8f2420b9e03d7c62372730f87435cf04418ec601e573511b0ec9597e17ec43c0",
+      "credit": "Aggregate.c: Copyright (c) 2026 Kundows contributors, MIT; Dispatch.c: ReactOS FltMgr, Ged Murphy, GPL per ReactOS COPYING, modified by Kundows contributors on 2026-12-21",
+      "scope": "FilterAggregateStandardInformation 的 legacy 行仅在 PASSIVE_LEVEL、APC 可用且无顶层 IRP 时按服务 Group 映射 22 组高度；Infrastructure、异常值或不安全环境返回空高度。筛选器游标锁外枚举，按代次提交，冲突至多尝试四次",
+      "order": 72,
+      "file": "Layers/072-LegacyGroupAltitude.diff",
+      "review_file": "Reviews/072-LegacyGroupAltitude.md",
+      "bytes": 17474
+    },
+    {
+      "origin": "FltmcFilterErrors.patch",
+      "before_tree": "9db3ff9a9d61e1e9bc623805fd5bd31c485d1976",
+      "after_tree": "d7edad5bf2ca3978d95028102574256fc1ea5306",
+      "sha256": "c271ea7c78b9009c15a86a0a0e70654651595665108e8cad32959ceb3ca7b0c7",
+      "review": "FltmcFilterErrors.md",
+      "review_sha256": "50746dd026ff1e6de472e3feb330c132dafda05e3b0151460841061d983caedb",
+      "credit": "ReactOS fltmc (Ged Murphy and resource translators), GPL per ReactOS COPYING; changes by Kundows contributors, 2026-12-21",
+      "scope": "仅调整 fltmc filters 诊断：最终 0x80070002 专报 FltMgr 未加载；其他失败用完整 HRESULT 查系统消息，查找失败时并列显示 HRESULT 与查找错误码。17 语新增两条资源，旧通用错误在 8 个非英语区域仍为英文。",
+      "order": 73,
+      "file": "Layers/073-FltmcFilterErrors.diff",
+      "review_file": "Reviews/073-FltmcFilterErrors.md",
+      "bytes": 18454
+    },
+    {
+      "origin": "ResidentNameComparison.patch",
+      "before_tree": "d7edad5bf2ca3978d95028102574256fc1ea5306",
+      "after_tree": "1ded5d67ebde3f4add4d6be4155d0849d8d15a55",
+      "sha256": "bf78a2a78adc082f86a24938518a698ec599dceb7a18a269d71e770d5c5e8213",
+      "review": "ResidentNameComparison.md",
+      "review_sha256": "c1088bd18be82abd6f181abcf8595fd5c60c457ae9c6326b34a0b5832c925272",
+      "credit": "Query.c and DiskLifecycle.c: Copyright (c) 2026 Kundows contributors, MIT; ReactOS FltMgr Filter.c (Ged Murphy) and fltmgrint.h: GPL per ReactOS COPYING; changes by Kundows contributors, 2026-12-21",
+      "scope": "NT 5.2 SP1 源码静审：启动时在 PASSIVE_LEVEL 建立常驻大写映射，供 FltGetFilterFromName、FltGetVolumeInstanceFromName 及内部按名查找在 IRQL ≤ APC_LEVEL 时逐 WCHAR 比较；收紧计数字符串的长度、容量及缓冲区校验",
+      "order": 74,
+      "file": "Layers/074-ResidentNameComparison.diff",
+      "review_file": "Reviews/074-ResidentNameComparison.md",
+      "bytes": 9972
     }
   ]
 }

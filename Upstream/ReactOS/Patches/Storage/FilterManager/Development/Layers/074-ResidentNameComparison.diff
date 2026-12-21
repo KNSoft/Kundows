@@ -1,0 +1,272 @@
+diff --git a/drivers/filters/fltmgr/DiskLifecycle.c b/drivers/filters/fltmgr/DiskLifecycle.c
+index 14646e6da4ac3c807ab61dd0dea22f76f770fd8d..bd89ea933f4cebbca989581568193b3614f1f480 100644
+--- a/drivers/filters/fltmgr/DiskLifecycle.c
++++ b/drivers/filters/fltmgr/DiskLifecycle.c
+@@ -1,5 +1,6 @@
+ /*
+  * One-frame FAT disk instance lifecycle (single configured definition).
++ * Modified 2026-12-21 by Kundows contributors: use resident instance name comparison at APC_LEVEL.
+  * Copyright (c) 2026 Kundows contributors
+  * SPDX-License-Identifier: MIT
+  *
+@@ -954,18 +955,8 @@
+ static BOOLEAN
+ MatchesInstance(PFLT_INSTANCE Instance, PFLT_FILTER Filter, PCUNICODE_STRING Name)
+ {
+-    ULONG i;
+-
+     if (Filter && Instance->Filter != Filter) return FALSE;
+-    if (!Name) return TRUE;
+-    if (Name->Length != Instance->Name.Length) return FALSE;
+-
+-    /* Counted, case-insensitive equality, also at APC_LEVEL.
+-     * RtlEqualUnicodeString requires PASSIVE_LEVEL. */
+-    for (i = 0; i < Name->Length / sizeof(WCHAR); ++i)
+-        if (RtlUpcaseUnicodeChar(Name->Buffer[i]) != RtlUpcaseUnicodeChar(Instance->Name.Buffer[i]))
+-            return FALSE;
+-    return TRUE;
++    return !Name || FltpEqualFilterNames(Name, &Instance->Name);
+ }
+ 
+ /* Assign only to a genuinely published instance, under the same writer lock
+@@ -1040,8 +1031,7 @@
+     PAGED_CODE();
+     if (!RetInstance) return STATUS_INVALID_PARAMETER;
+     *RetInstance = NULL;
+-    if (!Volume || (InstanceName && ((InstanceName->Length % sizeof(WCHAR)) ||
+-                                     (InstanceName->Length && !InstanceName->Buffer))))
++    if (!Volume || (InstanceName && !FltpValidFilterQueryString(InstanceName)))
+         return STATUS_INVALID_PARAMETER;
+ 
+     /* 080 changes both lists under FilterListLock. ChangeMembership inserts
+diff --git a/drivers/filters/fltmgr/Filter.c b/drivers/filters/fltmgr/Filter.c
+index 8fb9d9dfbc7cb87ea8afed057b15e135ca495cf2..d09a9d0ce005a2125ec335bd4abda497bfb4775e 100644
+--- a/drivers/filters/fltmgr/Filter.c
++++ b/drivers/filters/fltmgr/Filter.c
+@@ -5,6 +5,7 @@
+ * PURPOSE:         Handles registration of mini filters
+ * PROGRAMMERS:     Ged Murphy (gedmurphy@reactos.org)
+ * MODIFIED:        2026-12-15, Kundows contributors: passive 2.03 context registration
++* MODIFIED:        2026-12-21, Kundows contributors: resident filter and instance name comparison
+ */
+ 
+ /* INCLUDES ******************************************************************/
+@@ -532,24 +533,113 @@
+ 
+ /* INTERNAL FUNCTIONS ******************************************************/
+ 
++/* Snapshot the same NLS mapping as ReadRegistrationConfig, before starting
++ * the reader. A missing high byte denotes an identity page. Registration
++ * publishes the completed table; it then lives read-only with the manager. */
++#define FLTP_UPCASE_TAG 'cuMF'
++static const WCHAR *NameUpcase[MAXUCHAR + 1];
++
++_IRQL_requires_(PASSIVE_LEVEL)
++CODE_SEG("INIT")
++static NTSTATUS
++BuildNameUpcaseTable(VOID)
++{
++    ULONG High, Low;
++
++    for (High = 0; High < RTL_NUMBER_OF(NameUpcase); ++High)
++    {
++        ULONG Base = High << 8;
++        PWCHAR Page = NULL;
++
++        for (Low = 0; Low <= MAXUCHAR; ++Low)
++        {
++            WCHAR Code = (WCHAR)(Base + Low);
++            WCHAR Upper = RtlUpcaseUnicodeChar(Code);
++
++            if (!Page)
++            {
++                ULONG i;
++                if (Upper == Code) continue;
++
++                /* Only the first change needs storage. The prefix is identity. */
++                Page = ExAllocatePoolWithTag(NonPagedPool, (MAXUCHAR + 1) * sizeof(*Page),
++                                             FLTP_UPCASE_TAG);
++                if (!Page) return STATUS_INSUFFICIENT_RESOURCES;
++                for (i = 0; i < Low; ++i)
++                    Page[i] = (WCHAR)(Base + i);
++            }
++            Page[Low] = Upper;
++        }
++        NameUpcase[High] = Page;
++    }
++    return STATUS_SUCCESS;
++}
++
++_IRQL_requires_(PASSIVE_LEVEL)
++CODE_SEG("INIT")
++static VOID
++FreeNameUpcaseTable(VOID)
++{
++    ULONG High;
++
++    for (High = 0; High < RTL_NUMBER_OF(NameUpcase); ++High)
++    {
++        if (!NameUpcase[High]) continue;
++        ExFreePoolWithTag((PVOID)NameUpcase[High], FLTP_UPCASE_TAG);
++        NameUpcase[High] = NULL;
++    }
++}
++
++static __inline WCHAR
++UpcaseNameChar(WCHAR Code)
++{
++    const WCHAR *Page = NameUpcase[Code >> 8];
++    return Page ? Page[Code & MAXUCHAR] : Code;
++}
++
++/* FilterListLock held. Compare counted WCHARs, including embedded NULs,
++ * without calling the PASSIVE_LEVEL NLS routines. */
++_IRQL_requires_max_(APC_LEVEL)
++BOOLEAN
++FltpEqualFilterNames(_In_ PCUNICODE_STRING First,
++                     _In_ PCUNICODE_STRING Second)
++{
++    ULONG i;
++
++    if (First->Length != Second->Length) return FALSE;
++    for (i = 0; i < First->Length / sizeof(WCHAR); ++i)
++    {
++        WCHAR Left = First->Buffer[i], Right = Second->Buffer[i];
++        if (Left != Right && UpcaseNameChar(Left) != UpcaseNameChar(Right))
++            return FALSE;
++    }
++    return TRUE;
++}
++
++_IRQL_requires_(PASSIVE_LEVEL)
++CODE_SEG("INIT")
+ NTSTATUS
+ FltpInitializeFilterList(VOID)
+ {
+     NTSTATUS Status;
+ 
++    FLT_ASSERT(KeGetCurrentIrql() == PASSIVE_LEVEL);
+     InitializeListHead(&FilterList);
+     InitializeListHead(&FrameZero.AttachedVolumes.rList);
+     Status = ExInitializeResourceLite(&FilterListLock);
++    if (!NT_SUCCESS(Status)) return Status;
++    Status = ExInitializeResourceLite(&FrameZero.AttachedVolumes.rLock);
+     if (NT_SUCCESS(Status))
+     {
+-        Status = ExInitializeResourceLite(&FrameZero.AttachedVolumes.rLock);
++        Status = BuildNameUpcaseTable();
+         if (NT_SUCCESS(Status))
+-        {
+             Status = StartConfigReader();
+-            if (!NT_SUCCESS(Status)) ExDeleteResourceLite(&FrameZero.AttachedVolumes.rLock);
+-        }
+-        if (!NT_SUCCESS(Status)) ExDeleteResourceLite(&FilterListLock);
++        if (NT_SUCCESS(Status)) return Status;
++
++        FreeNameUpcaseTable();
++        ExDeleteResourceLite(&FrameZero.AttachedVolumes.rLock);
+     }
++    ExDeleteResourceLite(&FilterListLock);
+     return Status;
+ }
+ 
+@@ -565,11 +655,14 @@
+     return (BOOLEAN)InterlockedCompareExchange(&RegistrationReady, 0, 0);
+ }
+ 
++_IRQL_requires_(PASSIVE_LEVEL)
++CODE_SEG("INIT")
+ VOID
+ FltpDeleteFilterList(VOID)
+ {
+     /* DriverEntry failure before publication; no filter has been admitted. */
+     StopConfigReader();
++    FreeNameUpcaseTable();
+     ExDeleteResourceLite(&FrameZero.AttachedVolumes.rLock);
+     ExDeleteResourceLite(&FilterListLock);
+ }
+diff --git a/drivers/filters/fltmgr/Query.c b/drivers/filters/fltmgr/Query.c
+index befb82b6fc1d64bc4718c1b30410b653e8796745..e971f734aac4c44ddef1ec1cbc48f37a6e71805a 100644
+--- a/drivers/filters/fltmgr/Query.c
++++ b/drivers/filters/fltmgr/Query.c
+@@ -1,5 +1,6 @@
+ /*
+  * Queries against the list of registered minifilters.
++ * Modified 2026-12-21 by Kundows contributors: validate and compare counted names at APC_LEVEL.
+  *
+  * Copyright (c) 2026 Kundows contributors
+  * SPDX-License-Identifier: MIT
+@@ -37,23 +38,6 @@
+     return FltObjectReference(Filter);
+ }
+ 
+-/* RtlEqualUnicodeString requires PASSIVE_LEVEL. This DDI allows APC_LEVEL. */
+-static BOOLEAN
+-FltpEqualFilterNames(_In_ PCUNICODE_STRING First,
+-                     _In_ PCUNICODE_STRING Second)
+-{
+-    ULONG i;
+-
+-    if (First->Length != Second->Length)
+-        return FALSE;
+-    for (i = 0; i < First->Length / sizeof(WCHAR); i++)
+-    {
+-        if (RtlUpcaseUnicodeChar(First->Buffer[i]) != RtlUpcaseUnicodeChar(Second->Buffer[i]))
+-            return FALSE;
+-    }
+-    return TRUE;
+-}
+-
+ /* Borrowed pointer, valid only while the caller holds FilterListLock. */
+ static PFLT_FILTER
+ FltpFindFilterByName(_In_ PCUNICODE_STRING Name)
+@@ -82,8 +66,7 @@
+     if (!RetFilter)
+         return STATUS_INVALID_PARAMETER;
+     *RetFilter = NULL;
+-    if (!FilterName || (FilterName->Length && !FilterName->Buffer) ||
+-        (FilterName->Length % sizeof(WCHAR)))
++    if (!FltpValidFilterQueryString(FilterName))
+         return STATUS_INVALID_PARAMETER;
+     if (!FltpRegistrationReady())
+         return STATUS_FLT_NOT_INITIALIZED;
+diff --git a/drivers/filters/fltmgr/fltmgrint.h b/drivers/filters/fltmgr/fltmgrint.h
+index d04063e3843d10cfae624991b208f54f91e29991..6ecb7d9645ccfb27c660d1b0d7c5eb0534375453 100644
+--- a/drivers/filters/fltmgr/fltmgrint.h
++++ b/drivers/filters/fltmgr/fltmgrint.h
+@@ -483,10 +483,17 @@
+ extern LIST_ENTRY FilterList;
+ extern ERESOURCE FilterListLock;
+ 
+-NTSTATUS FltpInitializeFilterList(VOID);
+-VOID FltpDeleteFilterList(VOID);
++/* Modified 2026-12-21 by Kundows contributors: resident name lookup and
++ * counted query string validation. Only DriverEntry can roll back the table. */
++_IRQL_requires_(PASSIVE_LEVEL)
++CODE_SEG("INIT") NTSTATUS FltpInitializeFilterList(VOID);
++_IRQL_requires_(PASSIVE_LEVEL)
++CODE_SEG("INIT") VOID FltpDeleteFilterList(VOID);
+ VOID FltpEnableRegistration(VOID);
+ BOOLEAN FltpRegistrationReady(VOID);
++
++_IRQL_requires_max_(APC_LEVEL)
++BOOLEAN FltpEqualFilterNames(_In_ PCUNICODE_STRING First, _In_ PCUNICODE_STRING Second);
+ 
+ /* Called with FilterListLock held exclusively. */
+ NTSTATUS FltpInstallUnload(_In_ PFLT_FILTER Filter, _In_ FLT_REGISTRATION_FLAGS Flags);
+@@ -645,10 +652,12 @@
+ C_ASSERT(RTL_SIZEOF_THROUGH_FIELD(FLTP_AGGREGATE_STANDARD_INFORMATION, Type.LegacyFilter) == 20);
+ 
+ static __inline BOOLEAN
+-FltpValidFilterQueryString(_In_ PCUNICODE_STRING String)
++FltpValidFilterQueryString(_In_opt_ PCUNICODE_STRING String)
+ {
+-    return !(String->Length % sizeof(WCHAR)) && String->Length <= String->MaximumLength &&
+-           (!String->Length || String->Buffer != NULL);
++    return String && !(String->Length % sizeof(WCHAR)) &&
++           !(String->MaximumLength % sizeof(WCHAR)) &&
++           String->Length <= String->MaximumLength &&
++           (!String->MaximumLength || String->Buffer != NULL);
+ }
+ 
+ _IRQL_requires_max_(APC_LEVEL)

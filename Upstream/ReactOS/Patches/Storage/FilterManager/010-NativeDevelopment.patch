@@ -1,6 +1,6 @@
-Kundows Filter Manager development: original layers 19-70 (from 010).
+Kundows Filter Manager development: original layers 19-74 (from 010).
 Before: 337c3ec5e0cd84ebd1a6f1e437c6ecb4ba5aebed
-After: a625574ba4f6af25b437f12b0eedde3b9d7286fa
+After: 1ded5d67ebde3f4add4d6be4155d0849d8d15a55
 Source, credits and licenses: README.md and Development/; use only via Series.tsv.
 
 diff --git a/CMakeLists.txt b/CMakeLists.txt
@@ -23,10 +23,10 @@ index 66766fd0f56c867ca517180e337cd648e1f1a796..27594c5d29fcadaabec90a48905a15ac
  include(sdk/cmake/compilerflags.cmake)
  
 diff --git a/base/applications/fltmc/fltmc.cpp b/base/applications/fltmc/fltmc.cpp
-index 36d81cb034da134ee6189e7f2ce3e5c0e220276c..ec46304960093d64c1f9cff4ea83c6c321cb069d 100644
+index 36d81cb034da134ee6189e7f2ce3e5c0e220276c..75682a8c38cb2500a1c10c5537d131ebdd3053ea 100644
 --- a/base/applications/fltmc/fltmc.cpp
 +++ b/base/applications/fltmc/fltmc.cpp
-@@ -1,7 +1,7 @@
+@@ -1,9 +1,10 @@
  /*
  * PROJECT:     ReactOS fltmc utility
  * LICENSE:     GPL - See COPYING in the top level directory
@@ -34,8 +34,11 @@ index 36d81cb034da134ee6189e7f2ce3e5c0e220276c..ec46304960093d64c1f9cff4ea83c6c3
 +* FILE:        base/applications/fltmc/fltmc.cpp
  * PURPOSE:     Control utility for file system filter drivers
  * PROGRAMMERS: Copyright 2016 Ged Murphy (gedmurphy@gmail.com)
++* MODIFIED:    2026-12-21 (Kundows) - Align filter columns, batch handling, fallback and diagnostics.
  */
-@@ -12,6 +12,8 @@
+ 
+ // Please leave this temporary hack in place
+@@ -12,6 +13,8 @@
  #include <stdarg.h>
  #include <windef.h>
  #include <winbase.h>
@@ -44,7 +47,7 @@ index 36d81cb034da134ee6189e7f2ce3e5c0e220276c..ec46304960093d64c1f9cff4ea83c6c3
  #include <wchar.h>
  #else
  #include <Windows.h>
-@@ -23,33 +25,153 @@
+@@ -23,33 +26,149 @@
  
  EXTERN_C int wmain(int argc, WCHAR *argv[]);
  
@@ -56,7 +59,8 @@ index 36d81cb034da134ee6189e7f2ce3e5c0e220276c..ec46304960093d64c1f9cff4ea83c6c3
 +
 +static HRESULT
 +WriteError()
-+{
+ {
+-    va_list args;
 +    DWORD Error = GetLastError();
 +    return HRESULT_FROM_WIN32(Error ? Error : ERROR_WRITE_FAULT);
 +}
@@ -115,7 +119,9 @@ index 36d81cb034da134ee6189e7f2ce3e5c0e220276c..ec46304960093d64c1f9cff4ea83c6c3
 +    }
 +    return S_OK;
 +}
-+
+ 
+-    CAtlStringW Message;
+-    if (Message.LoadStringW(MessageId))
 +static HRESULT
 +PrintV(PCWSTR Format, va_list Args)
 +{
@@ -130,11 +136,14 @@ index 36d81cb034da134ee6189e7f2ce3e5c0e220276c..ec46304960093d64c1f9cff4ea83c6c3
 +    WCHAR Local[512];
 +    PWSTR Text = Local;
 +    if (Length >= _countof(Local))
-+    {
+     {
+-        va_start(args, MessageId);
+-        vwprintf(Message.GetBuffer(), args);
+-        va_end(args);
 +        Text = (PWSTR)HeapAlloc(GetProcessHeap(), 0, (Length + 1) * sizeof(WCHAR));
 +        if (!Text)
 +            return E_OUTOFMEMORY;
-+    }
+     }
 +    HRESULT hr = StringCchVPrintfW(Text, Length + 1, Format, Args);
 +    if (SUCCEEDED(hr))
 +        hr = wcslen(Text) == (size_t)Length ? WriteText(STD_OUTPUT_HANDLE, Text) : E_FAIL;
@@ -145,8 +154,7 @@ index 36d81cb034da134ee6189e7f2ce3e5c0e220276c..ec46304960093d64c1f9cff4ea83c6c3
 +
 +static void
 +Print(PCWSTR Format, ...)
- {
--    va_list args;
++{
 +    if (FAILED(OutputStatus))
 +        return;
 +    va_list Args;
@@ -154,9 +162,7 @@ index 36d81cb034da134ee6189e7f2ce3e5c0e220276c..ec46304960093d64c1f9cff4ea83c6c3
 +    OutputStatus = PrintV(Format, Args);
 +    va_end(Args);
 +}
- 
--    CAtlStringW Message;
--    if (Message.LoadStringW(MessageId))
++
 +static void
 +LoadAndPrintString(ULONG MessageId, ...)
 +{
@@ -165,13 +171,10 @@ index 36d81cb034da134ee6189e7f2ce3e5c0e220276c..ec46304960093d64c1f9cff4ea83c6c3
 +    WCHAR Format[512];
 +    const auto *Image = ATL::AtlGetStringResourceImage(ATL::_AtlBaseModule.GetResourceInstance(), MessageId);
 +    if (!Image || !Image->nLength || Image->nLength >= _countof(Format))
-     {
--        va_start(args, MessageId);
--        vwprintf(Message.GetBuffer(), args);
--        va_end(args);
++    {
 +        OutputStatus = HRESULT_FROM_WIN32(ERROR_RESOURCE_DATA_NOT_FOUND);
 +        return;
-     }
++    }
 +    CopyMemory(Format, Image->achString, Image->nLength * sizeof(WCHAR));
 +    Format[Image->nLength] = UNICODE_NULL;
 +    va_list Args;
@@ -181,37 +184,38 @@ index 36d81cb034da134ee6189e7f2ce3e5c0e220276c..ec46304960093d64c1f9cff4ea83c6c3
  }
  
  void
- PrintErrorText(_In_ ULONG ErrorCode)
+-PrintErrorText(_In_ ULONG ErrorCode)
++PrintErrorText(_In_ ULONG ErrorCode, bool FilterList = false)
  {
 -    WCHAR Buffer[256];
 -    if (FormatMessageW(FORMAT_MESSAGE_FROM_SYSTEM,
+-                       0,
+-                       ErrorCode,
+-                       0,
+-                       Buffer,
+-                       256,
+-                       0))
 +    if (FAILED(OutputStatus))
 +        return;
++    if (!FilterList && HRESULT_FACILITY(ErrorCode) == FACILITY_WIN32)
++        ErrorCode = HRESULT_CODE(ErrorCode);
++
 +    WCHAR Buffer[512];
 +    if (FormatMessageW(FORMAT_MESSAGE_FROM_SYSTEM | FORMAT_MESSAGE_IGNORE_INSERTS,
-                        0,
--                       ErrorCode,
-+                       HRESULT_FACILITY(ErrorCode) == FACILITY_WIN32 ? HRESULT_CODE(ErrorCode) : ErrorCode,
-                        0,
-                        Buffer,
--                       256,
-+                       _countof(Buffer),
-                        0))
++                       0, ErrorCode, 0, Buffer, _countof(Buffer), 0))
++        Print(L"%ls\n", Buffer);
++    else
      {
 -        wprintf(L"%s\n", Buffer);
-+        Print(L"%ls\n", Buffer);
-+    }
-+    else
-+    {
-+        /* Some FltLib HRESULTs have no system text. The localized message
-+         * with the numeric code has already been printed. */
 +        DWORD Error = GetLastError();
-+        if (Error != ERROR_MR_MID_NOT_FOUND)
++        if (FilterList)
++            LoadAndPrintString(IDS_ERROR_LOOKUP, (UINT)ErrorCode, (UINT)Error);
++        else if (Error != ERROR_MR_MID_NOT_FOUND)
 +            OutputStatus = HRESULT_FROM_WIN32(Error ? Error : ERROR_INVALID_DATA);
      }
  }
  
-@@ -60,16 +182,23 @@ SetDriverLoadPrivilege()
+@@ -60,16 +179,23 @@ SetDriverLoadPrivilege()
      HANDLE hToken;
      LUID luid;
      BOOL bSuccess;
@@ -238,7 +242,7 @@ index 36d81cb034da134ee6189e7f2ce3e5c0e220276c..ec46304960093d64c1f9cff4ea83c6c3
  
      TokenPrivileges.PrivilegeCount = 1;
      TokenPrivileges.Privileges[0].Luid = luid;
-@@ -81,125 +210,146 @@ SetDriverLoadPrivilege()
+@@ -81,125 +207,171 @@ SetDriverLoadPrivilege()
                                       sizeof(TOKEN_PRIVILEGES),
                                       NULL,
                                       NULL);
@@ -338,6 +342,16 @@ index 36d81cb034da134ee6189e7f2ce3e5c0e220276c..ec46304960093d64c1f9cff4ea83c6c3
      {
 -        PFILTER_AGGREGATE_STANDARD_INFORMATION FilterAggInfo;
 -        FilterAggInfo = (PFILTER_AGGREGATE_STANDARD_INFORMATION)Buffer;
+-
+-        if (FilterAggInfo->Flags & FLTFL_ASI_IS_MINIFILTER)
+-        {
+-            if (FilterAggInfo->Type.MiniFilter.FilterNameLength < 128)
+-            {
+-                CopyMemory(FilterName,
+-                           (PCHAR)FilterAggInfo + FilterAggInfo->Type.MiniFilter.FilterNameBufferOffset,
+-                           FilterAggInfo->Type.MiniFilter.FilterNameLength);
+-                FilterName[FilterAggInfo->Type.MiniFilter.FilterNameLength] = UNICODE_NULL;
+-            }
 +        if ((Offset | Length) & 1 || (Length && Offset < Header) ||
 +            Offset > Bytes || Length > Bytes - Offset)
 +            return false;
@@ -350,20 +364,8 @@ index 36d81cb034da134ee6189e7f2ce3e5c0e220276c..ec46304960093d64c1f9cff4ea83c6c3
 +    }
 +};
  
--        if (FilterAggInfo->Flags & FLTFL_ASI_IS_MINIFILTER)
--        {
--            if (FilterAggInfo->Type.MiniFilter.FilterNameLength < 128)
--            {
--                CopyMemory(FilterName,
--                           (PCHAR)FilterAggInfo + FilterAggInfo->Type.MiniFilter.FilterNameBufferOffset,
--                           FilterAggInfo->Type.MiniFilter.FilterNameLength);
--                FilterName[FilterAggInfo->Type.MiniFilter.FilterNameLength] = UNICODE_NULL;
--            }
-+enum VIEW { Filters, Volumes, AllInstances, ByFilter, ByVolume };
- 
 -            StringCchPrintfW(NumOfInstances, 16, L"%lu", FilterAggInfo->Type.MiniFilter.NumberOfInstances);
-+static HRESULT
-+Enumerate(VIEW View, PCWSTR Name, bool &Printed);
++enum VIEW { Filters, Volumes, AllInstances, ByFilter, ByVolume };
  
 -            if (FilterAggInfo->Type.MiniFilter.FilterAltitudeLength < 64)
 -            {
@@ -372,16 +374,8 @@ index 36d81cb034da134ee6189e7f2ce3e5c0e220276c..ec46304960093d64c1f9cff4ea83c6c3
 -                           FilterAggInfo->Type.MiniFilter.FilterAltitudeLength);
 -                FilterName[FilterAggInfo->Type.MiniFilter.FilterAltitudeLength] = UNICODE_NULL;
 -            }
-+static void
-+PrintHeader(bool &Printed, UINT Id, PCWSTR Rule)
-+{
-+    if (!Printed)
-+    {
-+        LoadAndPrintString(Id);
-+        Print(L"%ls\n", Rule);
-+        Printed = true;
-+    }
-+}
++static HRESULT
++Enumerate(VIEW View, PCWSTR Name, bool &Printed);
  
 -            StringCchPrintfW(Frame, 16, L"%lu", FilterAggInfo->Type.MiniFilter.FrameID);
 -        }
@@ -394,80 +388,113 @@ index 36d81cb034da134ee6189e7f2ce3e5c0e220276c..ec46304960093d64c1f9cff4ea83c6c3
 -                           FilterAggInfo->Type.LegacyFilter.FilterNameLength);
 -                FilterName[FilterAggInfo->Type.LegacyFilter.FilterNameLength] = UNICODE_NULL;
 -            }
-+static const HRESULT InvalidData = HRESULT_FROM_WIN32(ERROR_INVALID_DATA);
++static void
++PrintHeader(bool &Printed, UINT Id, PCWSTR Rule)
++{
++    if (!Printed)
++    {
++        LoadAndPrintString(Id);
++        Print(L"%ls\n", Rule);
++        Printed = true;
++    }
++}
  
 -            StringCchCopyW(Frame, 16, L"<Legacy>"); //Fixme: is this localized?
 -        }
-+static HRESULT
-+PrintFilterInfo(PBYTE Row, DWORD Bytes, bool Standard, bool &Printed)
-+{
-+    FIELD Name, Altitude = { L"", 0 };
-+    if (!Standard)
-+    {
-+        const DWORD Header = FIELD_OFFSET(FILTER_FULL_INFORMATION, FilterNameBuffer);
-+        PFILTER_FULL_INFORMATION Info = (PFILTER_FULL_INFORMATION)Row;
-+        if (Bytes < Header || !Info->FilterNameLength ||
-+            !Name.Read(Row, Bytes, Header, Header, Info->FilterNameLength))
-+            return InvalidData;
-+        PrintHeader(Printed, IDS_DISPLAY_FILTERS2, L"------------------------------  -------------  -----");
-+        Print(L"%-38.*ls %-10lu %-10lu\n", Name.Chars, Name.Text,
-+              Info->NumberOfInstances, Info->FrameID);
-+        return S_OK;
-+    }
++static const HRESULT InvalidData = HRESULT_FROM_WIN32(ERROR_INVALID_DATA);
  
 -        wprintf(L"%-38s %-10s %-10s %3s\n",
 -                FilterName,
 -                NumOfInstances,
 -                Altitude,
 -                Frame);
-+    PFILTER_AGGREGATE_STANDARD_INFORMATION Info = (PFILTER_AGGREGATE_STANDARD_INFORMATION)Row;
-+    WCHAR Count[16] = L"", Frame[16] = L"<Legacy>";
-+    if (Bytes < sizeof(*Info))
-+        return InvalidData;
-+    if (Info->Flags & FLTFL_ASI_IS_MINIFILTER)
++static HRESULT
++PrintFilterInfo(PBYTE Row, DWORD Bytes, bool Standard, bool &Printed)
++{
++    (void)Printed; // Enumerate prints the header even for an empty first batch.
++    FIELD Name, Altitude = { L"", 0 };
++    LONG Count = 0, Frame = 0;
++    bool IsLegacy = false;
++    if (!Standard)
 +    {
-+        const auto &Mini = Info->Type.MiniFilter;
-+        if (!Name.Read(Row, Bytes, sizeof(*Info), Mini.FilterNameBufferOffset, Mini.FilterNameLength) ||
-+            !Altitude.Read(Row, Bytes, sizeof(*Info), Mini.FilterAltitudeBufferOffset, Mini.FilterAltitudeLength))
++        const DWORD Header = FIELD_OFFSET(FILTER_FULL_INFORMATION, FilterNameBuffer);
++        PFILTER_FULL_INFORMATION Info = (PFILTER_FULL_INFORMATION)Row;
++        if (Bytes < Header || !Name.Read(Row, Bytes, Header, Header, Info->FilterNameLength))
 +            return InvalidData;
-+        OutputStatus = StringCchPrintfW(Count, _countof(Count), L"%lu", Mini.NumberOfInstances);
-+        if (SUCCEEDED(OutputStatus))
-+            OutputStatus = StringCchPrintfW(Frame, _countof(Frame), L"%lu", Mini.FrameID);
++        /* Full supplies no altitude. Leave that column blank. */
++        Count = (LONG)Info->NumberOfInstances;
++        Frame = (LONG)Info->FrameID;
      }
--    else
-+    else if (Info->Flags & FLTFL_ASI_IS_LEGACYFILTER)
+     else
      {
 -        PFILTER_FULL_INFORMATION FilterInfo;
 -        FilterInfo = (PFILTER_FULL_INFORMATION)Buffer;
 -
 -        if (FilterInfo->FilterNameLength < 128)
--        {
++        PFILTER_AGGREGATE_STANDARD_INFORMATION Info = (PFILTER_AGGREGATE_STANDARD_INFORMATION)Row;
++        if (Bytes < FIELD_OFFSET(FILTER_AGGREGATE_STANDARD_INFORMATION, Type))
++            return InvalidData;
++        if (Info->Flags & FLTFL_ASI_IS_MINIFILTER)
+         {
 -            CopyMemory(FilterName,
 -                       FilterInfo->FilterNameBuffer,
 -                       FilterInfo->FilterNameLength);
 -            FilterName[FilterInfo->FilterNameLength] = UNICODE_NULL;
--        }
++            const DWORD Header = RTL_SIZEOF_THROUGH_FIELD(FILTER_AGGREGATE_STANDARD_INFORMATION, Type.MiniFilter);
++            if (Bytes < Header)
++                return InvalidData;
++            const auto &Mini = Info->Type.MiniFilter;
++            if (!Name.Read(Row, Bytes, Header, Mini.FilterNameBufferOffset, Mini.FilterNameLength) ||
++                !Altitude.Read(Row, Bytes, Header, Mini.FilterAltitudeBufferOffset, Mini.FilterAltitudeLength))
++                return InvalidData;
++            Count = (LONG)Mini.NumberOfInstances;
++            Frame = (LONG)Mini.FrameID;
+         }
 -
 -        wprintf(L"%-38s %-10lu %-10lu\n",
 -                FilterName,
 -                FilterInfo->NumberOfInstances,
 -                FilterInfo->FrameID);
-+        const auto &Legacy = Info->Type.LegacyFilter;
-+        if (!Name.Read(Row, Bytes, sizeof(*Info), Legacy.FilterNameBufferOffset, Legacy.FilterNameLength))
-+            return InvalidData;
-     }
-+    else
-+        return InvalidData;
++        else if (Info->Flags & FLTFL_ASI_IS_LEGACYFILTER)
++        {
++            const DWORD Header = RTL_SIZEOF_THROUGH_FIELD(FILTER_AGGREGATE_STANDARD_INFORMATION, Type.LegacyFilter);
++            if (Bytes < Header)
++                return InvalidData;
++            const auto &Legacy = Info->Type.LegacyFilter;
++            if (!Name.Read(Row, Bytes, Header, Legacy.FilterNameBufferOffset, Legacy.FilterNameLength) ||
++                !Altitude.Read(Row, Bytes, Header, Legacy.FilterAltitudeBufferOffset, Legacy.FilterAltitudeLength))
++                return InvalidData;
++            IsLegacy = true;
++        }
++        else
++            return S_OK; // The outer loop has already checked the link to the next row.
++    }
 +    if (!Name.Chars)
 +        return InvalidData;
-+    PrintHeader(Printed, IDS_DISPLAY_FILTERS1, L"------------------------------  -------------  ------------  -----");
-+    Print(L"%-38.*ls %-10ls %-10.*ls %3ls\n", Name.Chars, Name.Text, Count,
-+          Altitude.Chars, Altitude.Text, Frame);
++
++    /* Align on the first dot without limiting either part to its column.
++     * Even at zero precision, give the CRT a readable empty string. */
++    int Dot = 0;
++    while (Dot < Altitude.Chars && Altitude.Text[Dot] != L'.')
++        ++Dot;
++    const FIELD Whole = { Dot ? Altitude.Text : L"", Dot };
++    const FIELD Fraction = { Dot < Altitude.Chars ? Altitude.Text + Dot : L"", Altitude.Chars - Dot };
++
++    if (!IsLegacy)
++    {
++        Print(L"%-30.*ls      %5ld      %7.*ls%-5.*ls  %3ld\n",
++              Name.Chars, Name.Text, Count, Whole.Chars, Whole.Text, Fraction.Chars, Fraction.Text, Frame);
++    }
++    else
++    {
++        Print(L"%-30.*ls      %5ls      %7.*ls%-5.*ls <Legacy>\n",
++              Name.Chars, Name.Text, L"", Whole.Chars, Whole.Text, Fraction.Chars, Fraction.Text);
+     }
 +    return S_OK;
  }
  
  void
-@@ -207,19 +357,11 @@ PrintVolumeInfo(_In_ PVOID Buffer)
+@@ -207,19 +379,11 @@ PrintVolumeInfo(_In_ PVOID Buffer)
  {
      PFILTER_VOLUME_STANDARD_INFORMATION FilterVolInfo;
      WCHAR DosName[16] = { 0 };
@@ -488,7 +515,7 @@ index 36d81cb034da134ee6189e7f2ce3e5c0e220276c..ec46304960093d64c1f9cff4ea83c6c3
      if (!SUCCEEDED(FilterGetDosName(VolName, DosName, _countof(DosName))))
          DosName[0] = L'\0';
  
-@@ -255,182 +397,483 @@ PrintVolumeInfo(_In_ PVOID Buffer)
+@@ -255,182 +419,505 @@ PrintVolumeInfo(_In_ PVOID Buffer)
          break;
      }
  
@@ -643,7 +670,8 @@ index 36d81cb034da134ee6189e7f2ce3e5c0e220276c..ec46304960093d64c1f9cff4ea83c6c3
 +            if (Bytes < sizeof(ULONG))
 +                return InvalidData;
 +            Next = *(PULONG)Row;
-+            if (Next && ((Next & 3) || Next >= Bytes))
++            const DWORD AlignmentMask = View == Filters && Standard ? 7 : 3;
++            if (Next && ((Next & AlignmentMask) || Next >= Bytes))
 +                return InvalidData;
          }
 -        else if (hr != HRESULT_FROM_WIN32(ERROR_NO_MORE_ITEMS))
@@ -749,23 +777,28 @@ index 36d81cb034da134ee6189e7f2ce3e5c0e220276c..ec46304960093d64c1f9cff4ea83c6c3
 -                                      1024,
 -                                      &BytesReturned);
 -            if (SUCCEEDED(hr))
-+            /* Only a successful First transfers a handle. Do not mask a
-+             * missing parent, access failure or a failure mid-enumeration. */
++            /* A failed First never transfers a handle. For filters, retry any
++             * Standard failure with Full before testing for an empty list. */
 +            Find = INVALID_HANDLE_VALUE;
-+            if (Standard && (hr == E_INVALIDARG || hr == E_NOTIMPL ||
++            if (Standard && (View == Filters || hr == E_INVALIDARG || hr == E_NOTIMPL ||
 +                             hr == HRESULT_FROM_WIN32(ERROR_NOT_SUPPORTED)))
              {
 -                PrintVolumeInfo(Buffer);
 +                Standard = false;
 +                continue;
              }
+-
+-        } while (SUCCEEDED(hr));
+-
+-        FilterVolumeFindClose(FindHandle);
 +        }
 +        if (hr == HRESULT_FROM_WIN32(ERROR_NO_MORE_ITEMS))
 +        {
 +            hr = S_OK;
 +            break;
 +        }
-+        if (hr == HRESULT_FROM_WIN32(ERROR_INSUFFICIENT_BUFFER))
++        /* Keep filters at 1024 bytes for both First and Next. */
++        if (View != Filters && hr == HRESULT_FROM_WIN32(ERROR_INSUFFICIENT_BUFFER))
 +        {
 +            /* Some providers return no size on failure. A single entry is
 +             * bounded by a USHORT offset plus a USHORT length. */
@@ -786,22 +819,36 @@ index 36d81cb034da134ee6189e7f2ce3e5c0e220276c..ec46304960093d64c1f9cff4ea83c6c3
 +            Capacity = NewCapacity;
 +            continue; // repeat Next on the same cursor, or open a new First
 +        }
-+        if (hr != S_OK)
++        /* A successful filters batch may be empty, but still needs a valid cursor. */
++        if (View == Filters ? FAILED(hr) : hr != S_OK)
 +            break;
-+        if (!Find || Find == INVALID_HANDLE_VALUE || !Bytes || Bytes > Capacity || (Bytes & 1))
++        if (!Find || Find == INVALID_HANDLE_VALUE || Bytes > Capacity || (Bytes & 1) ||
++            (!Bytes && View != Filters))
 +        {
 +            hr = InvalidData;
 +            break;
 +        }
++        if (View == Filters && First)
++        {
++            PrintHeader(Printed, IDS_DISPLAY_FILTERS1, L"------------------------------  -------------  ------------  -----");
++            if (FAILED(OutputStatus))
++            {
++                hr = OutputStatus;
++                break;
++            }
++        }
++        if (!Bytes)
++            continue;
 +        *(PWSTR)(Buffer + Bytes) = UNICODE_NULL;
 +        hr = PrintEntries(View, Buffer, Bytes, Standard, Printed);
 +        if (hr != S_OK)
 +            break;
-+    }
+     }
 +    if (Find && Find != INVALID_HANDLE_VALUE)
 +    {
 +        HRESULT CloseHr = CloseSearch(View, Find);
-+        if (hr == S_OK)
++        /* Windows filters reports the enumeration result, even if close fails. */
++        if (View != Filters && hr == S_OK)
 +            hr = CloseHr;
 +    }
 +    if (Buffer != InlineBuffer)
@@ -809,20 +856,28 @@ index 36d81cb034da134ee6189e7f2ce3e5c0e220276c..ec46304960093d64c1f9cff4ea83c6c3
 +    return hr;
 +}
  
--        } while (SUCCEEDED(hr));
+-    if (!SUCCEEDED(hr) && hr != HRESULT_FROM_WIN32(ERROR_NO_MORE_ITEMS))
 +static int
 +ReportError(UINT Id, HRESULT hr)
 +{
-+    LoadAndPrintString(Id, (UINT)hr);
-+    PrintErrorText(hr);
++    const bool FilterList = Id == IDS_ERROR_FILTERS;
++    if (FilterList && hr == HRESULT_FROM_WIN32(ERROR_FILE_NOT_FOUND))
++        LoadAndPrintString(IDS_FLTMGR_NOT_LOADED);
++    else
+     {
+-        LoadAndPrintString(IDS_ERROR_VOLUMES, hr);
+-        PrintErrorText(hr);
++        LoadAndPrintString(Id, (UINT)hr);
++        PrintErrorText(hr, FilterList);
+     }
 +    return 1;
-+}
+ }
  
--        FilterVolumeFindClose(FindHandle);
--    }
+-int wmain(int argc, WCHAR *argv[])
 +static int
 +List(VIEW View, PCWSTR Name = NULL)
-+{
+ {
+-    wprintf(L"\n");
 +    bool Printed = false;
 +    HRESULT hr = Enumerate(View, Name, Printed);
 +    if (FAILED(OutputStatus))
@@ -842,7 +897,7 @@ index 36d81cb034da134ee6189e7f2ce3e5c0e220276c..ec46304960093d64c1f9cff4ea83c6c3
 +    return *Arg && *Arg != L'-' && *Arg != L'/' && (!MaxChars || wcslen(Arg) <= MaxChars);
 +}
  
--    if (!SUCCEEDED(hr) && hr != HRESULT_FROM_WIN32(ERROR_NO_MORE_ITEMS))
+-    if ((argc < 2) || (!_wcsicmp(argv[1], L"filters")))
 +/* Preserve the exact decimal string for FltLib, including fractional zeros. */
 +static bool
 +ValidAltitude(PCWSTR Altitude)
@@ -850,23 +905,28 @@ index 36d81cb034da134ee6189e7f2ce3e5c0e220276c..ec46304960093d64c1f9cff4ea83c6c3
 +    bool Dot = false, Digit = false;
 +    for (; *Altitude; ++Altitude)
      {
--        LoadAndPrintString(IDS_ERROR_VOLUMES, hr);
--        PrintErrorText(hr);
+-        if (argc < 3)
+-        {
+-            ListFilters();
+-        }
 +        if (*Altitude == L'.' && !Dot)
 +            Dot = true;
 +        else if (*Altitude >= L'0' && *Altitude <= L'9')
 +            Digit = true;
-+        else
+         else
+-        {
+-            LoadAndPrintString(IDS_USAGE_FILTERS);
+-            wprintf(L"fltmc.exe filters\n\n");
+-        }
 +            return false;
      }
+-    else if (!_wcsicmp(argv[1], L"help"))
 +    return Digit;
- }
- 
--int wmain(int argc, WCHAR *argv[])
++}
++
 +static int
 +Attach(PCWSTR Filter, PCWSTR Volume, PCWSTR Instance, PCWSTR Altitude)
- {
--    wprintf(L"\n");
++{
 +    if (!PrepareFilterChange())
 +        return 1;
 +
@@ -886,8 +946,7 @@ index 36d81cb034da134ee6189e7f2ce3e5c0e220276c..ec46304960093d64c1f9cff4ea83c6c3
 +    LoadAndPrintString(IDS_ATTACHED, Created);
 +    return 0;
 +}
- 
--    if ((argc < 2) || (!_wcsicmp(argv[1], L"filters")))
++
 +static const struct COMMAND
 +{
 +    PCWSTR Name;
@@ -920,28 +979,30 @@ index 36d81cb034da134ee6189e7f2ce3e5c0e220276c..ec46304960093d64c1f9cff4ea83c6c3
 +{
 +    if (Command)
      {
--        if (argc < 3)
--        {
--            ListFilters();
--        }
--        else
+-        LoadAndPrintString(IDS_USAGE);
 +        LoadAndPrintString(Command->Description);
 +        Print(L"fltmc.exe %ls%ls\n\n", Command->Name, Command->Syntax);
 +        return;
-+    }
+     }
+-    else if (!_wcsicmp(argv[1], L"load"))
 +
 +    LoadAndPrintString(IDS_USAGE);
 +    for (size_t i = 0; i < _countof(Commands); ++i)
-+    {
+     {
+-        if (argc == 3)
+-        {
+-            LoadFilter(argv[2]);
+-        }
+-        else
 +        if (Commands[i].Description >= IDS_USAGE_INSTANCES)
          {
--            LoadAndPrintString(IDS_USAGE_FILTERS);
--            wprintf(L"fltmc.exe filters\n\n");
+-            LoadAndPrintString(IDS_USAGE_LOAD);
+-            wprintf(L"fltmc.exe load [name]\n\n");
 +            Print(L"               %-12ls", Commands[i].Name);
 +            LoadAndPrintString(Commands[i].Description);
          }
      }
--    else if (!_wcsicmp(argv[1], L"help"))
+-    else if (!_wcsicmp(argv[1], L"unload"))
 +}
 +
 +static bool
@@ -958,31 +1019,11 @@ index 36d81cb034da134ee6189e7f2ce3e5c0e220276c..ec46304960093d64c1f9cff4ea83c6c3
 +
 +    const COMMAND *Command = Lookup(argv[1]);
 +    if (argc == 2 && (HelpSwitch(argv[1]) || !_wcsicmp(argv[1], L"help")))
-     {
--        LoadAndPrintString(IDS_USAGE);
++    {
 +        Usage(NULL);
 +        return 0;
-     }
--    else if (!_wcsicmp(argv[1], L"load"))
++    }
 +    if (argc == 3 && !_wcsicmp(argv[1], L"help"))
-     {
--        if (argc == 3)
--        {
--            LoadFilter(argv[2]);
--        }
--        else
--        {
--            LoadAndPrintString(IDS_USAGE_LOAD);
--            wprintf(L"fltmc.exe load [name]\n\n");
--        }
-+        Command = Lookup(argv[2]);
-+        if (!Command)
-+            LoadAndPrintString(IDS_INVALID_COMMAND, argv[2]);
-+        Usage(Command);
-+        return Command ? 0 : 2;
-     }
--    else if (!_wcsicmp(argv[1], L"unload"))
-+    if (!Command)
      {
 -        if (argc == 3)
 -        {
@@ -993,18 +1034,26 @@ index 36d81cb034da134ee6189e7f2ce3e5c0e220276c..ec46304960093d64c1f9cff4ea83c6c3
 -            LoadAndPrintString(IDS_USAGE_UNLOAD);
 -            wprintf(L"fltmc.exe unload [name]\n\n");
 -        }
-+        LoadAndPrintString(IDS_INVALID_COMMAND, argv[1]);
-+        Usage(NULL);
-+        return 2;
++        Command = Lookup(argv[2]);
++        if (!Command)
++            LoadAndPrintString(IDS_INVALID_COMMAND, argv[2]);
++        Usage(Command);
++        return Command ? 0 : 2;
      }
 -    else if (!_wcsicmp(argv[1], L"volumes"))
-+    if (argc == 3 && HelpSwitch(argv[2]))
++    if (!Command)
      {
 -        if (argc == 2)
 -        {
 -            ListVolumes();
 -        }
 -        else
++        LoadAndPrintString(IDS_INVALID_COMMAND, argv[1]);
++        Usage(NULL);
++        return 2;
++    }
++    if (argc == 3 && HelpSwitch(argv[2]))
++    {
 +        Usage(Command);
 +        return 0;
 +    }
@@ -1095,10 +1144,16 @@ index 36d81cb034da134ee6189e7f2ce3e5c0e220276c..ec46304960093d64c1f9cff4ea83c6c3
 +    return 1;
  }
 diff --git a/base/applications/fltmc/lang/bg-BG.rc b/base/applications/fltmc/lang/bg-BG.rc
-index ce8f93c05fce17d0bea564a51e05c0bc536418e5..e52b893df781444bbd8022da98e192fbca964929 100644
+index ce8f93c05fce17d0bea564a51e05c0bc536418e5..d41d545aac2b5646f597a910e1beb10e7ba4688c 100644
 --- a/base/applications/fltmc/lang/bg-BG.rc
 +++ b/base/applications/fltmc/lang/bg-BG.rc
-@@ -12,6 +12,10 @@ BEGIN
+@@ -1,3 +1,5 @@
++/* Modified by Kundows contributors on 2026-12-21 (GPL, see COPYING). */
++
+ LANGUAGE LANG_BULGARIAN, SUBLANG_DEFAULT
+ 
+ STRINGTABLE
+@@ -12,6 +14,10 @@ BEGIN
      IDS_USAGE_UNLOAD    "Unloads a filter driver\n"
      IDS_USAGE_FILTERS   "Lists all registered filters\n"
      IDS_USAGE_VOLUMES   "Lists all volumes\n"
@@ -1109,7 +1164,7 @@ index ce8f93c05fce17d0bea564a51e05c0bc536418e5..e52b893df781444bbd8022da98e192fb
  END
  
  STRINGTABLE
-@@ -19,6 +23,8 @@ BEGIN
+@@ -19,6 +25,8 @@ BEGIN
      IDS_DISPLAY_FILTERS1    "Filter Name                     Num Instances    Altitude    Frame\n"
      IDS_DISPLAY_FILTERS2    "Filter Name                     Num Instances   Frame\n"
      IDS_DISPLAY_VOLUMES     "Dos Name                        Volume Name                              FileSystem   Status\n"
@@ -1118,7 +1173,7 @@ index ce8f93c05fce17d0bea564a51e05c0bc536418e5..e52b893df781444bbd8022da98e192fb
  END
  
  STRINGTABLE
-@@ -28,4 +34,12 @@ BEGIN
+@@ -28,4 +36,14 @@ BEGIN
      IDS_ERROR_LOAD      "Failed to load the filter (0x%X)\n"
      IDS_ERROR_UNLOAD    "Failed to unload the filter (0x%X)\n"
      IDS_ERROR_VOLUMES   "Failed to list the volumes (0x%X)\n"
@@ -1130,12 +1185,20 @@ index ce8f93c05fce17d0bea564a51e05c0bc536418e5..e52b893df781444bbd8022da98e192fb
 +    IDS_NO_VOLUMES            "Няма томове\n"
 +    IDS_NO_INSTANCES          "Няма екземпляри\n"
 +    IDS_INVALID_COMMAND       "Невалидна команда или аргументи: %ls\n"
++    IDS_FLTMGR_NOT_LOADED     "Филтрите не могат да се изброят, защото FltMgr не е зареден\n"
++    IDS_ERROR_LOOKUP          "Неуспешно търсене на системното съобщение за 0x%08X (грешка 0x%08X)\n"
  END
 diff --git a/base/applications/fltmc/lang/cs-CZ.rc b/base/applications/fltmc/lang/cs-CZ.rc
-index 31818e02b4525135f8275614521521dede1d5d05..9dc0fa664d6facbf7345b599dab0a9fb1c536987 100644
+index 31818e02b4525135f8275614521521dede1d5d05..83882f8a038c960859bc28f975bd0aa4ea359399 100644
 --- a/base/applications/fltmc/lang/cs-CZ.rc
 +++ b/base/applications/fltmc/lang/cs-CZ.rc
-@@ -12,6 +12,10 @@ BEGIN
+@@ -1,3 +1,5 @@
++/* Modified by Kundows contributors on 2026-12-21 (GPL, see COPYING). */
++
+ LANGUAGE LANG_CZECH, SUBLANG_DEFAULT
+ 
+ STRINGTABLE
+@@ -12,6 +14,10 @@ BEGIN
      IDS_USAGE_UNLOAD    "Unloads a filter driver\n"
      IDS_USAGE_FILTERS   "Lists all registered filters\n"
      IDS_USAGE_VOLUMES   "Lists all volumes\n"
@@ -1146,7 +1209,7 @@ index 31818e02b4525135f8275614521521dede1d5d05..9dc0fa664d6facbf7345b599dab0a9fb
  END
  
  STRINGTABLE
-@@ -19,6 +23,8 @@ BEGIN
+@@ -19,6 +25,8 @@ BEGIN
      IDS_DISPLAY_FILTERS1    "Filter Name                     Num Instances    Altitude    Frame\n"
      IDS_DISPLAY_FILTERS2    "Filter Name                     Num Instances   Frame\n"
      IDS_DISPLAY_VOLUMES     "Dos Name                        Volume Name                              FileSystem   Status\n"
@@ -1155,7 +1218,7 @@ index 31818e02b4525135f8275614521521dede1d5d05..9dc0fa664d6facbf7345b599dab0a9fb
  END
  
  STRINGTABLE
-@@ -28,4 +34,12 @@ BEGIN
+@@ -28,4 +36,14 @@ BEGIN
      IDS_ERROR_LOAD      "Failed to load the filter (0x%X)\n"
      IDS_ERROR_UNLOAD    "Failed to unload the filter (0x%X)\n"
      IDS_ERROR_VOLUMES   "Failed to list the volumes (0x%X)\n"
@@ -1167,12 +1230,20 @@ index 31818e02b4525135f8275614521521dede1d5d05..9dc0fa664d6facbf7345b599dab0a9fb
 +    IDS_NO_VOLUMES            "Nebyly nalezeny žádné svazky\n"
 +    IDS_NO_INSTANCES          "Nebyly nalezeny žádné instance\n"
 +    IDS_INVALID_COMMAND       "Neplatný příkaz nebo argumenty: %ls\n"
++    IDS_FLTMGR_NOT_LOADED     "Nelze vypsat filtry, protože není načten ovladač FltMgr\n"
++    IDS_ERROR_LOOKUP          "Nelze získat systémovou zprávu pro kód 0x%08X (chyba 0x%08X)\n"
  END
 diff --git a/base/applications/fltmc/lang/de-DE.rc b/base/applications/fltmc/lang/de-DE.rc
-index 6d7145df6856a403df08a35446a4fdcee6da2cad..e0b6d6a42bdfa80ba23d1afbedc5cef1d7f05467 100644
+index 6d7145df6856a403df08a35446a4fdcee6da2cad..c14e023ce5f820813ac54a5b000f48ab5dfbe6b8 100644
 --- a/base/applications/fltmc/lang/de-DE.rc
 +++ b/base/applications/fltmc/lang/de-DE.rc
-@@ -12,6 +12,10 @@ BEGIN
+@@ -1,3 +1,5 @@
++/* Modified by Kundows contributors on 2026-12-21 (GPL, see COPYING). */
++
+ LANGUAGE LANG_GERMAN, SUBLANG_NEUTRAL
+ 
+ STRINGTABLE
+@@ -12,6 +14,10 @@ BEGIN
      IDS_USAGE_UNLOAD    "Unloads a filter driver\n"
      IDS_USAGE_FILTERS   "Lists all registered filters\n"
      IDS_USAGE_VOLUMES   "Lists all volumes\n"
@@ -1183,7 +1254,7 @@ index 6d7145df6856a403df08a35446a4fdcee6da2cad..e0b6d6a42bdfa80ba23d1afbedc5cef1
  END
  
  STRINGTABLE
-@@ -19,6 +23,8 @@ BEGIN
+@@ -19,6 +25,8 @@ BEGIN
      IDS_DISPLAY_FILTERS1    "Filter Name                     Num Instances    Altitude    Frame\n"
      IDS_DISPLAY_FILTERS2    "Filter Name                     Num Instances   Frame\n"
      IDS_DISPLAY_VOLUMES     "Dos Name                        Volume Name                              FileSystem   Status\n"
@@ -1192,7 +1263,7 @@ index 6d7145df6856a403df08a35446a4fdcee6da2cad..e0b6d6a42bdfa80ba23d1afbedc5cef1
  END
  
  STRINGTABLE
-@@ -28,4 +34,12 @@ BEGIN
+@@ -28,4 +36,14 @@ BEGIN
      IDS_ERROR_LOAD      "Failed to load the filter (0x%X)\n"
      IDS_ERROR_UNLOAD    "Failed to unload the filter (0x%X)\n"
      IDS_ERROR_VOLUMES   "Failed to list the volumes (0x%X)\n"
@@ -1204,12 +1275,20 @@ index 6d7145df6856a403df08a35446a4fdcee6da2cad..e0b6d6a42bdfa80ba23d1afbedc5cef1
 +    IDS_NO_VOLUMES            "Keine Volumes gefunden\n"
 +    IDS_NO_INSTANCES          "Keine Instanzen gefunden\n"
 +    IDS_INVALID_COMMAND       "Ungültiger Befehl oder ungültige Argumente: %ls\n"
++    IDS_FLTMGR_NOT_LOADED     "Die Filter können nicht aufgelistet werden, da FltMgr nicht geladen ist\n"
++    IDS_ERROR_LOOKUP          "Die Systemmeldung für 0x%08X konnte nicht abgerufen werden (Fehler 0x%08X)\n"
  END
 diff --git a/base/applications/fltmc/lang/en-US.rc b/base/applications/fltmc/lang/en-US.rc
-index b35472356d903ff97ee304b5bb08aa9476ca8890..96c30aed8c791ba51c7968afde8e8a996d26d005 100644
+index b35472356d903ff97ee304b5bb08aa9476ca8890..b10f8419cbb08a3b23d920a6d386cf201d429bef 100644
 --- a/base/applications/fltmc/lang/en-US.rc
 +++ b/base/applications/fltmc/lang/en-US.rc
-@@ -12,6 +12,10 @@ BEGIN
+@@ -1,3 +1,5 @@
++/* Modified by Kundows contributors on 2026-12-21 (GPL, see COPYING). */
++
+ LANGUAGE LANG_ENGLISH, SUBLANG_ENGLISH_US
+ 
+ STRINGTABLE
+@@ -12,6 +14,10 @@ BEGIN
      IDS_USAGE_UNLOAD    "Unloads a filter driver\n"
      IDS_USAGE_FILTERS   "Lists all registered filters\n"
      IDS_USAGE_VOLUMES   "Lists all volumes\n"
@@ -1220,7 +1299,7 @@ index b35472356d903ff97ee304b5bb08aa9476ca8890..96c30aed8c791ba51c7968afde8e8a99
  END
  
  STRINGTABLE
-@@ -19,6 +23,8 @@ BEGIN
+@@ -19,6 +25,8 @@ BEGIN
      IDS_DISPLAY_FILTERS1    "Filter Name                     Num Instances    Altitude    Frame\n"
      IDS_DISPLAY_FILTERS2    "Filter Name                     Num Instances   Frame\n"
      IDS_DISPLAY_VOLUMES     "Dos Name                        Volume Name                              FileSystem   Status\n"
@@ -1229,7 +1308,7 @@ index b35472356d903ff97ee304b5bb08aa9476ca8890..96c30aed8c791ba51c7968afde8e8a99
  END
  
  STRINGTABLE
-@@ -28,4 +34,12 @@ BEGIN
+@@ -28,4 +36,14 @@ BEGIN
      IDS_ERROR_LOAD      "Failed to load the filter (0x%X)\n"
      IDS_ERROR_UNLOAD    "Failed to unload the filter (0x%X)\n"
      IDS_ERROR_VOLUMES   "Failed to list the volumes (0x%X)\n"
@@ -1241,12 +1320,20 @@ index b35472356d903ff97ee304b5bb08aa9476ca8890..96c30aed8c791ba51c7968afde8e8a99
 +    IDS_NO_VOLUMES            "No volumes found\n"
 +    IDS_NO_INSTANCES          "No instances found\n"
 +    IDS_INVALID_COMMAND       "Invalid command or arguments: %ls\n"
++    IDS_FLTMGR_NOT_LOADED     "Cannot list filters because FltMgr is not loaded\n"
++    IDS_ERROR_LOOKUP          "System message lookup for 0x%08X failed (error 0x%08X)\n"
  END
 diff --git a/base/applications/fltmc/lang/es-ES.rc b/base/applications/fltmc/lang/es-ES.rc
-index 47d3e51cc0aac58333c19a56e3b767b2248cb5b5..99d80746557433d38e1e9c847e2bdbaa3e92e03b 100644
+index 47d3e51cc0aac58333c19a56e3b767b2248cb5b5..9b96d6681d24cc20eadee32e866837f4ff0cece1 100644
 --- a/base/applications/fltmc/lang/es-ES.rc
 +++ b/base/applications/fltmc/lang/es-ES.rc
-@@ -12,6 +12,10 @@ BEGIN
+@@ -1,3 +1,5 @@
++/* Modified by Kundows contributors on 2026-12-21 (GPL, see COPYING). */
++
+ LANGUAGE LANG_SPANISH, SUBLANG_NEUTRAL
+ 
+ STRINGTABLE
+@@ -12,6 +14,10 @@ BEGIN
      IDS_USAGE_UNLOAD    "Des-carga a controlador de filtro\n"
      IDS_USAGE_FILTERS   "Listar los Filtros registrados\n"
      IDS_USAGE_VOLUMES   "Listar todos los volúmenes\n"
@@ -1257,7 +1344,7 @@ index 47d3e51cc0aac58333c19a56e3b767b2248cb5b5..99d80746557433d38e1e9c847e2bdbaa
  END
  
  STRINGTABLE
-@@ -19,6 +23,8 @@ BEGIN
+@@ -19,6 +25,8 @@ BEGIN
      IDS_DISPLAY_FILTERS1    "Nombre Filtrado                 Num Instancias    Altitud   Frame\n"
      IDS_DISPLAY_FILTERS2    "Nombre Filtrado                 Num Instancias  Frame\n"
      IDS_DISPLAY_VOLUMES     "Nombre Dos                      Nombre de volumen   SistemArchiv   Estado\n"
@@ -1266,7 +1353,7 @@ index 47d3e51cc0aac58333c19a56e3b767b2248cb5b5..99d80746557433d38e1e9c847e2bdbaa
  END
  
  STRINGTABLE
-@@ -28,4 +34,12 @@ BEGIN
+@@ -28,4 +36,14 @@ BEGIN
      IDS_ERROR_LOAD      "Error al cargar los filtros (0x%X)\n"
      IDS_ERROR_UNLOAD    "Error al des-cargar los filtros (0x%X)\n"
      IDS_ERROR_VOLUMES   "Error al listar los volúmenes (0x%X)\n"
@@ -1278,12 +1365,20 @@ index 47d3e51cc0aac58333c19a56e3b767b2248cb5b5..99d80746557433d38e1e9c847e2bdbaa
 +    IDS_NO_VOLUMES            "No se encontraron volúmenes\n"
 +    IDS_NO_INSTANCES          "No se encontraron instancias\n"
 +    IDS_INVALID_COMMAND       "Comando o argumentos no válidos: %ls\n"
++    IDS_FLTMGR_NOT_LOADED     "No se pueden enumerar los filtros porque FltMgr no está cargado\n"
++    IDS_ERROR_LOOKUP          "No se pudo obtener el mensaje del sistema para 0x%08X (error 0x%08X)\n"
  END
 diff --git a/base/applications/fltmc/lang/fr-FR.rc b/base/applications/fltmc/lang/fr-FR.rc
-index 0eba0fccd9bbfc30e7dd2b39246c870ef808c30a..8fcfcdf5a2a4f4d8c7d498c3bed595cf2879d8f5 100644
+index 0eba0fccd9bbfc30e7dd2b39246c870ef808c30a..20b23f5964466c085bdcec0c043e98af1b906761 100644
 --- a/base/applications/fltmc/lang/fr-FR.rc
 +++ b/base/applications/fltmc/lang/fr-FR.rc
-@@ -12,6 +12,10 @@ BEGIN
+@@ -1,3 +1,5 @@
++/* Modified by Kundows contributors on 2026-12-21 (GPL, see COPYING). */
++
+ LANGUAGE LANG_FRENCH, SUBLANG_NEUTRAL
+ 
+ STRINGTABLE
+@@ -12,6 +14,10 @@ BEGIN
      IDS_USAGE_UNLOAD    "Unloads a filter driver\n"
      IDS_USAGE_FILTERS   "Lists all registered filters\n"
      IDS_USAGE_VOLUMES   "Lists all volumes\n"
@@ -1294,7 +1389,7 @@ index 0eba0fccd9bbfc30e7dd2b39246c870ef808c30a..8fcfcdf5a2a4f4d8c7d498c3bed595cf
  END
  
  STRINGTABLE
-@@ -19,6 +23,8 @@ BEGIN
+@@ -19,6 +25,8 @@ BEGIN
      IDS_DISPLAY_FILTERS1    "Filter Name                     Num Instances    Altitude    Frame\n"
      IDS_DISPLAY_FILTERS2    "Filter Name                     Num Instances   Frame\n"
      IDS_DISPLAY_VOLUMES     "Dos Name                        Volume Name                              FileSystem   Status\n"
@@ -1303,7 +1398,7 @@ index 0eba0fccd9bbfc30e7dd2b39246c870ef808c30a..8fcfcdf5a2a4f4d8c7d498c3bed595cf
  END
  
  STRINGTABLE
-@@ -28,4 +34,12 @@ BEGIN
+@@ -28,4 +36,14 @@ BEGIN
      IDS_ERROR_LOAD      "Failed to load the filter (0x%X)\n"
      IDS_ERROR_UNLOAD    "Failed to unload the filter (0x%X)\n"
      IDS_ERROR_VOLUMES   "Failed to list the volumes (0x%X)\n"
@@ -1315,12 +1410,20 @@ index 0eba0fccd9bbfc30e7dd2b39246c870ef808c30a..8fcfcdf5a2a4f4d8c7d498c3bed595cf
 +    IDS_NO_VOLUMES            "Aucun volume trouvé\n"
 +    IDS_NO_INSTANCES          "Aucune instance trouvée\n"
 +    IDS_INVALID_COMMAND       "Commande ou arguments non valides: %ls\n"
++    IDS_FLTMGR_NOT_LOADED     "Impossible de lister les filtres : FltMgr n'est pas chargé\n"
++    IDS_ERROR_LOOKUP          "Impossible d'obtenir le message système pour 0x%08X (erreur 0x%08X)\n"
  END
 diff --git a/base/applications/fltmc/lang/it-IT.rc b/base/applications/fltmc/lang/it-IT.rc
-index 0ab44306702b03a116daaf9a945db6b5017ebb85..1f438eda52ac37ba5c59ef44fd61029aea4b2d6a 100644
+index 0ab44306702b03a116daaf9a945db6b5017ebb85..1cc58a7343aac0b548419311e77f3706d26e22c6 100644
 --- a/base/applications/fltmc/lang/it-IT.rc
 +++ b/base/applications/fltmc/lang/it-IT.rc
-@@ -12,6 +12,10 @@ BEGIN
+@@ -1,3 +1,5 @@
++/* Modified by Kundows contributors on 2026-12-21 (GPL, see COPYING). */
++
+ LANGUAGE LANG_ITALIAN, SUBLANG_NEUTRAL
+ 
+ STRINGTABLE
+@@ -12,6 +14,10 @@ BEGIN
      IDS_USAGE_UNLOAD    "Unloads a filter driver\n"
      IDS_USAGE_FILTERS   "Lists all registered filters\n"
      IDS_USAGE_VOLUMES   "Lists all volumes\n"
@@ -1331,7 +1434,7 @@ index 0ab44306702b03a116daaf9a945db6b5017ebb85..1f438eda52ac37ba5c59ef44fd61029a
  END
  
  STRINGTABLE
-@@ -19,6 +23,8 @@ BEGIN
+@@ -19,6 +25,8 @@ BEGIN
      IDS_DISPLAY_FILTERS1    "Filter Name                     Num Instances    Altitude    Frame\n"
      IDS_DISPLAY_FILTERS2    "Filter Name                     Num Instances   Frame\n"
      IDS_DISPLAY_VOLUMES     "Dos Name                        Volume Name                              FileSystem   Status\n"
@@ -1340,7 +1443,7 @@ index 0ab44306702b03a116daaf9a945db6b5017ebb85..1f438eda52ac37ba5c59ef44fd61029a
  END
  
  STRINGTABLE
-@@ -28,4 +34,12 @@ BEGIN
+@@ -28,4 +36,14 @@ BEGIN
      IDS_ERROR_LOAD      "Failed to load the filter (0x%X)\n"
      IDS_ERROR_UNLOAD    "Failed to unload the filter (0x%X)\n"
      IDS_ERROR_VOLUMES   "Failed to list the volumes (0x%X)\n"
@@ -1352,12 +1455,20 @@ index 0ab44306702b03a116daaf9a945db6b5017ebb85..1f438eda52ac37ba5c59ef44fd61029a
 +    IDS_NO_VOLUMES            "Nessun volume trovato\n"
 +    IDS_NO_INSTANCES          "Nessuna istanza trovata\n"
 +    IDS_INVALID_COMMAND       "Comando o argomenti non validi: %ls\n"
++    IDS_FLTMGR_NOT_LOADED     "Impossibile elencare i filtri perché FltMgr non è caricato\n"
++    IDS_ERROR_LOOKUP          "Impossibile recuperare il messaggio di sistema per 0x%08X (errore 0x%08X)\n"
  END
 diff --git a/base/applications/fltmc/lang/ja-JP.rc b/base/applications/fltmc/lang/ja-JP.rc
-index c486745b3d1d18c933d5f216181c727a817faf24..6735131823d190686ae58387f16b7ddf3e4d656e 100644
+index c486745b3d1d18c933d5f216181c727a817faf24..3f68806538b33a501044ad78aeee983da01f163f 100644
 --- a/base/applications/fltmc/lang/ja-JP.rc
 +++ b/base/applications/fltmc/lang/ja-JP.rc
-@@ -12,6 +12,10 @@ BEGIN
+@@ -1,3 +1,5 @@
++/* Modified by Kundows contributors on 2026-12-21 (GPL, see COPYING). */
++
+ LANGUAGE LANG_JAPANESE, SUBLANG_DEFAULT
+ 
+ STRINGTABLE
+@@ -12,6 +14,10 @@ BEGIN
      IDS_USAGE_UNLOAD    "フィルタードライバーを解放する\n"
      IDS_USAGE_FILTERS   "すべての登録済みフィルターを列挙する\n"
      IDS_USAGE_VOLUMES   "すべてのボリュームを列挙する\n"
@@ -1368,7 +1479,7 @@ index c486745b3d1d18c933d5f216181c727a817faf24..6735131823d190686ae58387f16b7ddf
  END
  
  STRINGTABLE
-@@ -19,6 +23,8 @@ BEGIN
+@@ -19,6 +25,8 @@ BEGIN
      IDS_DISPLAY_FILTERS1    "フィルター名                    インスタンス数  高度    フレーム\n"
      IDS_DISPLAY_FILTERS2    "フィルター名                    インスタンス数  フレーム\n"
      IDS_DISPLAY_VOLUMES     "DOSの名前                       ボリューム名                            ファイルシステム 状態\n"
@@ -1377,7 +1488,7 @@ index c486745b3d1d18c933d5f216181c727a817faf24..6735131823d190686ae58387f16b7ddf
  END
  
  STRINGTABLE
-@@ -28,4 +34,12 @@ BEGIN
+@@ -28,4 +36,14 @@ BEGIN
      IDS_ERROR_LOAD      "フィルターを読み込むのに失敗した (0x%X)\n"
      IDS_ERROR_UNLOAD    "フィルターを解放するのに失敗した (0x%X)\n"
      IDS_ERROR_VOLUMES   "ボリュームを列挙するのに失敗した (0x%X)\n"
@@ -1389,12 +1500,20 @@ index c486745b3d1d18c933d5f216181c727a817faf24..6735131823d190686ae58387f16b7ddf
 +    IDS_NO_VOLUMES            "ボリュームが見つかりません\n"
 +    IDS_NO_INSTANCES          "インスタンスが見つかりません\n"
 +    IDS_INVALID_COMMAND       "コマンドまたは引数が無効です: %ls\n"
++    IDS_FLTMGR_NOT_LOADED     "FltMgr が読み込まれていないため、フィルターを一覧表示できません\n"
++    IDS_ERROR_LOOKUP          "0x%08X のシステム メッセージを取得できませんでした (エラー 0x%08X)\n"
  END
 diff --git a/base/applications/fltmc/lang/pl-PL.rc b/base/applications/fltmc/lang/pl-PL.rc
-index 5e62746aa12c5da84eea8c946275ca9381e0db6d..944d6c22ebbcab83a42641e1ba3536b406224313 100644
+index 5e62746aa12c5da84eea8c946275ca9381e0db6d..e67535833158b34aef5f4649dd4517fdf920df8c 100644
 --- a/base/applications/fltmc/lang/pl-PL.rc
 +++ b/base/applications/fltmc/lang/pl-PL.rc
-@@ -12,6 +12,10 @@ BEGIN
+@@ -1,3 +1,5 @@
++/* Modified by Kundows contributors on 2026-12-21 (GPL, see COPYING). */
++
+ LANGUAGE LANG_POLISH, SUBLANG_DEFAULT
+ 
+ STRINGTABLE
+@@ -12,6 +14,10 @@ BEGIN
      IDS_USAGE_UNLOAD    "Zwalnia sterownik filtru\n"
      IDS_USAGE_FILTERS   "Wyświetla listę zarejestrowanych filtrów\n"
      IDS_USAGE_VOLUMES   "Wyświetla listę wszystkich woluminów\n"
@@ -1405,7 +1524,7 @@ index 5e62746aa12c5da84eea8c946275ca9381e0db6d..944d6c22ebbcab83a42641e1ba3536b4
  END
  
  STRINGTABLE
-@@ -19,6 +23,8 @@ BEGIN
+@@ -19,6 +25,8 @@ BEGIN
      IDS_DISPLAY_FILTERS1    "Nazwa filtru                    Liczba wystąpień    Wysokość    Ramka\n"
      IDS_DISPLAY_FILTERS2    "Nazwa filtru                    Liczba wystąpień   Ramka\n"
      IDS_DISPLAY_VOLUMES     "Nazwa systemu DOS               Nazwa woluminu                           System plików   Stan\n"
@@ -1414,7 +1533,7 @@ index 5e62746aa12c5da84eea8c946275ca9381e0db6d..944d6c22ebbcab83a42641e1ba3536b4
  END
  
  STRINGTABLE
-@@ -28,4 +34,12 @@ BEGIN
+@@ -28,4 +36,14 @@ BEGIN
      IDS_ERROR_LOAD      "Nie udało się załadować filtru (0x%X)\n"
      IDS_ERROR_UNLOAD    "Nie udało się zwolnić filtru (0x%X)\n"
      IDS_ERROR_VOLUMES   "Nie udało się wyświetlić listy woluminów (0x%X)\n"
@@ -1426,12 +1545,22 @@ index 5e62746aa12c5da84eea8c946275ca9381e0db6d..944d6c22ebbcab83a42641e1ba3536b4
 +    IDS_NO_VOLUMES            "Nie znaleziono woluminów\n"
 +    IDS_NO_INSTANCES          "Nie znaleziono wystąpień\n"
 +    IDS_INVALID_COMMAND       "Nieprawidłowe polecenie lub argumenty: %ls\n"
++    IDS_FLTMGR_NOT_LOADED     "Nie można wyświetlić listy filtrów, ponieważ sterownik FltMgr nie jest załadowany\n"
++    IDS_ERROR_LOOKUP          "Nie można pobrać komunikatu systemowego dla kodu 0x%08X (błąd 0x%08X)\n"
  END
 diff --git a/base/applications/fltmc/lang/ro-RO.rc b/base/applications/fltmc/lang/ro-RO.rc
-index 7f61aba24615c3ef66af1a59f00fc18dc982e03d..0e4d20af052776803629037373502e846d39bd3b 100644
+index 7f61aba24615c3ef66af1a59f00fc18dc982e03d..65a12e26d4b11a0c60ef57d1598ef11ab7896f33 100644
 --- a/base/applications/fltmc/lang/ro-RO.rc
 +++ b/base/applications/fltmc/lang/ro-RO.rc
-@@ -20,6 +20,10 @@ BEGIN
+@@ -4,6 +4,7 @@
+  * PURPOSE:     Romanian resource file
+  * TRANSLATORS: Copyright 2011-2019 Ștefan Fulea <stefan.fulea@mail.com>
+  *              Copyright 2023-2024 Andrei Miloiu <miloiuandrei@gmail.com>
++ * MODIFIED:    2026-12-21 (Kundows) - Filter list errors.
+  */
+ 
+ LANGUAGE LANG_ROMANIAN, SUBLANG_NEUTRAL
+@@ -20,6 +21,10 @@ BEGIN
      IDS_USAGE_UNLOAD    "Descarcă un driver de tip filtru\n"
      IDS_USAGE_FILTERS   "Afișează toate filtrele înregistrate\n"
      IDS_USAGE_VOLUMES   "Afișează toate volumele\n"
@@ -1442,7 +1571,7 @@ index 7f61aba24615c3ef66af1a59f00fc18dc982e03d..0e4d20af052776803629037373502e84
  END
  
  STRINGTABLE
-@@ -27,6 +31,8 @@ BEGIN
+@@ -27,6 +32,8 @@ BEGIN
      IDS_DISPLAY_FILTERS1    "Nume de filtru                  Num Instanțe     Altitudine  Cadru\n"
      IDS_DISPLAY_FILTERS2    "Nume de filtru                  Num Instanțe    Cadru\n"
      IDS_DISPLAY_VOLUMES     "Nume DOS                        Nume de volum                            Sist.fișr.   Stare\n"
@@ -1451,7 +1580,7 @@ index 7f61aba24615c3ef66af1a59f00fc18dc982e03d..0e4d20af052776803629037373502e84
  END
  
  STRINGTABLE
-@@ -36,4 +42,12 @@ BEGIN
+@@ -36,4 +43,14 @@ BEGIN
      IDS_ERROR_LOAD      "Nu s-a putut încărca filtrul (0x%X)\n"
      IDS_ERROR_UNLOAD    "Nu s-a putut descărca filtrul (0x%X)\n"
      IDS_ERROR_VOLUMES   "Nu s-au putut afișa volumele (0x%X)\n"
@@ -1463,12 +1592,20 @@ index 7f61aba24615c3ef66af1a59f00fc18dc982e03d..0e4d20af052776803629037373502e84
 +    IDS_NO_VOLUMES            "Nu s-au găsit volume\n"
 +    IDS_NO_INSTANCES          "Nu s-au găsit instanțe\n"
 +    IDS_INVALID_COMMAND       "Comandă sau argumente nevalide: %ls\n"
++    IDS_FLTMGR_NOT_LOADED     "Nu se pot lista filtrele deoarece FltMgr nu este încărcat\n"
++    IDS_ERROR_LOOKUP          "Nu s-a putut obține mesajul de sistem pentru codul 0x%08X (eroare 0x%08X)\n"
  END
 diff --git a/base/applications/fltmc/lang/ru-RU.rc b/base/applications/fltmc/lang/ru-RU.rc
-index 791e2108273204920f0aa7cd33ff2be183bfa24e..298f632a453359c9c5a6aadbddb32ee765329eb9 100644
+index 791e2108273204920f0aa7cd33ff2be183bfa24e..001c50089df628d513b14c73807b1d2e639c49dd 100644
 --- a/base/applications/fltmc/lang/ru-RU.rc
 +++ b/base/applications/fltmc/lang/ru-RU.rc
-@@ -12,6 +12,10 @@ BEGIN
+@@ -1,3 +1,5 @@
++/* Modified by Kundows contributors on 2026-12-21 (GPL, see COPYING). */
++
+ LANGUAGE LANG_RUSSIAN, SUBLANG_DEFAULT
+ 
+ STRINGTABLE
+@@ -12,6 +14,10 @@ BEGIN
      IDS_USAGE_UNLOAD    "Выгружает драйвер фильтра\n"
      IDS_USAGE_FILTERS   "Выводит список всех зарегистрированных фильтров\n"
      IDS_USAGE_VOLUMES   "Выводит список всех томов\n"
@@ -1479,7 +1616,7 @@ index 791e2108273204920f0aa7cd33ff2be183bfa24e..298f632a453359c9c5a6aadbddb32ee7
  END
  
  STRINGTABLE
-@@ -19,6 +23,8 @@ BEGIN
+@@ -19,6 +25,8 @@ BEGIN
      IDS_DISPLAY_FILTERS1    "Filter Name                     Num Instances    Altitude    Frame\n"
      IDS_DISPLAY_FILTERS2    "Filter Name                     Num Instances   Frame\n"
      IDS_DISPLAY_VOLUMES     "Dos Name                        Volume Name                              FileSystem   Status\n"
@@ -1488,7 +1625,7 @@ index 791e2108273204920f0aa7cd33ff2be183bfa24e..298f632a453359c9c5a6aadbddb32ee7
  END
  
  STRINGTABLE
-@@ -28,4 +34,12 @@ BEGIN
+@@ -28,4 +36,14 @@ BEGIN
      IDS_ERROR_LOAD      "Не удалось загрузить фильтр (0x%X)\n"
      IDS_ERROR_UNLOAD    "Не удалось выгрузить фильтр (0x%X)\n"
      IDS_ERROR_VOLUMES   "Не удалось получить список томов (0x%X)\n"
@@ -1500,12 +1637,20 @@ index 791e2108273204920f0aa7cd33ff2be183bfa24e..298f632a453359c9c5a6aadbddb32ee7
 +    IDS_NO_VOLUMES            "Тома не найдены\n"
 +    IDS_NO_INSTANCES          "Экземпляры не найдены\n"
 +    IDS_INVALID_COMMAND       "Неверная команда или аргументы: %ls\n"
++    IDS_FLTMGR_NOT_LOADED     "Невозможно вывести список фильтров: драйвер FltMgr не загружен\n"
++    IDS_ERROR_LOOKUP          "Не удалось получить системное сообщение для кода 0x%08X (ошибка 0x%08X)\n"
  END
 diff --git a/base/applications/fltmc/lang/sq-AL.rc b/base/applications/fltmc/lang/sq-AL.rc
-index 741c5cd3c7ade8ca85633432662e90b330d98cb0..cd7abc73ae7a7d418f6725d2d2892499cf9fdf7a 100644
+index 741c5cd3c7ade8ca85633432662e90b330d98cb0..2b9fb5752dc59ca7667072790b9fb1b6c43ed25a 100644
 --- a/base/applications/fltmc/lang/sq-AL.rc
 +++ b/base/applications/fltmc/lang/sq-AL.rc
-@@ -12,6 +12,10 @@ BEGIN
+@@ -1,3 +1,5 @@
++/* Modified by Kundows contributors on 2026-12-21 (GPL, see COPYING). */
++
+ LANGUAGE LANG_ALBANIAN, SUBLANG_NEUTRAL
+ 
+ STRINGTABLE
+@@ -12,6 +14,10 @@ BEGIN
      IDS_USAGE_UNLOAD    "Unloads a filter driver\n"
      IDS_USAGE_FILTERS   "Lists all registered filters\n"
      IDS_USAGE_VOLUMES   "Lists all volumes\n"
@@ -1516,7 +1661,7 @@ index 741c5cd3c7ade8ca85633432662e90b330d98cb0..cd7abc73ae7a7d418f6725d2d2892499
  END
  
  STRINGTABLE
-@@ -19,6 +23,8 @@ BEGIN
+@@ -19,6 +25,8 @@ BEGIN
      IDS_DISPLAY_FILTERS1    "Filter Name                     Num Instances    Altitude    Frame\n"
      IDS_DISPLAY_FILTERS2    "Filter Name                     Num Instances   Frame\n"
      IDS_DISPLAY_VOLUMES     "Dos Name                        Volume Name                              FileSystem   Status\n"
@@ -1525,7 +1670,7 @@ index 741c5cd3c7ade8ca85633432662e90b330d98cb0..cd7abc73ae7a7d418f6725d2d2892499
  END
  
  STRINGTABLE
-@@ -28,4 +34,12 @@ BEGIN
+@@ -28,4 +36,14 @@ BEGIN
      IDS_ERROR_LOAD      "Failed to load the filter (0x%X)\n"
      IDS_ERROR_UNLOAD    "Failed to unload the filter (0x%X)\n"
      IDS_ERROR_VOLUMES   "Failed to list the volumes (0x%X)\n"
@@ -1537,12 +1682,20 @@ index 741c5cd3c7ade8ca85633432662e90b330d98cb0..cd7abc73ae7a7d418f6725d2d2892499
 +    IDS_NO_VOLUMES            "Nuk u gjetën vëllime\n"
 +    IDS_NO_INSTANCES          "Nuk u gjetën instanca\n"
 +    IDS_INVALID_COMMAND       "Komandë ose argumente të pavlefshme: %ls\n"
++    IDS_FLTMGR_NOT_LOADED     "Filtrat nuk mund të listohen sepse FltMgr nuk është ngarkuar\n"
++    IDS_ERROR_LOOKUP          "Nuk mund të merret mesazhi i sistemit për kodin 0x%08X (gabimi 0x%08X)\n"
  END
 diff --git a/base/applications/fltmc/lang/sv-SE.rc b/base/applications/fltmc/lang/sv-SE.rc
-index ceec7d4d9d8aca497ab5d98edbbd58ac799d8247..3134b0221a4523d74f12f845043d6e3a07178a75 100644
+index ceec7d4d9d8aca497ab5d98edbbd58ac799d8247..01d957a7187c7afad4f81acfa5a804e08683065a 100644
 --- a/base/applications/fltmc/lang/sv-SE.rc
 +++ b/base/applications/fltmc/lang/sv-SE.rc
-@@ -12,6 +12,10 @@ BEGIN
+@@ -1,3 +1,5 @@
++/* Modified by Kundows contributors on 2026-12-21 (GPL, see COPYING). */
++
+ LANGUAGE LANG_SWEDISH, SUBLANG_NEUTRAL
+ 
+ STRINGTABLE
+@@ -12,6 +14,10 @@ BEGIN
      IDS_USAGE_UNLOAD    "Unloads a filter driver\n"
      IDS_USAGE_FILTERS   "Lists all registered filters\n"
      IDS_USAGE_VOLUMES   "Lists all volumes\n"
@@ -1553,7 +1706,7 @@ index ceec7d4d9d8aca497ab5d98edbbd58ac799d8247..3134b0221a4523d74f12f845043d6e3a
  END
  
  STRINGTABLE
-@@ -19,6 +23,8 @@ BEGIN
+@@ -19,6 +25,8 @@ BEGIN
      IDS_DISPLAY_FILTERS1    "Filter Name                     Num Instances    Altitude    Frame\n"
      IDS_DISPLAY_FILTERS2    "Filter Name                     Num Instances   Frame\n"
      IDS_DISPLAY_VOLUMES     "Dos Name                        Volume Name                              FileSystem   Status\n"
@@ -1562,7 +1715,7 @@ index ceec7d4d9d8aca497ab5d98edbbd58ac799d8247..3134b0221a4523d74f12f845043d6e3a
  END
  
  STRINGTABLE
-@@ -28,4 +34,12 @@ BEGIN
+@@ -28,4 +36,14 @@ BEGIN
      IDS_ERROR_LOAD      "Failed to load the filter (0x%X)\n"
      IDS_ERROR_UNLOAD    "Failed to unload the filter (0x%X)\n"
      IDS_ERROR_VOLUMES   "Failed to list the volumes (0x%X)\n"
@@ -1574,12 +1727,20 @@ index ceec7d4d9d8aca497ab5d98edbbd58ac799d8247..3134b0221a4523d74f12f845043d6e3a
 +    IDS_NO_VOLUMES            "Inga volymer hittades\n"
 +    IDS_NO_INSTANCES          "Inga instanser hittades\n"
 +    IDS_INVALID_COMMAND       "Ogiltigt kommando eller ogiltiga argument: %ls\n"
++    IDS_FLTMGR_NOT_LOADED     "Det går inte att lista filtren eftersom FltMgr inte är inläst\n"
++    IDS_ERROR_LOOKUP          "Det gick inte att hämta systemmeddelandet för 0x%08X (fel 0x%08X)\n"
  END
 diff --git a/base/applications/fltmc/lang/tr-TR.rc b/base/applications/fltmc/lang/tr-TR.rc
-index 3cd67110195bc9a13d47b4754b4c472ff199c465..971566f0870190635e20ea37146eeec6b02f2141 100644
+index 3cd67110195bc9a13d47b4754b4c472ff199c465..cb6a8776998becab939c9e60478b64f2d5009bb5 100644
 --- a/base/applications/fltmc/lang/tr-TR.rc
 +++ b/base/applications/fltmc/lang/tr-TR.rc
-@@ -14,6 +14,10 @@ BEGIN
+@@ -1,4 +1,5 @@
+ /* TRANSLATOR: 2016 Erdem Ersoy (eersoy93) (erdemersoy [at] erdemersoy [dot] net) */
++/* Modified by Kundows contributors on 2026-12-21 (GPL, see COPYING). */
+ 
+ LANGUAGE LANG_TURKISH, SUBLANG_DEFAULT
+ 
+@@ -14,6 +15,10 @@ BEGIN
      IDS_USAGE_UNLOAD    "Bir süzgeç sürücüsünü kaldırır\n"
      IDS_USAGE_FILTERS   "Kayıtlı tüm süzgeçleri listeler\n"
      IDS_USAGE_VOLUMES   "Bütün alanları listeler\n"
@@ -1590,7 +1751,7 @@ index 3cd67110195bc9a13d47b4754b4c472ff199c465..971566f0870190635e20ea37146eeec6
  END
  
  STRINGTABLE
-@@ -21,6 +25,8 @@ BEGIN
+@@ -21,6 +26,8 @@ BEGIN
      IDS_DISPLAY_FILTERS1    "Süzgeç Adı                      Örnek Sayısı     Yükseklik    Kare\n"
      IDS_DISPLAY_FILTERS2    "Süzgeç Adı                      Örnek Sayısı       Kare\n"
      IDS_DISPLAY_VOLUMES     "Dos Adı                         Bölüm Adı                              Dosya Sistemi   Durum\n"
@@ -1599,7 +1760,7 @@ index 3cd67110195bc9a13d47b4754b4c472ff199c465..971566f0870190635e20ea37146eeec6
  END
  
  STRINGTABLE
-@@ -30,4 +36,12 @@ BEGIN
+@@ -30,4 +37,14 @@ BEGIN
      IDS_ERROR_LOAD      "Süzgeçleri yükleme başarısız (0x%X)\n"
      IDS_ERROR_UNLOAD    "Süzgeçleri kaldırma başarısız (0x%X)\n"
      IDS_ERROR_VOLUMES   "Bölümler listelenemedi (0x%X)\n"
@@ -1611,12 +1772,20 @@ index 3cd67110195bc9a13d47b4754b4c472ff199c465..971566f0870190635e20ea37146eeec6
 +    IDS_NO_VOLUMES            "Birim bulunamadı\n"
 +    IDS_NO_INSTANCES          "Örnek bulunamadı\n"
 +    IDS_INVALID_COMMAND       "Geçersiz komut veya bağımsız değişkenler: %ls\n"
++    IDS_FLTMGR_NOT_LOADED     "FltMgr yüklü olmadığından süzgeçler listelenemiyor\n"
++    IDS_ERROR_LOOKUP          "0x%08X için sistem iletisi alınamadı (hata 0x%08X)\n"
  END
 diff --git a/base/applications/fltmc/lang/uk-UA.rc b/base/applications/fltmc/lang/uk-UA.rc
-index b0c270a5b93f1cd9354452a212377a8dc4a2261a..e924555c3f343cc71e7ae2dd55ad07f43f29213f 100644
+index b0c270a5b93f1cd9354452a212377a8dc4a2261a..14c5178df5c8b24387730758125e266a97253b1f 100644
 --- a/base/applications/fltmc/lang/uk-UA.rc
 +++ b/base/applications/fltmc/lang/uk-UA.rc
-@@ -12,6 +12,10 @@ BEGIN
+@@ -1,3 +1,5 @@
++/* Modified by Kundows contributors on 2026-12-21 (GPL, see COPYING). */
++
+ LANGUAGE LANG_UKRAINIAN, SUBLANG_DEFAULT
+ 
+ STRINGTABLE
+@@ -12,6 +14,10 @@ BEGIN
      IDS_USAGE_UNLOAD    "Unloads a filter driver\n"
      IDS_USAGE_FILTERS   "Lists all registered filters\n"
      IDS_USAGE_VOLUMES   "Lists all volumes\n"
@@ -1627,7 +1796,7 @@ index b0c270a5b93f1cd9354452a212377a8dc4a2261a..e924555c3f343cc71e7ae2dd55ad07f4
  END
  
  STRINGTABLE
-@@ -19,6 +23,8 @@ BEGIN
+@@ -19,6 +25,8 @@ BEGIN
      IDS_DISPLAY_FILTERS1    "Filter Name                     Num Instances    Altitude    Frame\n"
      IDS_DISPLAY_FILTERS2    "Filter Name                     Num Instances   Frame\n"
      IDS_DISPLAY_VOLUMES     "Dos Name                        Volume Name                              FileSystem   Status\n"
@@ -1636,7 +1805,7 @@ index b0c270a5b93f1cd9354452a212377a8dc4a2261a..e924555c3f343cc71e7ae2dd55ad07f4
  END
  
  STRINGTABLE
-@@ -28,4 +34,12 @@ BEGIN
+@@ -28,4 +36,14 @@ BEGIN
      IDS_ERROR_LOAD      "Failed to load the filter (0x%X)\n"
      IDS_ERROR_UNLOAD    "Failed to unload the filter (0x%X)\n"
      IDS_ERROR_VOLUMES   "Failed to list the volumes (0x%X)\n"
@@ -1648,12 +1817,22 @@ index b0c270a5b93f1cd9354452a212377a8dc4a2261a..e924555c3f343cc71e7ae2dd55ad07f4
 +    IDS_NO_VOLUMES            "Томи не знайдено\n"
 +    IDS_NO_INSTANCES          "Екземпляри не знайдено\n"
 +    IDS_INVALID_COMMAND       "Неприпустима команда або аргументи: %ls\n"
++    IDS_FLTMGR_NOT_LOADED     "Не вдалося вивести список фільтрів: драйвер FltMgr не завантажено\n"
++    IDS_ERROR_LOOKUP          "Не вдалося отримати системне повідомлення для коду 0x%08X (помилка 0x%08X)\n"
  END
 diff --git a/base/applications/fltmc/lang/zh-CN.rc b/base/applications/fltmc/lang/zh-CN.rc
-index b3ddb69c9c4b926aec4d81c3e321472256969044..2a42122a710129b3ca9432d92b3a124835c543b7 100644
+index b3ddb69c9c4b926aec4d81c3e321472256969044..4a9b2d4a3bb2e5a4497e94dc8b5244a9bd2e25ff 100644
 --- a/base/applications/fltmc/lang/zh-CN.rc
 +++ b/base/applications/fltmc/lang/zh-CN.rc
-@@ -22,6 +22,10 @@ BEGIN
+@@ -4,6 +4,7 @@
+  * PURPOSE:     Chinese (Simplified) resource file
+  * TRANSLATORS: Copyright 2018 Li Keqing <forucial@icloud.com>
+  *              Copyright 2021 Wu Haotian <rigoligo03@gmail.com>
++ * MODIFIED:    2026-12-21 (Kundows) - Filter list errors.
+  */
+ 
+ /* Improved by Wu Haotian <rigoligo03@gmail.com> */
+@@ -22,6 +23,10 @@ BEGIN
      IDS_USAGE_UNLOAD    "卸载一个过滤驱动\n"
      IDS_USAGE_FILTERS   "显示已在系统中注册的过滤驱动列表\n"
      IDS_USAGE_VOLUMES   "列出所有的卷\n"
@@ -1664,7 +1843,7 @@ index b3ddb69c9c4b926aec4d81c3e321472256969044..2a42122a710129b3ca9432d92b3a1248
  END
  
  STRINGTABLE
-@@ -29,6 +33,8 @@ BEGIN
+@@ -29,6 +34,8 @@ BEGIN
      IDS_DISPLAY_FILTERS1    "过滤驱动名称                   数目 实例         权值        帧\n"
      IDS_DISPLAY_FILTERS2    "过滤驱动名称                   数目 实例        帧\n"
      IDS_DISPLAY_VOLUMES     "Dos 名称                        卷名称                                   文件系统     状态\n"
@@ -1673,7 +1852,7 @@ index b3ddb69c9c4b926aec4d81c3e321472256969044..2a42122a710129b3ca9432d92b3a1248
  END
  
  STRINGTABLE
-@@ -38,4 +44,12 @@ BEGIN
+@@ -38,4 +45,14 @@ BEGIN
      IDS_ERROR_LOAD      "无法加载过滤驱动（0x%X）\n"
      IDS_ERROR_UNLOAD    "无法卸载过滤驱动（0x%X）\n"
      IDS_ERROR_VOLUMES   "无法列出卷（0x%X）\n"
@@ -1685,12 +1864,20 @@ index b3ddb69c9c4b926aec4d81c3e321472256969044..2a42122a710129b3ca9432d92b3a1248
 +    IDS_NO_VOLUMES            "未找到卷\n"
 +    IDS_NO_INSTANCES          "未找到实例\n"
 +    IDS_INVALID_COMMAND       "命令或参数无效: %ls\n"
++    IDS_FLTMGR_NOT_LOADED     "FltMgr 未加载，无法列出过滤驱动\n"
++    IDS_ERROR_LOOKUP          "无法获取 0x%08X 的系统消息（查询错误 0x%08X）\n"
  END
 diff --git a/base/applications/fltmc/lang/zh-TW.rc b/base/applications/fltmc/lang/zh-TW.rc
-index a00d7a7cdc70e804411b11cc3ec90f4032a9642f..7884b2fee160a25cf55f39f322216dd1865fc692 100644
+index a00d7a7cdc70e804411b11cc3ec90f4032a9642f..8ca6f385cf009134529ae51924971c19bd44978e 100644
 --- a/base/applications/fltmc/lang/zh-TW.rc
 +++ b/base/applications/fltmc/lang/zh-TW.rc
-@@ -14,6 +14,10 @@ BEGIN
+@@ -1,4 +1,5 @@
+ /* Chinese Traditional translation by Chan Chilung (eason066@gmail.com) 2020 */
++/* Modified by Kundows contributors on 2026-12-21 (GPL, see COPYING). */
+ 
+ LANGUAGE LANG_CHINESE, SUBLANG_CHINESE_TRADITIONAL
+ 
+@@ -14,6 +15,10 @@ BEGIN
      IDS_USAGE_UNLOAD    "卸載一個篩選器驅動程式\n"
      IDS_USAGE_FILTERS   "列出所有在系統登錄的篩選器驅動程式\n"
      IDS_USAGE_VOLUMES   "列出所有磁碟區\n"
@@ -1701,7 +1888,7 @@ index a00d7a7cdc70e804411b11cc3ec90f4032a9642f..7884b2fee160a25cf55f39f322216dd1
  END
  
  STRINGTABLE
-@@ -21,6 +25,8 @@ BEGIN
+@@ -21,6 +26,8 @@ BEGIN
      IDS_DISPLAY_FILTERS1    "篩選器名稱                      數量 實例        高度        框架\n"
      IDS_DISPLAY_FILTERS2    "篩選器名稱                      數量 實例       框架\n"
      IDS_DISPLAY_VOLUMES     "DOS 名稱                        磁碟區名稱                               檔案系統     狀態\n"
@@ -1710,7 +1897,7 @@ index a00d7a7cdc70e804411b11cc3ec90f4032a9642f..7884b2fee160a25cf55f39f322216dd1
  END
  
  STRINGTABLE
-@@ -30,4 +36,12 @@ BEGIN
+@@ -30,4 +37,14 @@ BEGIN
      IDS_ERROR_LOAD      "無法載入篩選器驅動程式 (0x%X)\n"
      IDS_ERROR_UNLOAD    "無法卸載篩選器驅動程式 (0x%X)\n"
      IDS_ERROR_VOLUMES   "無法列出磁碟區 (0x%X)\n"
@@ -1722,12 +1909,20 @@ index a00d7a7cdc70e804411b11cc3ec90f4032a9642f..7884b2fee160a25cf55f39f322216dd1
 +    IDS_NO_VOLUMES            "找不到磁碟區\n"
 +    IDS_NO_INSTANCES          "找不到執行個體\n"
 +    IDS_INVALID_COMMAND       "命令或引數無效: %ls\n"
++    IDS_FLTMGR_NOT_LOADED     "FltMgr 尚未載入，無法列出篩選器\n"
++    IDS_ERROR_LOOKUP          "無法取得 0x%08X 的系統訊息（查詢錯誤 0x%08X）\n"
  END
 diff --git a/base/applications/fltmc/resource.h b/base/applications/fltmc/resource.h
-index b3a0543b806db5550467b94413e36f548f168037..7195dbec6a6c3c4e821ba89c9f7b8191a26b66c3 100644
+index b3a0543b806db5550467b94413e36f548f168037..8638af89c1a83044e0cd48f3500d312e9d16a7de 100644
 --- a/base/applications/fltmc/resource.h
 +++ b/base/applications/fltmc/resource.h
-@@ -5,13 +5,27 @@
+@@ -1,3 +1,5 @@
++/* Modified by Kundows contributors on 2026-12-21 (GPL, see COPYING). */
++
+ #pragma once
+ 
+ #define IDS_USAGE                   0
+@@ -5,13 +7,29 @@
  #define IDS_USAGE_UNLOAD            2
  #define IDS_USAGE_FILTERS           3
  #define IDS_USAGE_VOLUMES           4
@@ -1755,6 +1950,8 @@ index b3a0543b806db5550467b94413e36f548f168037..7195dbec6a6c3c4e821ba89c9f7b8191
 +#define IDS_NO_VOLUMES              30
 +#define IDS_NO_INSTANCES            31
 +#define IDS_INVALID_COMMAND         32
++#define IDS_FLTMGR_NOT_LOADED       33
++#define IDS_ERROR_LOOKUP            34
 diff --git a/base/system/services/driver.c b/base/system/services/driver.c
 index cc4fe24b781d7476f2e9dfac00b7dbd19a08fa21..caf37b473536cbe54f8bd5cb63290b15eb88ddf8 100644
 --- a/base/system/services/driver.c
@@ -3146,10 +3343,10 @@ index 513c1d2652b8a554ee399f272e50b06c04ef4626..c22d96e442360ab0297f285b2192406b
      //  If this request is not a "top-level" irp, just complete it.
 diff --git a/drivers/filters/fltmgr/Aggregate.c b/drivers/filters/fltmgr/Aggregate.c
 new file mode 100644
-index 0000000000000000000000000000000000000000..5efbc5c96c165caa6a7aefb87e0766ecfef5c576
+index 0000000000000000000000000000000000000000..ff7dd0b7bcfe47149716b94468e8abb3e197303a
 --- /dev/null
 +++ b/drivers/filters/fltmgr/Aggregate.c
-@@ -0,0 +1,145 @@
+@@ -0,0 +1,320 @@
 +/*
 + * Indexed WS03 SP1 filter records for a single Filter Manager frame.
 + *
@@ -3177,53 +3374,204 @@ index 0000000000000000000000000000000000000000..5efbc5c96c165caa6a7aefb87e0766ec
 +#include "fltmgr.h"
 +#include "fltmgrint.h"
 +
++/* Legacy Standard reports literal group altitudes, independent of load order.
++ * FSFilter Infrastructure has no mapping. */
++static const struct
++{
++    UNICODE_STRING Group;
++    UNICODE_STRING Altitude;
++} FltpLegacyGroups[] =
++{
++    { RTL_CONSTANT_STRING(L"FSFilter System"),                    RTL_CONSTANT_STRING(L"29998.99") },
++    { RTL_CONSTANT_STRING(L"FSFilter Bottom"),                    RTL_CONSTANT_STRING(L"49998.99") },
++    { RTL_CONSTANT_STRING(L"FSFilter Copy Protection"),           RTL_CONSTANT_STRING(L"69998.99") },
++    { RTL_CONSTANT_STRING(L"FSFilter Security Enhancer"),         RTL_CONSTANT_STRING(L"89998.99") },
++    { RTL_CONSTANT_STRING(L"FSFilter Open File"),                 RTL_CONSTANT_STRING(L"109998.99") },
++    { RTL_CONSTANT_STRING(L"FSFilter Physical Quota Management"), RTL_CONSTANT_STRING(L"129998.99") },
++    { RTL_CONSTANT_STRING(L"FSFilter Virtualization"),            RTL_CONSTANT_STRING(L"139998.99") },
++    { RTL_CONSTANT_STRING(L"FSFilter Encryption"),                RTL_CONSTANT_STRING(L"149998.99") },
++    { RTL_CONSTANT_STRING(L"FSFilter Compression"),               RTL_CONSTANT_STRING(L"169998.99") },
++    { RTL_CONSTANT_STRING(L"FSFilter Imaging"),                   RTL_CONSTANT_STRING(L"174998.99") },
++    { RTL_CONSTANT_STRING(L"FSFilter HSM"),                       RTL_CONSTANT_STRING(L"189998.99") },
++    { RTL_CONSTANT_STRING(L"FSFilter Cluster File System"),       RTL_CONSTANT_STRING(L"209998.99") },
++    { RTL_CONSTANT_STRING(L"FSFilter System Recovery"),           RTL_CONSTANT_STRING(L"229998.99") },
++    { RTL_CONSTANT_STRING(L"FSFilter Quota Management"),          RTL_CONSTANT_STRING(L"249998.99") },
++    { RTL_CONSTANT_STRING(L"FSFilter Content Screener"),          RTL_CONSTANT_STRING(L"269998.99") },
++    { RTL_CONSTANT_STRING(L"FSFilter Continuous Backup"),         RTL_CONSTANT_STRING(L"289998.99") },
++    { RTL_CONSTANT_STRING(L"FSFilter Replication"),               RTL_CONSTANT_STRING(L"309998.99") },
++    { RTL_CONSTANT_STRING(L"FSFilter Anti-Virus"),                RTL_CONSTANT_STRING(L"329998.99") },
++    { RTL_CONSTANT_STRING(L"FSFilter Undelete"),                  RTL_CONSTANT_STRING(L"349998.99") },
++    { RTL_CONSTANT_STRING(L"FSFilter Activity Monitor"),          RTL_CONSTANT_STRING(L"389998.99") },
++    { RTL_CONSTANT_STRING(L"FSFilter Top"),                       RTL_CONSTANT_STRING(L"409998.99") },
++    { RTL_CONSTANT_STRING(L"Filter"),                             RTL_CONSTANT_STRING(L"429998.99") }
++};
++
++/* Only a complete match replaces the caller's empty altitude with static data. */
++_IRQL_requires_max_(PASSIVE_LEVEL)
++CODE_SEG("PAGE")
++static DECLSPEC_NOINLINE VOID
++FltpReadLegacyAltitude(_In_ PCUNICODE_STRING Service, _Inout_ PUNICODE_STRING Altitude)
++{
++    static const WCHAR Services[] = L"\\Registry\\Machine\\System\\CurrentControlSet\\Services\\";
++    const ULONG Header = FIELD_OFFSET(KEY_VALUE_PARTIAL_INFORMATION, Data);
++    UNICODE_STRING ValueName = RTL_CONSTANT_STRING(L"Group");
++    UNICODE_STRING Path, Group;
++    OBJECT_ATTRIBUTES Attributes;
++    union
++    {
++        WCHAR Path[RTL_NUMBER_OF(Services) + FILTER_NAME_MAX_CHARS];
++        UCHAR Query[0x140];
++        KEY_VALUE_PARTIAL_INFORMATION Value;
++    } Storage;
++    ULONG Returned = 0, i;
++    HANDLE Key;
++    NTSTATUS Status;
++
++    PAGED_CODE();
++    /* A service is one counted key component. ReactOS built-in drivers can
++     * have an object path here instead of a service name. */
++    if (!FltpValidFilterQueryString(Service) || !Service->Length ||
++        Service->Length > FILTER_NAME_MAX_BYTES)
++        return;
++    for (i = 0; i < Service->Length / sizeof(WCHAR); ++i)
++        if (!Service->Buffer[i] || Service->Buffer[i] == L'\\')
++            return;
++
++    RtlInitEmptyUnicodeString(&Path, Storage.Path, sizeof(Storage.Path));
++    if (!NT_SUCCESS(RtlAppendUnicodeToString(&Path, Services)) ||
++        !NT_SUCCESS(RtlAppendUnicodeStringToString(&Path, Service)))
++        return;
++    InitializeObjectAttributes(&Attributes, &Path, OBJ_KERNEL_HANDLE | OBJ_CASE_INSENSITIVE,
++                               NULL, NULL);
++
++    /* Normal APC disable makes same-thread registry callbacks fail the
++     * caller's entry check, including callbacks during close. */
++    KeEnterCriticalRegion();
++    Status = ZwOpenKey(&Key, KEY_QUERY_VALUE, &Attributes);
++    if (NT_SUCCESS(Status))
++    {
++        NTSTATUS CloseStatus;
++
++        /* The open consumed the path. Reuse its stack space for one aligned query. */
++        Status = ZwQueryValueKey(Key, &ValueName, KeyValuePartialInformation,
++                                 Storage.Query, sizeof(Storage.Query), &Returned);
++        CloseStatus = ZwClose(Key);
++        if (!NT_SUCCESS(CloseStatus))
++            Status = CloseStatus;
++    }
++    KeLeaveCriticalRegion();
++
++    if (!NT_SUCCESS(Status) || Returned < Header || Returned > sizeof(Storage.Query) ||
++        Storage.Value.Type != REG_SZ || Storage.Value.DataLength != Returned - Header ||
++        Storage.Value.DataLength < 2 * sizeof(WCHAR) || Storage.Value.DataLength % sizeof(WCHAR))
++        return;
++    Group.Buffer = (PWCHAR)Storage.Value.Data;
++    Group.MaximumLength = (USHORT)Storage.Value.DataLength;
++    Group.Length = (USHORT)(Group.MaximumLength - sizeof(WCHAR));
++    if (Group.Buffer[Group.Length / sizeof(WCHAR)] != UNICODE_NULL)
++        return;
++    for (i = 0; i < Group.Length / sizeof(WCHAR); ++i)
++        if (!Group.Buffer[i])
++            return;
++
++    for (i = 0; i < RTL_NUMBER_OF(FltpLegacyGroups); ++i)
++    {
++        if (RtlEqualUnicodeString(&Group, &FltpLegacyGroups[i].Group, TRUE))
++        {
++            *Altitude = FltpLegacyGroups[i].Altitude;
++            return;
++        }
++    }
++}
++
 +static NTSTATUS
-+FltpWriteLegacyBasic(_In_ PDRIVER_OBJECT Driver,
-+                     _Out_writes_bytes_to_opt_(Size, *Bytes) PVOID Buffer,
-+                     _In_ ULONG Size,
-+                     _Out_ PULONG Bytes)
++FltpWriteLegacyRow(_In_ PDRIVER_OBJECT Driver,
++                   _In_ FILTER_INFORMATION_CLASS InformationClass,
++                   _Out_writes_bytes_to_opt_(Size, *Bytes) PVOID Buffer,
++                   _In_ ULONG Size,
++                   _Out_ PULONG Bytes)
 +{
 +    const UNICODE_STRING *Name = &Driver->DriverName;
-+    const USHORT Offset = RTL_SIZEOF_THROUGH_FIELD(FILTER_AGGREGATE_BASIC_INFORMATION, Type.LegacyFilter);
-+    PFILTER_AGGREGATE_BASIC_INFORMATION Info = Buffer;
-+    ULONG First, End;
-+    USHORT Length;
++    const BOOLEAN Standard = InformationClass == FilterAggregateStandardInformation;
++    const USHORT Offset = Standard
++                          ? RTL_SIZEOF_THROUGH_FIELD(FLTP_AGGREGATE_STANDARD_INFORMATION, Type.LegacyFilter)
++                          : RTL_SIZEOF_THROUGH_FIELD(FILTER_AGGREGATE_BASIC_INFORMATION, Type.LegacyFilter);
++    UNICODE_STRING Altitude = {0};
++    ULONG First, End, Required;
++    USHORT Length, AltitudeOffset = 0;
 +
 +    /* The I/O manager owns the counted name for the lifetime of this
 +     * referenced driver object. A driver's service key need not match it. */
-+    if (Name->Length % sizeof(WCHAR) || Name->Length > Name->MaximumLength ||
-+        (Name->Length && !Name->Buffer))
++    if (!FltpValidFilterQueryString(Name))
 +        return STATUS_INVALID_DEVICE_STATE;
 +    End = Name->Length / sizeof(WCHAR);
 +    First = End;
 +    while (First && Name->Buffer[First - 1] != L'\\')
 +        --First;
 +    Length = (USHORT)((End - First) * sizeof(WCHAR));
-+    *Bytes = Offset + Length;
-+    if (Size < *Bytes)
++    Required = Offset + Length;
++    if (Standard)
++    {
++        if (Required > MAXUSHORT)
++            return STATUS_INTEGER_OVERFLOW;
++        AltitudeOffset = (USHORT)Required;
++
++        /* ReactOS: query only outside list and CCB locks. At APC_LEVEL,
++         * with APCs disabled or in recursive file I/O (including FSRTL
++         * top-level markers), report a valid empty altitude at the row end. */
++        if (KeGetCurrentIrql() == PASSIVE_LEVEL && !KeAreApcsDisabled() &&
++            !IoGetTopLevelIrp() && Driver->DriverExtension)
++            FltpReadLegacyAltitude(&Driver->DriverExtension->ServiceKeyName, &Altitude);
++        Required += Altitude.Length;
++    }
++    *Bytes = Required;
++    if (Size < Required)
 +        return STATUS_BUFFER_TOO_SMALL;
 +
-+    Info->NextEntryOffset = 0;
-+    Info->Flags = FLTFL_AGGREGATE_INFO_IS_LEGACYFILTER;
-+    Info->Type.LegacyFilter.FilterNameLength = Length;
-+    Info->Type.LegacyFilter.FilterNameBufferOffset = Offset;
++    if (Standard)
++    {
++        PFLTP_AGGREGATE_STANDARD_INFORMATION Info = Buffer;
++        Info->NextEntryOffset = 0;
++        Info->Flags = FLTFL_AGGREGATE_INFO_IS_LEGACYFILTER;
++        Info->Type.LegacyFilter.Flags = 0;
++        Info->Type.LegacyFilter.FilterNameLength = Length;
++        Info->Type.LegacyFilter.FilterNameBufferOffset = Offset;
++        Info->Type.LegacyFilter.FilterAltitudeLength = Altitude.Length;
++        Info->Type.LegacyFilter.FilterAltitudeBufferOffset = AltitudeOffset;
++    }
++    else
++    {
++        PFILTER_AGGREGATE_BASIC_INFORMATION Info = Buffer;
++        Info->NextEntryOffset = 0;
++        Info->Flags = FLTFL_AGGREGATE_INFO_IS_LEGACYFILTER;
++        Info->Type.LegacyFilter.FilterNameLength = Length;
++        Info->Type.LegacyFilter.FilterNameBufferOffset = Offset;
++    }
 +    if (Length)
 +        RtlCopyMemory((PUCHAR)Buffer + Offset, Name->Buffer + First, Length);
++    if (Altitude.Length)
++        RtlCopyMemory((PUCHAR)Buffer + AltitudeOffset, Altitude.Buffer, Altitude.Length);
 +    return STATUS_SUCCESS;
 +}
 +
++/* A mini hit completes the row here. A legacy hit transfers just the selected
++ * slot's reference, even when another slot names the same driver. */
 +static NTSTATUS
-+FltpQueryBasicRow(_In_reads_(Count) PDRIVER_OBJECT *Drivers,
-+                  _In_ ULONG Count, _In_ ULONG Index,
-+                  _Out_writes_bytes_to_opt_(Size, *Bytes) PVOID Buffer,
-+                  _In_ ULONG Size, _Out_ PULONG Bytes)
++FltpQueryAggregateRow(_Inout_updates_(Count) PDRIVER_OBJECT *Drivers,
++                      _In_ ULONG Count, _In_ ULONG Index,
++                      _In_ FILTER_INFORMATION_CLASS InformationClass,
++                      _Out_writes_bytes_to_opt_(Size, *Bytes) PVOID Buffer,
++                      _In_ ULONG Size, _Out_ PULONG Bytes,
++                      _Outptr_result_maybenull_ PDRIVER_OBJECT *Legacy)
 +{
-+    ULONG i, Frame = Count, Above;
++    ULONG i, Frame = Count, Above, Slot;
 +    NTSTATUS Status;
 +
-+    /* At this pin IoRegisterFsRegistrationChange inserts at the tail;
-+     * IoEnumerateRegisteredFiltersList returns head to tail. Later peers
-+     * are above frame zero. Locate the frame by identity, not its name. */
++    *Bytes = 0;
++    *Legacy = NULL;
++
++    /* The I/O manager lists registrations oldest first. Later registrations
++     * sit above the frame, identified by its driver object. */
 +    for (i = 0; i < Count; ++i)
 +    {
 +        if (Drivers[i] == DriverData.DriverObject)
@@ -3238,50 +3586,77 @@ index 0000000000000000000000000000000000000000..5efbc5c96c165caa6a7aefb87e0766ec
 +
 +    Above = Count - Frame - 1;
 +    if (Index < Above)
-+        return FltpWriteLegacyBasic(Drivers[Count - 1 - Index], Buffer, Size, Bytes);
++        Slot = Count - 1 - Index;
++    else
++    {
++        Index -= Above;
++        Status = FltpQueryMiniIndex(&Index, InformationClass, Buffer, Size, Bytes);
++        if (Status != STATUS_NO_MORE_ENTRIES)
++            return Status;
++        if (Index >= Frame)
++            return STATUS_NO_MORE_ENTRIES;
++        Slot = Frame - 1 - Index;
++    }
 +
-+    Index -= Above;
-+    Status = FltpQueryMiniIndex(&Index, FilterAggregateBasicInformation, Buffer, Size, Bytes);
-+    if (Status != STATUS_NO_MORE_ENTRIES)
-+        return Status;
-+    if (Index >= Frame)
-+        return STATUS_NO_MORE_ENTRIES;
-+    return FltpWriteLegacyBasic(Drivers[Frame - 1 - Index], Buffer, Size, Bytes);
++    *Legacy = Drivers[Slot];
++    Drivers[Slot] = NULL;
++    return STATUS_SUCCESS;
 +}
 +
 +CODE_SEG("PAGE")
 +NTSTATUS
-+FltpQueryAggregateBasic(_In_ ULONG Index,
++FltpQueryAggregateIndex(_In_ ULONG Index,
++                        _In_ FILTER_INFORMATION_CLASS InformationClass,
 +                        _Out_writes_bytes_to_opt_(BufferSize, *BytesReturned) PVOID Buffer,
 +                        _In_ ULONG BufferSize,
 +                        _Out_ PULONG BytesReturned)
 +{
 +    PDRIVER_OBJECT Local[8], *Drivers = Local;
-+    ULONG Capacity = RTL_NUMBER_OF(Local), Count, Held, Attempt;
++    ULONG Capacity = RTL_NUMBER_OF(Local), Attempt;
 +    NTSTATUS Status;
-+    BOOLEAN Short;
 +
 +    PAGED_CODE();
++    *BytesReturned = 0;
 +    for (Attempt = 0; ; ++Attempt)
 +    {
++        PDRIVER_OBJECT Legacy = NULL;
++        ULONG Count = 0, Held;
++        BOOLEAN Grow = FALSE;
++
 +        /* Capacity is derived solely from the registered drivers, never
 +         * from the requested row or user buffer. No FltMgr list lock here. */
 +        Status = IoEnumerateRegisteredFiltersList(Drivers, (ULONG)(Capacity * sizeof(*Drivers)), &Count);
-+        if (Status != STATUS_SUCCESS && Status != STATUS_BUFFER_TOO_SMALL)
-+            break;
-+        Short = (Status == STATUS_BUFFER_TOO_SMALL);
-+        Held = min(Count, Capacity); /* A short array owns the copied prefix. */
-+        if (!Short)
-+            Status = FltpQueryBasicRow(Drivers, Count, Index, Buffer, BufferSize, BytesReturned);
-+        while (Held)
-+            ObDereferenceObject(Drivers[--Held]);
-+        if (!Short)
-+            break;
-+        if (Drivers != Local)
++        if (Status == STATUS_SUCCESS || Status == STATUS_BUFFER_TOO_SMALL)
 +        {
-+            ExFreePoolWithTag(Drivers, FM_TAG_DRIVER_LIST);
-+            Drivers = Local;
++            /* A short snapshot owns its copied prefix. A short row must
++             * return to the caller without taking another snapshot. */
++            Held = min(Count, Capacity);
++            if (Status == STATUS_SUCCESS && Count <= Capacity)
++                Status = FltpQueryAggregateRow(Drivers, Count, Index, InformationClass,
++                                               Buffer, BufferSize, BytesReturned, &Legacy);
++            else if (Status == STATUS_BUFFER_TOO_SMALL && Count > Capacity)
++                Grow = TRUE;
++            else
++                Status = STATUS_INVALID_DEVICE_STATE;
++            while (Held)
++            {
++                PDRIVER_OBJECT Driver = Drivers[--Held];
++                if (Driver)
++                    ObDereferenceObject(Driver);
++            }
 +        }
++        else if (NT_SUCCESS(Status))
++            Status = STATUS_INVALID_DEVICE_STATE;
++        if (Drivers != Local)
++            ExFreePoolWithTag(Drivers, FM_TAG_DRIVER_LIST);
++        if (Legacy)
++        {
++            Status = FltpWriteLegacyRow(Legacy, InformationClass, Buffer, BufferSize, BytesReturned);
++            ObDereferenceObject(Legacy);
++            return Status;
++        }
++        if (!Grow)
++            return Status;
 +        if (Attempt == 3)
 +            return STATUS_RETRY; /* Persistent membership growth, no row consumed. */
 +        if (Count > MAXULONG / sizeof(*Drivers))
@@ -3291,16 +3666,13 @@ index 0000000000000000000000000000000000000000..5efbc5c96c165caa6a7aefb87e0766ec
 +        if (!Drivers)
 +            return STATUS_INSUFFICIENT_RESOURCES;
 +    }
-+    if (Drivers != Local)
-+        ExFreePoolWithTag(Drivers, FM_TAG_DRIVER_LIST);
-+    return Status;
 +}
 diff --git a/drivers/filters/fltmgr/AggregateIndex.inc b/drivers/filters/fltmgr/AggregateIndex.inc
 new file mode 100644
-index 0000000000000000000000000000000000000000..1419a26097366c11754afdb8740ce853a2309c4d
+index 0000000000000000000000000000000000000000..6608d5e1b25825fbb70b1575cbce8e2c529f876a
 --- /dev/null
 +++ b/drivers/filters/fltmgr/AggregateIndex.inc
-@@ -0,0 +1,62 @@
+@@ -0,0 +1,71 @@
 +/* SPDX-License-Identifier: MIT; included by Query.c, which carries the full license. */
 +/* On exhaustion, Index counts rows still to skip after this frame. */
 +CODE_SEG("PAGE")
@@ -3316,6 +3688,7 @@ index 0000000000000000000000000000000000000000..1419a26097366c11754afdb8740ce853
 +    NTSTATUS Status = STATUS_NO_MORE_ENTRIES;
 +
 +    PAGED_CODE();
++    *BytesReturned = 0;
 +    KeEnterCriticalRegion();
 +    ExAcquireResourceSharedLite(&FilterListLock, TRUE);
 +    /* Registration maintains the list in descending altitude order. */
@@ -3348,20 +3721,28 @@ index 0000000000000000000000000000000000000000..1419a26097366c11754afdb8740ce853
 +                              _In_ ULONG BufferSize,
 +                              _Out_ PULONG BytesReturned)
 +{
-+    PAGED_CODE();
-+    if (!BytesReturned)
-+        return STATUS_INVALID_PARAMETER;
-+    *BytesReturned = 0;
-+    if (BufferSize && !Buffer)
-+        return STATUS_INVALID_PARAMETER;
-+    if (InformationClass != FilterFullInformation && InformationClass != FilterAggregateBasicInformation)
-+        return STATUS_INVALID_PARAMETER;
-+    if (!FltpRegistrationReady())
-+        return STATUS_FLT_NOT_INITIALIZED;
++    ULONG Bytes = 0;
++    NTSTATUS Status;
 +
-+    if (InformationClass == FilterAggregateBasicInformation)
-+        return FltpQueryAggregateBasic(Index, Buffer, BufferSize, BytesReturned);
-+    return FltpQueryMiniIndex(&Index, InformationClass, Buffer, BufferSize, BytesReturned);
++    PAGED_CODE();
++    /* Invalid classes and Full exhaustion leave the caller's length untouched. */
++    if (!BytesReturned || !FltpValidFilterInformationClass(InformationClass))
++        return STATUS_INVALID_PARAMETER;
++    if (BufferSize && !Buffer)
++        Status = STATUS_INVALID_PARAMETER;
++    else if (!FltpRegistrationReady())
++        Status = STATUS_FLT_NOT_INITIALIZED;
++    else if (InformationClass == FilterFullInformation)
++    {
++        Status = FltpQueryMiniIndex(&Index, InformationClass, Buffer, BufferSize, &Bytes);
++        if (Status == STATUS_NO_MORE_ENTRIES)
++            return Status;
++    }
++    else
++        Status = FltpQueryAggregateIndex(Index, InformationClass, Buffer, BufferSize, &Bytes);
++
++    *BytesReturned = (Status == STATUS_SUCCESS || Status == STATUS_BUFFER_TOO_SMALL) ? Bytes : 0;
++    return Status;
 +}
 diff --git a/drivers/filters/fltmgr/CMakeLists.txt b/drivers/filters/fltmgr/CMakeLists.txt
 index 3a07ff28215e3f29c9439010025efe1b8558b4b7..076dcba7ba8e65a729a12f8302b2dd60850e2d81 100644
@@ -4245,12 +4626,13 @@ index 0000000000000000000000000000000000000000..3fbc1556d0efac68f3419e38a1384744
 +FltpDispatchOwnedCreate(PDEVICE_OBJECT Frame, PIRP Irp, PNTSTATUS Result);
 diff --git a/drivers/filters/fltmgr/DiskLifecycle.c b/drivers/filters/fltmgr/DiskLifecycle.c
 new file mode 100644
-index 0000000000000000000000000000000000000000..14646e6da4ac3c807ab61dd0dea22f76f770fd8d
+index 0000000000000000000000000000000000000000..bd89ea933f4cebbca989581568193b3614f1f480
 --- /dev/null
 +++ b/drivers/filters/fltmgr/DiskLifecycle.c
-@@ -0,0 +1,1725 @@
+@@ -0,0 +1,1715 @@
 +/*
 + * One-frame FAT disk instance lifecycle (single configured definition).
++ * Modified 2026-12-21 by Kundows contributors: use resident instance name comparison at APC_LEVEL.
 + * Copyright (c) 2026 Kundows contributors
 + * SPDX-License-Identifier: MIT
 + *
@@ -5205,18 +5587,8 @@ index 0000000000000000000000000000000000000000..14646e6da4ac3c807ab61dd0dea22f76
 +static BOOLEAN
 +MatchesInstance(PFLT_INSTANCE Instance, PFLT_FILTER Filter, PCUNICODE_STRING Name)
 +{
-+    ULONG i;
-+
 +    if (Filter && Instance->Filter != Filter) return FALSE;
-+    if (!Name) return TRUE;
-+    if (Name->Length != Instance->Name.Length) return FALSE;
-+
-+    /* Counted, case-insensitive equality, also at APC_LEVEL.
-+     * RtlEqualUnicodeString requires PASSIVE_LEVEL. */
-+    for (i = 0; i < Name->Length / sizeof(WCHAR); ++i)
-+        if (RtlUpcaseUnicodeChar(Name->Buffer[i]) != RtlUpcaseUnicodeChar(Instance->Name.Buffer[i]))
-+            return FALSE;
-+    return TRUE;
++    return !Name || FltpEqualFilterNames(Name, &Instance->Name);
 +}
 +
 +/* Assign only to a genuinely published instance, under the same writer lock
@@ -5291,8 +5663,7 @@ index 0000000000000000000000000000000000000000..14646e6da4ac3c807ab61dd0dea22f76
 +    PAGED_CODE();
 +    if (!RetInstance) return STATUS_INVALID_PARAMETER;
 +    *RetInstance = NULL;
-+    if (!Volume || (InstanceName && ((InstanceName->Length % sizeof(WCHAR)) ||
-+                                     (InstanceName->Length && !InstanceName->Buffer))))
++    if (!Volume || (InstanceName && !FltpValidFilterQueryString(InstanceName)))
 +        return STATUS_INVALID_PARAMETER;
 +
 +    /* 080 changes both lists under FilterListLock. ChangeMembership inserts
@@ -6121,10 +6492,18 @@ index 0000000000000000000000000000000000000000..22d8eeae235d0807eaf5d88e24b9f043
 +    return Forwarded;
 +}
 diff --git a/drivers/filters/fltmgr/Dispatch.c b/drivers/filters/fltmgr/Dispatch.c
-index b69bbe44b6817964816cc72bde5eeaac34d95d0d..18a162c65e2ec183c71cb0821c9467594e83b216 100644
+index b69bbe44b6817964816cc72bde5eeaac34d95d0d..ef33f873bb4e28a64a42219ca6c71ef8fb99e0cd 100644
 --- a/drivers/filters/fltmgr/Dispatch.c
 +++ b/drivers/filters/fltmgr/Dispatch.c
-@@ -24,11 +24,470 @@ HandleLoadUnloadIoctl(
+@@ -4,6 +4,7 @@
+ * FILE:            drivers/filters/fltmgr/Dispatch.c
+ * PURPOSE:         Contains dispatch handler routines
+ * PROGRAMMERS:     Ged Murphy (gedmurphy@reactos.org)
++* MODIFIED:        2026-12-21, Kundows contributors: versioned filter search cursor
+ */
+ 
+ /* INCLUDES ******************************************************************/
+@@ -24,11 +25,526 @@ HandleLoadUnloadIoctl(
      _Inout_ PIRP Irp
  );
  
@@ -6144,6 +6523,7 @@ index b69bbe44b6817964816cc72bde5eeaac34d95d0d..18a162c65e2ec183c71cb0821c946759
 +        {
 +            FAST_MUTEX Lock;
 +            ULONG NextIndex;
++            ULONGLONG Generation;
 +        } Search;
 +        struct
 +        {
@@ -6233,6 +6613,7 @@ index b69bbe44b6817964816cc72bde5eeaac34d95d0d..18a162c65e2ec183c71cb0821c946759
 +    {
 +        ExInitializeFastMutex(&Ccb->Search.Lock);
 +        Ccb->Search.NextIndex = 0;
++        Ccb->Search.Generation = 0;
 +    }
 +    else
 +    {
@@ -6307,6 +6688,59 @@ index b69bbe44b6817964816cc72bde5eeaac34d95d0d..18a162c65e2ec183c71cb0821c946759
 +}
 +
 +static NTSTATUS
++FltpQueryFilterSearch(PFLT_QUERY_CCB Ccb, ULONG Code, FILTER_INFORMATION_CLASS Class,
++                      PVOID Buffer, ULONG Size, PULONG Bytes)
++{
++    const BOOLEAN First = Code == IOCTL_FILTER_FIND_FIRST;
++    ULONG Attempt;
++
++    for (Attempt = 0; Attempt < 4; ++Attempt)
++    {
++        ULONGLONG Generation;
++        ULONG Index, Returned = 0;
++        BOOLEAN Advance;
++        NTSTATUS Status;
++
++        ExAcquireFastMutex(&Ccb->Search.Lock);
++        Generation = Ccb->Search.Generation;
++        Index = First ? 0 : Ccb->Search.NextIndex;
++        ExReleaseFastMutex(&Ccb->Search.Lock);
++
++        /* Restore the caller's IRQL for legacy Group lookup. A previous
++         * attempt may have overwritten Class in the METHOD_BUFFERED input. */
++        Status = FltEnumerateFilterInformation(Index, Class, Buffer, Size, &Returned);
++
++        ExAcquireFastMutex(&Ccb->Search.Lock);
++        if (Generation != Ccb->Search.Generation)
++        {
++            ExReleaseFastMutex(&Ccb->Search.Lock);
++            continue; /* Even an error or required size belongs to the old cursor. */
++        }
++
++        /* An empty aggregate result consumes no row. First still resets
++         * the iterator on failure, even if its numeric value is unchanged. */
++        if (NT_SUCCESS(Status) && Returned > Size)
++            Status = STATUS_INVALID_BUFFER_SIZE;
++        Advance = NT_SUCCESS(Status) && Returned != 0;
++        if (First || Advance)
++        {
++            if (Generation == (ULONGLONG)-1 || Index == MAXULONG)
++                Status = STATUS_INTEGER_OVERFLOW;
++            else
++            {
++                Ccb->Search.NextIndex = Advance ? Index + 1 : 0;
++                ++Ccb->Search.Generation;
++            }
++        }
++        ExReleaseFastMutex(&Ccb->Search.Lock);
++        *Bytes = Returned;
++        return Status;
++    }
++    *Bytes = 0;
++    return STATUS_RETRY;
++}
++
++static NTSTATUS
 +FltpQueryInformation(_Inout_ PIRP Irp, _In_ PIO_STACK_LOCATION Stack)
 +{
 +    ULONG Code = Stack->Parameters.DeviceIoControl.IoControlCode;
@@ -6361,25 +6795,26 @@ index b69bbe44b6817964816cc72bde5eeaac34d95d0d..18a162c65e2ec183c71cb0821c946759
 +        Status = FltpQueryInstanceInformation(Ccb, Code, Stack->Parameters.DeviceIoControl.InputBufferLength,
 +                                              Buffer, Size, &Returned);
 +    }
++    else if (Ccb->Type == FLT_CTL_FILTER_SEARCH)
++    {
++        Status = FltpQueryFilterSearch(Ccb, Code, (FILTER_INFORMATION_CLASS)Class, Buffer, Size, &Returned);
++        if (Status == STATUS_RETRY)
++            Irp->Flags &= ~IRP_INPUT_OPERATION;
++    }
 +    else
 +    {
 +        ULONG Index;
-+        BOOLEAN VolumeQuery = (Ccb->Type == FLT_CTL_VOLUME_SEARCH);
 +
-+        if (!VolumeQuery && Ccb->Type != FLT_CTL_FILTER_SEARCH)
++        if (Ccb->Type != FLT_CTL_VOLUME_SEARCH)
 +            return STATUS_INVALID_HANDLE;
-+        if (VolumeQuery && (Class != FLT_CTL_QUERY_VOLUME_BASIC ||
-+                            Stack->Parameters.DeviceIoControl.InputBufferLength != sizeof(Class)))
++        if (Class != FLT_CTL_QUERY_VOLUME_BASIC ||
++            Stack->Parameters.DeviceIoControl.InputBufferLength != sizeof(Class))
 +            return STATUS_INVALID_PARAMETER;
 +
 +        ExAcquireFastMutex(&Ccb->Search.Lock);
 +        Index = Code == IOCTL_FILTER_FIND_FIRST ? 0 : Ccb->Search.NextIndex;
-+        if (VolumeQuery)
-+            Status = FltpQueryVolumeIndex(FltpDiskFrame(), Index, FilterVolumeBasicInformation,
-+                                         Buffer, Size, &Returned);
-+        else
-+            Status = FltEnumerateFilterInformation(Index, (FILTER_INFORMATION_CLASS)Class,
-+                                                   Buffer, Size, &Returned);
++        Status = FltpQueryVolumeIndex(FltpDiskFrame(), Index, FilterVolumeBasicInformation,
++                                     Buffer, Size, &Returned);
 +        if (NT_SUCCESS(Status))
 +            Ccb->Search.NextIndex = Index + 1;
 +        ExReleaseFastMutex(&Ccb->Search.Lock);
@@ -6600,7 +7035,7 @@ index b69bbe44b6817964816cc72bde5eeaac34d95d0d..18a162c65e2ec183c71cb0821c946759
  
  
  /* sdsfds *******************************************************************/
-@@ -43,6 +502,7 @@ FltpDeviceControlHandler(_In_ PDEVICE_OBJECT DeviceObject,
+@@ -43,6 +559,7 @@ FltpDeviceControlHandler(_In_ PDEVICE_OBJECT DeviceObject,
  
      StackPtr = IoGetCurrentIrpStackLocation(Irp);
      FLT_ASSERT(StackPtr->MajorFunction == IRP_MJ_DEVICE_CONTROL);
@@ -6608,7 +7043,7 @@ index b69bbe44b6817964816cc72bde5eeaac34d95d0d..18a162c65e2ec183c71cb0821c946759
  
      ControlCode = StackPtr->Parameters.DeviceIoControl.IoControlCode;
      switch (ControlCode)
-@@ -56,15 +516,13 @@ FltpDeviceControlHandler(_In_ PDEVICE_OBJECT DeviceObject,
+@@ -56,15 +573,13 @@ FltpDeviceControlHandler(_In_ PDEVICE_OBJECT DeviceObject,
              break;
  
          case IOCTL_FILTER_CREATE:
@@ -6627,7 +7062,7 @@ index b69bbe44b6817964816cc72bde5eeaac34d95d0d..18a162c65e2ec183c71cb0821c946759
              break;
  
          case IOCTL_FILTER_SEND_MESSAGE:
-@@ -80,15 +538,10 @@ FltpDeviceControlHandler(_In_ PDEVICE_OBJECT DeviceObject,
+@@ -80,15 +595,10 @@ FltpDeviceControlHandler(_In_ PDEVICE_OBJECT DeviceObject,
              break;
  
          case IOCTL_FILTER_FIND_FIRST:
@@ -6645,7 +7080,7 @@ index b69bbe44b6817964816cc72bde5eeaac34d95d0d..18a162c65e2ec183c71cb0821c946759
              break;
  
          default:
-@@ -105,9 +558,11 @@ FltpDispatchHandler(_In_ PDEVICE_OBJECT DeviceObject,
+@@ -105,9 +615,11 @@ FltpDispatchHandler(_In_ PDEVICE_OBJECT DeviceObject,
  {
      PIO_STACK_LOCATION StackPtr;
      StackPtr = IoGetCurrentIrpStackLocation(Irp);
@@ -6660,7 +7095,7 @@ index b69bbe44b6817964816cc72bde5eeaac34d95d0d..18a162c65e2ec183c71cb0821c946759
  
      return STATUS_SUCCESS;
  }
-@@ -133,12 +588,19 @@ HandleLoadUnloadIoctl(_In_ PDEVICE_OBJECT DeviceObject,
+@@ -133,12 +645,19 @@ HandleLoadUnloadIoctl(_In_ PDEVICE_OBJECT DeviceObject,
  
      FLT_ASSERT(ControlCode == IOCTL_FILTER_LOAD || ControlCode == IOCTL_FILTER_UNLOAD);
  
@@ -6681,18 +7116,19 @@ index b69bbe44b6817964816cc72bde5eeaac34d95d0d..18a162c65e2ec183c71cb0821c946759
      Name.MaximumLength = FilterName->Length;
      Name.Buffer = (PWCH)((PCHAR)FilterName + FIELD_OFFSET(FILTER_NAME, FilterName[0]));
 diff --git a/drivers/filters/fltmgr/Filter.c b/drivers/filters/fltmgr/Filter.c
-index d71f3f6b211ffc1177e0d67ae8a4ed7fdbca7b14..8fb9d9dfbc7cb87ea8afed057b15e135ca495cf2 100644
+index d71f3f6b211ffc1177e0d67ae8a4ed7fdbca7b14..d09a9d0ce005a2125ec335bd4abda497bfb4775e 100644
 --- a/drivers/filters/fltmgr/Filter.c
 +++ b/drivers/filters/fltmgr/Filter.c
-@@ -4,6 +4,7 @@
+@@ -4,6 +4,8 @@
  * FILE:            drivers/filters/fltmgr/Filter.c
  * PURPOSE:         Handles registration of mini filters
  * PROGRAMMERS:     Ged Murphy (gedmurphy@reactos.org)
 +* MODIFIED:        2026-12-15, Kundows contributors: passive 2.03 context registration
++* MODIFIED:        2026-12-21, Kundows contributors: resident filter and instance name comparison
  */
  
  /* INCLUDES ******************************************************************/
-@@ -18,93 +19,283 @@
+@@ -18,93 +20,283 @@
  
  /* DATA *********************************************************************/
  
@@ -7039,7 +7475,7 @@ index d71f3f6b211ffc1177e0d67ae8a4ed7fdbca7b14..8fb9d9dfbc7cb87ea8afed057b15e135
  }
  
  NTSTATUS
-@@ -113,22 +304,22 @@ FltRegisterFilter(_In_ PDRIVER_OBJECT DriverObject,
+@@ -113,22 +305,22 @@ FltRegisterFilter(_In_ PDRIVER_OBJECT DriverObject,
                    _In_ const FLT_REGISTRATION *Registration,
                    _Out_ PFLT_FILTER *RetFilter)
  {
@@ -7071,7 +7507,7 @@ index d71f3f6b211ffc1177e0d67ae8a4ed7fdbca7b14..8fb9d9dfbc7cb87ea8afed057b15e135
  
      /* Make sure our namespace callbacks are valid */
      if ((!Registration->GenerateFileNameCallback && Registration->NormalizeNameComponentCallback) ||
-@@ -137,25 +328,8 @@ FltRegisterFilter(_In_ PDRIVER_OBJECT DriverObject,
+@@ -137,25 +329,8 @@ FltRegisterFilter(_In_ PDRIVER_OBJECT DriverObject,
          return STATUS_INVALID_PARAMETER;
      }
  
@@ -7098,7 +7534,7 @@ index d71f3f6b211ffc1177e0d67ae8a4ed7fdbca7b14..8fb9d9dfbc7cb87ea8afed057b15e135
  
      /* Allocate a buffer to hold our filter data */
      Filter = ExAllocatePoolWithTag(NonPagedPool,
-@@ -167,14 +341,14 @@ FltRegisterFilter(_In_ PDRIVER_OBJECT DriverObject,
+@@ -167,14 +342,14 @@ FltRegisterFilter(_In_ PDRIVER_OBJECT DriverObject,
      /* Find the end of the fixed struct */
      Ptr = (PCHAR)(Filter + 1);
  
@@ -7115,7 +7551,7 @@ index d71f3f6b211ffc1177e0d67ae8a4ed7fdbca7b14..8fb9d9dfbc7cb87ea8afed057b15e135
  
      /* Set the callback addresses */
      Filter->FilterUnload = Registration->FilterUnloadCallback;
-@@ -187,9 +361,16 @@ FltRegisterFilter(_In_ PDRIVER_OBJECT DriverObject,
+@@ -187,9 +362,16 @@ FltRegisterFilter(_In_ PDRIVER_OBJECT DriverObject,
      Filter->NormalizeContextCleanup = Registration->NormalizeContextCleanupCallback;
  
      /* Initialize the instance list */
@@ -7133,7 +7569,7 @@ index d71f3f6b211ffc1177e0d67ae8a4ed7fdbca7b14..8fb9d9dfbc7cb87ea8afed057b15e135
  
      ExInitializeFastMutex(&Filter->ActiveOpens.mLock);
      InitializeListHead(&Filter->ActiveOpens.mList);
-@@ -207,106 +388,88 @@ FltRegisterFilter(_In_ PDRIVER_OBJECT DriverObject,
+@@ -207,106 +389,88 @@ FltRegisterFilter(_In_ PDRIVER_OBJECT DriverObject,
      /* We got this far, assume success from here */
      Status = STATUS_SUCCESS;
  
@@ -7288,7 +7724,7 @@ index d71f3f6b211ffc1177e0d67ae8a4ed7fdbca7b14..8fb9d9dfbc7cb87ea8afed057b15e135
          ExDeleteResourceLite(&Filter->InstanceList.rLock);
          ExFreePoolWithTag(Filter, FM_TAG_FILTER);
      }
-@@ -318,58 +481,36 @@ VOID
+@@ -318,58 +482,36 @@ VOID
  FLTAPI
  FltUnregisterFilter(_In_ PFLT_FILTER Filter)
  {
@@ -7374,7 +7810,7 @@ index d71f3f6b211ffc1177e0d67ae8a4ed7fdbca7b14..8fb9d9dfbc7cb87ea8afed057b15e135
  }
  
  NTSTATUS
-@@ -382,218 +523,147 @@ FltStartFiltering(_In_ PFLT_FILTER Filter)
+@@ -382,218 +524,239 @@ FltStartFiltering(_In_ PFLT_FILTER Filter)
      Status = FltObjectReference(&Filter->Base);
      if (NT_SUCCESS(Status))
      {
@@ -7399,44 +7835,130 @@ index d71f3f6b211ffc1177e0d67ae8a4ed7fdbca7b14..8fb9d9dfbc7cb87ea8afed057b15e135
 -NTAPI
 -FltGetFilterFromName(_In_ PCUNICODE_STRING FilterName,
 -                     _Out_ PFLT_FILTER *RetFilter)
--{
++/* INTERNAL FUNCTIONS ******************************************************/
++
++/* Snapshot the same NLS mapping as ReadRegistrationConfig, before starting
++ * the reader. A missing high byte denotes an identity page. Registration
++ * publishes the completed table; it then lives read-only with the manager. */
++#define FLTP_UPCASE_TAG 'cuMF'
++static const WCHAR *NameUpcase[MAXUCHAR + 1];
++
++_IRQL_requires_(PASSIVE_LEVEL)
++CODE_SEG("INIT")
++static NTSTATUS
++BuildNameUpcaseTable(VOID)
+ {
 -   UNIMPLEMENTED;
 -    UNREFERENCED_PARAMETER(FilterName);
 -    *RetFilter = NULL;
 -    return STATUS_NOT_IMPLEMENTED;
--}
--
--
- /* INTERNAL FUNCTIONS ******************************************************/
++    ULONG High, Low;
++
++    for (High = 0; High < RTL_NUMBER_OF(NameUpcase); ++High)
++    {
++        ULONG Base = High << 8;
++        PWCHAR Page = NULL;
++
++        for (Low = 0; Low <= MAXUCHAR; ++Low)
++        {
++            WCHAR Code = (WCHAR)(Base + Low);
++            WCHAR Upper = RtlUpcaseUnicodeChar(Code);
++
++            if (!Page)
++            {
++                ULONG i;
++                if (Upper == Code) continue;
++
++                /* Only the first change needs storage. The prefix is identity. */
++                Page = ExAllocatePoolWithTag(NonPagedPool, (MAXUCHAR + 1) * sizeof(*Page),
++                                             FLTP_UPCASE_TAG);
++                if (!Page) return STATUS_INSUFFICIENT_RESOURCES;
++                for (i = 0; i < Low; ++i)
++                    Page[i] = (WCHAR)(Base + i);
++            }
++            Page[Low] = Upper;
++        }
++        NameUpcase[High] = Page;
++    }
++    return STATUS_SUCCESS;
+ }
  
- NTSTATUS
++_IRQL_requires_(PASSIVE_LEVEL)
++CODE_SEG("INIT")
++static VOID
++FreeNameUpcaseTable(VOID)
++{
++    ULONG High;
+ 
+-/* INTERNAL FUNCTIONS ******************************************************/
++    for (High = 0; High < RTL_NUMBER_OF(NameUpcase); ++High)
++    {
++        if (!NameUpcase[High]) continue;
++        ExFreePoolWithTag((PVOID)NameUpcase[High], FLTP_UPCASE_TAG);
++        NameUpcase[High] = NULL;
++    }
++}
+ 
+-NTSTATUS
 -FltpStartingToDrainObject(_Inout_ PFLT_OBJECT Object)
-+FltpInitializeFilterList(VOID)
++static __inline WCHAR
++UpcaseNameChar(WCHAR Code)
++{
++    const WCHAR *Page = NameUpcase[Code >> 8];
++    return Page ? Page[Code & MAXUCHAR] : Code;
++}
++
++/* FilterListLock held. Compare counted WCHARs, including embedded NULs,
++ * without calling the PASSIVE_LEVEL NLS routines. */
++_IRQL_requires_max_(APC_LEVEL)
++BOOLEAN
++FltpEqualFilterNames(_In_ PCUNICODE_STRING First,
++                     _In_ PCUNICODE_STRING Second)
  {
 -    /*
 -     * Set the draining flag for the filter. This let's us force
 -     * a post op callback for minifilters currently awaiting one.
 -     */
 -    if (InterlockedOr((PLONG)&Object->Flags, FLT_OBFL_DRAINING) & 1)
-+    NTSTATUS Status;
++    ULONG i;
 +
-+    InitializeListHead(&FilterList);
-+    InitializeListHead(&FrameZero.AttachedVolumes.rList);
-+    Status = ExInitializeResourceLite(&FilterListLock);
-+    if (NT_SUCCESS(Status))
++    if (First->Length != Second->Length) return FALSE;
++    for (i = 0; i < First->Length / sizeof(WCHAR); ++i)
      {
 -        /* We've been called once, we're already being deleted */
 -        return STATUS_FLT_DELETING_OBJECT;
-+        Status = ExInitializeResourceLite(&FrameZero.AttachedVolumes.rLock);
-+        if (NT_SUCCESS(Status))
-+        {
-+            Status = StartConfigReader();
-+            if (!NT_SUCCESS(Status)) ExDeleteResourceLite(&FrameZero.AttachedVolumes.rLock);
-+        }
-+        if (!NT_SUCCESS(Status)) ExDeleteResourceLite(&FilterListLock);
++        WCHAR Left = First->Buffer[i], Right = Second->Buffer[i];
++        if (Left != Right && UpcaseNameChar(Left) != UpcaseNameChar(Right))
++            return FALSE;
      }
--
++    return TRUE;
++}
+ 
 -    return STATUS_SUCCESS;
++_IRQL_requires_(PASSIVE_LEVEL)
++CODE_SEG("INIT")
++NTSTATUS
++FltpInitializeFilterList(VOID)
++{
++    NTSTATUS Status;
++
++    FLT_ASSERT(KeGetCurrentIrql() == PASSIVE_LEVEL);
++    InitializeListHead(&FilterList);
++    InitializeListHead(&FrameZero.AttachedVolumes.rList);
++    Status = ExInitializeResourceLite(&FilterListLock);
++    if (!NT_SUCCESS(Status)) return Status;
++    Status = ExInitializeResourceLite(&FrameZero.AttachedVolumes.rLock);
++    if (NT_SUCCESS(Status))
++    {
++        Status = BuildNameUpcaseTable();
++        if (NT_SUCCESS(Status))
++            Status = StartConfigReader();
++        if (NT_SUCCESS(Status)) return Status;
++
++        FreeNameUpcaseTable();
++        ExDeleteResourceLite(&FrameZero.AttachedVolumes.rLock);
++    }
++    ExDeleteResourceLite(&FilterListLock);
 +    return Status;
  }
  
@@ -7458,6 +7980,8 @@ index d71f3f6b211ffc1177e0d67ae8a4ed7fdbca7b14..8fb9d9dfbc7cb87ea8afed057b15e135
 -FltpAttachFrame(
 -    _In_ PUNICODE_STRING Altitude,
 -    _Inout_ PFLTP_FRAME *Frame)
++_IRQL_requires_(PASSIVE_LEVEL)
++CODE_SEG("INIT")
 +VOID
 +FltpDeleteFilterList(VOID)
  {
@@ -7467,6 +7991,7 @@ index d71f3f6b211ffc1177e0d67ae8a4ed7fdbca7b14..8fb9d9dfbc7cb87ea8afed057b15e135
 -    return STATUS_SUCCESS;
 +    /* DriverEntry failure before publication; no filter has been admitted. */
 +    StopConfigReader();
++    FreeNameUpcaseTable();
 +    ExDeleteResourceLite(&FrameZero.AttachedVolumes.rLock);
 +    ExDeleteResourceLite(&FilterListLock);
  }
@@ -11319,12 +11844,13 @@ index 0000000000000000000000000000000000000000..7a6750d048e7deb1a01bb7e85a4155d2
 +}
 diff --git a/drivers/filters/fltmgr/Query.c b/drivers/filters/fltmgr/Query.c
 new file mode 100644
-index 0000000000000000000000000000000000000000..fc903cf449cede438a12b6a2052357b6aa6e2aeb
+index 0000000000000000000000000000000000000000..e971f734aac4c44ddef1ec1cbc48f37a6e71805a
 --- /dev/null
 +++ b/drivers/filters/fltmgr/Query.c
-@@ -0,0 +1,403 @@
+@@ -0,0 +1,375 @@
 +/*
 + * Queries against the list of registered minifilters.
++ * Modified 2026-12-21 by Kundows contributors: validate and compare counted names at APC_LEVEL.
 + *
 + * Copyright (c) 2026 Kundows contributors
 + * SPDX-License-Identifier: MIT
@@ -11362,23 +11888,6 @@ index 0000000000000000000000000000000000000000..fc903cf449cede438a12b6a2052357b6
 +    return FltObjectReference(Filter);
 +}
 +
-+/* RtlEqualUnicodeString requires PASSIVE_LEVEL. This DDI allows APC_LEVEL. */
-+static BOOLEAN
-+FltpEqualFilterNames(_In_ PCUNICODE_STRING First,
-+                     _In_ PCUNICODE_STRING Second)
-+{
-+    ULONG i;
-+
-+    if (First->Length != Second->Length)
-+        return FALSE;
-+    for (i = 0; i < First->Length / sizeof(WCHAR); i++)
-+    {
-+        if (RtlUpcaseUnicodeChar(First->Buffer[i]) != RtlUpcaseUnicodeChar(Second->Buffer[i]))
-+            return FALSE;
-+    }
-+    return TRUE;
-+}
-+
 +/* Borrowed pointer, valid only while the caller holds FilterListLock. */
 +static PFLT_FILTER
 +FltpFindFilterByName(_In_ PCUNICODE_STRING Name)
@@ -11407,8 +11916,7 @@ index 0000000000000000000000000000000000000000..fc903cf449cede438a12b6a2052357b6
 +    if (!RetFilter)
 +        return STATUS_INVALID_PARAMETER;
 +    *RetFilter = NULL;
-+    if (!FilterName || (FilterName->Length && !FilterName->Buffer) ||
-+        (FilterName->Length % sizeof(WCHAR)))
++    if (!FltpValidFilterQueryString(FilterName))
 +        return STATUS_INVALID_PARAMETER;
 +    if (!FltpRegistrationReady())
 +        return STATUS_FLT_NOT_INITIALIZED;
@@ -11516,6 +12024,14 @@ index 0000000000000000000000000000000000000000..fc903cf449cede438a12b6a2052357b6
 +    return Status;
 +}
 +
++static BOOLEAN
++FltpValidFilterInformationClass(_In_ FILTER_INFORMATION_CLASS InformationClass)
++{
++    return InformationClass == FilterFullInformation ||
++           InformationClass == FilterAggregateBasicInformation ||
++           InformationClass == FilterAggregateStandardInformation;
++}
++
 +/* Name, altitude and frame are set before publication and remain valid
 + * under rundown. Instance membership is protected by its own resource. */
 +static NTSTATUS
@@ -11525,26 +12041,39 @@ index 0000000000000000000000000000000000000000..fc903cf449cede438a12b6a2052357b6
 +                         _In_ ULONG BufferSize,
 +                         _Out_ PULONG BytesReturned)
 +{
-+    PFILTER_FULL_INFORMATION Full = Buffer;
-+    PFILTER_AGGREGATE_BASIC_INFORMATION Basic = Buffer;
-+    ULONG Required, Instances, AltitudeOffset = 0;
++    PCUNICODE_STRING Name = &Filter->Name;
++    PCUNICODE_STRING Altitude = &Filter->DefaultAltitude;
++    USHORT NameOffset, AltitudeOffset = 0;
++    ULONG Required, Instances;
 +
-+    if (InformationClass == FilterFullInformation)
++    switch (InformationClass)
 +    {
-+        Required = FIELD_OFFSET(FILTER_FULL_INFORMATION, FilterNameBuffer) + Filter->Name.Length;
++        case FilterFullInformation:
++            NameOffset = FIELD_OFFSET(FILTER_FULL_INFORMATION, FilterNameBuffer);
++            break;
++        case FilterAggregateBasicInformation:
++            NameOffset = RTL_SIZEOF_THROUGH_FIELD(FILTER_AGGREGATE_BASIC_INFORMATION, Type.MiniFilter);
++            break;
++        case FilterAggregateStandardInformation:
++            NameOffset = RTL_SIZEOF_THROUGH_FIELD(FLTP_AGGREGATE_STANDARD_INFORMATION, Type.MiniFilter);
++            break;
++        default:
++            return STATUS_INVALID_PARAMETER;
 +    }
-+    else if (InformationClass == FilterAggregateBasicInformation)
-+    {
-+        AltitudeOffset = sizeof(*Basic) + Filter->Name.Length;
-+        if (AltitudeOffset > MAXUSHORT)
-+            return STATUS_INTEGER_OVERFLOW;
-+        Required = AltitudeOffset + Filter->DefaultAltitude.Length;
-+    }
-+    else
-+        return STATUS_INVALID_PARAMETER;
 +
-+    if (!Filter->Frame)
++    if (!Filter->Frame || !FltpValidFilterQueryString(Name))
 +        return STATUS_INVALID_DEVICE_STATE;
++    Required = NameOffset + Name->Length;
++    if (InformationClass != FilterFullInformation)
++    {
++        if (!FltpValidFilterQueryString(Altitude))
++            return STATUS_INVALID_DEVICE_STATE;
++        if (Required > MAXUSHORT)
++            return STATUS_INTEGER_OVERFLOW;
++        AltitudeOffset = (USHORT)Required;
++        Required += Altitude->Length;
++    }
++
 +    *BytesReturned = Required;
 +    if (BufferSize < Required)
 +        return STATUS_BUFFER_TOO_SMALL;
@@ -11557,26 +12086,41 @@ index 0000000000000000000000000000000000000000..fc903cf449cede438a12b6a2052357b6
 +
 +    if (InformationClass == FilterFullInformation)
 +    {
++        PFILTER_FULL_INFORMATION Full = Buffer;
 +        Full->NextEntryOffset = 0;
 +        Full->FrameID = Filter->Frame->FrameID;
 +        Full->NumberOfInstances = Instances;
-+        Full->FilterNameLength = Filter->Name.Length;
-+        RtlCopyMemory(Full->FilterNameBuffer, Filter->Name.Buffer, Filter->Name.Length);
++        Full->FilterNameLength = Name->Length;
 +    }
-+    else
++    else if (InformationClass == FilterAggregateBasicInformation)
 +    {
++        PFILTER_AGGREGATE_BASIC_INFORMATION Basic = Buffer;
 +        Basic->NextEntryOffset = 0;
 +        Basic->Flags = FLTFL_AGGREGATE_INFO_IS_MINIFILTER;
 +        Basic->Type.MiniFilter.FrameID = Filter->Frame->FrameID;
 +        Basic->Type.MiniFilter.NumberOfInstances = Instances;
-+        Basic->Type.MiniFilter.FilterNameLength = Filter->Name.Length;
-+        Basic->Type.MiniFilter.FilterNameBufferOffset = sizeof(*Basic);
-+        Basic->Type.MiniFilter.FilterAltitudeLength = Filter->DefaultAltitude.Length;
-+        Basic->Type.MiniFilter.FilterAltitudeBufferOffset = (USHORT)AltitudeOffset;
-+        RtlCopyMemory(Basic + 1, Filter->Name.Buffer, Filter->Name.Length);
-+        RtlCopyMemory((PUCHAR)Buffer + AltitudeOffset, Filter->DefaultAltitude.Buffer,
-+                      Filter->DefaultAltitude.Length);
++        Basic->Type.MiniFilter.FilterNameLength = Name->Length;
++        Basic->Type.MiniFilter.FilterNameBufferOffset = NameOffset;
++        Basic->Type.MiniFilter.FilterAltitudeLength = Altitude->Length;
++        Basic->Type.MiniFilter.FilterAltitudeBufferOffset = AltitudeOffset;
 +    }
++    else
++    {
++        PFLTP_AGGREGATE_STANDARD_INFORMATION Standard = Buffer;
++        Standard->NextEntryOffset = 0;
++        Standard->Flags = FLTFL_AGGREGATE_INFO_IS_MINIFILTER;
++        Standard->Type.MiniFilter.Flags = 0;
++        Standard->Type.MiniFilter.FrameID = Filter->Frame->FrameID;
++        Standard->Type.MiniFilter.NumberOfInstances = Instances;
++        Standard->Type.MiniFilter.FilterNameLength = Name->Length;
++        Standard->Type.MiniFilter.FilterNameBufferOffset = NameOffset;
++        Standard->Type.MiniFilter.FilterAltitudeLength = Altitude->Length;
++        Standard->Type.MiniFilter.FilterAltitudeBufferOffset = AltitudeOffset;
++    }
++    if (Name->Length)
++        RtlCopyMemory((PUCHAR)Buffer + NameOffset, Name->Buffer, Name->Length);
++    if (AltitudeOffset && Altitude->Length)
++        RtlCopyMemory((PUCHAR)Buffer + AltitudeOffset, Altitude->Buffer, Altitude->Length);
 +    return STATUS_SUCCESS;
 +}
 +
@@ -11595,7 +12139,7 @@ index 0000000000000000000000000000000000000000..fc903cf449cede438a12b6a2052357b6
 +    if (!BytesReturned)
 +        return STATUS_INVALID_PARAMETER;
 +    *BytesReturned = 0;
-+    if (!Filter || (BufferSize && !Buffer))
++    if (!Filter || (BufferSize && !Buffer) || !FltpValidFilterInformationClass(InformationClass))
 +        return STATUS_INVALID_PARAMETER;
 +    Status = FltObjectReference(Filter);
 +    if (NT_SUCCESS(Status))
@@ -11645,7 +12189,12 @@ index 0000000000000000000000000000000000000000..fc903cf449cede438a12b6a2052357b6
 +    PFLT_FILTER Filter;
 +    NTSTATUS Status;
 +
++    PAGED_CODE();
++    if (!BytesReturned)
++        return STATUS_INVALID_PARAMETER;
 +    *BytesReturned = 0;
++    if (!Id || (BufferSize && !Buffer) || !FltpValidFilterInformationClass(InformationClass))
++        return STATUS_INVALID_PARAMETER;
 +    Status = FltpReferenceFilterById(Id, &Filter);
 +    if (NT_SUCCESS(Status))
 +    {
@@ -11673,59 +12222,7 @@ index 0000000000000000000000000000000000000000..fc903cf449cede438a12b6a2052357b6
 +    return Status;
 +}
 +
-+#ifdef FLTMGR_AGGREGATE_INDEX
 +#include "AggregateIndex.inc"
-+#else
-+CODE_SEG("PAGE")
-+NTSTATUS
-+FLTAPI
-+FltEnumerateFilterInformation(_In_ ULONG Index,
-+                              _In_ FILTER_INFORMATION_CLASS InformationClass,
-+                              _Out_writes_bytes_to_opt_(BufferSize, *BytesReturned) PVOID Buffer,
-+                              _In_ ULONG BufferSize,
-+                              _Out_ PULONG BytesReturned)
-+{
-+    PLIST_ENTRY Entry;
-+    PFLT_FILTER Filter = NULL;
-+    NTSTATUS Status = STATUS_NO_MORE_ENTRIES;
-+
-+    PAGED_CODE();
-+    if (!BytesReturned)
-+        return STATUS_INVALID_PARAMETER;
-+    *BytesReturned = 0;
-+    if (BufferSize && !Buffer)
-+        return STATUS_INVALID_PARAMETER;
-+    /* Aggregate enumeration also includes legacy drivers. Never present
-+     * the minifilter-only list as a complete aggregate result. */
-+    if (InformationClass == FilterAggregateBasicInformation)
-+        return STATUS_NOT_SUPPORTED;
-+    if (InformationClass != FilterFullInformation)
-+        return STATUS_INVALID_PARAMETER;
-+    if (!FltpRegistrationReady())
-+        return STATUS_FLT_NOT_INITIALIZED;
-+
-+    KeEnterCriticalRegion();
-+    ExAcquireResourceSharedLite(&FilterListLock, TRUE);
-+    /* Registration maintains the list in descending altitude order. */
-+    for (Entry = FilterList.Flink; Entry != &FilterList; Entry = Entry->Flink)
-+    {
-+        if (!Index--)
-+        {
-+            Filter = CONTAINING_RECORD(Entry, FLT_FILTER, Base.PrimaryLink);
-+            Status = FltpReferenceListedFilter(Filter);
-+            break;
-+        }
-+    }
-+    ExReleaseResourceLite(&FilterListLock);
-+    KeLeaveCriticalRegion();
-+    if (NT_SUCCESS(Status))
-+    {
-+        Status = FltpGetFilterInformation(Filter, InformationClass, Buffer, BufferSize, BytesReturned);
-+        FltObjectDereference(Filter);
-+    }
-+    return Status;
-+}
-+#endif
 diff --git a/drivers/filters/fltmgr/ReadSetCompletion.c b/drivers/filters/fltmgr/ReadSetCompletion.c
 new file mode 100644
 index 0000000000000000000000000000000000000000..b44521bbd72e4d378327f48f8febca8cd34d9724
@@ -14209,7 +14706,7 @@ index ad99c6c40d811fc44a49af3d9c65da091cfe42ad..697b4b1bd609201c4ab24c41f1786406
 + 175 stdcall FltGetLowerInstance(ptr ptr)
 + 176 stdcall FltCompareInstanceAltitudes(ptr ptr)
 diff --git a/drivers/filters/fltmgr/fltmgrint.h b/drivers/filters/fltmgr/fltmgrint.h
-index f9eea36e32cf8f8fec16cdb88d412e52a1af374a..fdf08704938294eb697327697b7d44b2cbc9b692 100644
+index f9eea36e32cf8f8fec16cdb88d412e52a1af374a..6ecb7d9645ccfb27c660d1b0d7c5eb0534375453 100644
 --- a/drivers/filters/fltmgr/fltmgrint.h
 +++ b/drivers/filters/fltmgr/fltmgrint.h
 @@ -34,14 +34,26 @@ typedef struct _FLT_OBJECT   // size = 0x14
@@ -14401,7 +14898,7 @@ index f9eea36e32cf8f8fec16cdb88d412e52a1af374a..fdf08704938294eb697327697b7d44b2
  
  typedef struct _MANAGER_CCB
  {
-@@ -377,6 +479,19 @@ typedef struct _FLT_CCB
+@@ -377,6 +479,26 @@ typedef struct _FLT_CCB
  
  } FLT_CCB, *PFLT_CCB;
  
@@ -14409,10 +14906,17 @@ index f9eea36e32cf8f8fec16cdb88d412e52a1af374a..fdf08704938294eb697327697b7d44b2
 +extern LIST_ENTRY FilterList;
 +extern ERESOURCE FilterListLock;
 +
-+NTSTATUS FltpInitializeFilterList(VOID);
-+VOID FltpDeleteFilterList(VOID);
++/* Modified 2026-12-21 by Kundows contributors: resident name lookup and
++ * counted query string validation. Only DriverEntry can roll back the table. */
++_IRQL_requires_(PASSIVE_LEVEL)
++CODE_SEG("INIT") NTSTATUS FltpInitializeFilterList(VOID);
++_IRQL_requires_(PASSIVE_LEVEL)
++CODE_SEG("INIT") VOID FltpDeleteFilterList(VOID);
 +VOID FltpEnableRegistration(VOID);
 +BOOLEAN FltpRegistrationReady(VOID);
++
++_IRQL_requires_max_(APC_LEVEL)
++BOOLEAN FltpEqualFilterNames(_In_ PCUNICODE_STRING First, _In_ PCUNICODE_STRING Second);
 +
 +/* Called with FilterListLock held exclusively. */
 +NTSTATUS FltpInstallUnload(_In_ PFLT_FILTER Filter, _In_ FLT_REGISTRATION_FLAGS Flags);
@@ -14421,7 +14925,7 @@ index f9eea36e32cf8f8fec16cdb88d412e52a1af374a..fdf08704938294eb697327697b7d44b2
  VOID
  FltpExInitializeRundownProtection(
      _Out_ PEX_RUNDOWN_REF RundownRef
-@@ -392,17 +507,6 @@ FltpExReleaseRundownProtection(
+@@ -392,17 +514,6 @@ FltpExReleaseRundownProtection(
      _Inout_ PEX_RUNDOWN_REF RundownRef
  );
  
@@ -14439,7 +14943,7 @@ index f9eea36e32cf8f8fec16cdb88d412e52a1af374a..fdf08704938294eb697327697b7d44b2
  
  NTSTATUS
  FltpGetBaseDeviceObjectName(
-@@ -446,6 +550,97 @@ FltpDeviceControlHandler(
+@@ -446,6 +557,144 @@ FltpDeviceControlHandler(
      _Inout_ PIRP Irp
  );
  
@@ -14500,8 +15004,53 @@ index f9eea36e32cf8f8fec16cdb88d412e52a1af374a..fdf08704938294eb697327697b7d44b2
 +    _Out_ PULONG BytesReturned
 +);
 +
-+#define FLTMGR_AGGREGATE_INDEX
++/* WS03 SP1 exposes class 2 but not its public layout. Counted strings
++ * follow the selected arm, even when it is shorter than the union. */
++typedef struct _FLTP_AGGREGATE_STANDARD_INFORMATION
++{
++    ULONG NextEntryOffset;
++    ULONG Flags;
++    union
++    {
++        struct
++        {
++            ULONG Flags;
++            ULONG FrameID;
++            ULONG NumberOfInstances;
++            USHORT FilterNameLength;
++            USHORT FilterNameBufferOffset;
++            USHORT FilterAltitudeLength;
++            USHORT FilterAltitudeBufferOffset;
++        } MiniFilter;
++        struct
++        {
++            ULONG Flags;
++            USHORT FilterNameLength;
++            USHORT FilterNameBufferOffset;
++            USHORT FilterAltitudeLength;
++            USHORT FilterAltitudeBufferOffset;
++        } LegacyFilter;
++    } Type;
++} FLTP_AGGREGATE_STANDARD_INFORMATION, *PFLTP_AGGREGATE_STANDARD_INFORMATION;
 +
++C_ASSERT(FIELD_OFFSET(FILTER_FULL_INFORMATION, FilterNameBuffer) == 14);
++C_ASSERT(FLTFL_AGGREGATE_INFO_IS_MINIFILTER == 1 && FLTFL_AGGREGATE_INFO_IS_LEGACYFILTER == 2);
++C_ASSERT(RTL_SIZEOF_THROUGH_FIELD(FILTER_AGGREGATE_BASIC_INFORMATION, Type.MiniFilter) == 24);
++C_ASSERT(RTL_SIZEOF_THROUGH_FIELD(FILTER_AGGREGATE_BASIC_INFORMATION, Type.LegacyFilter) == 12);
++C_ASSERT(FIELD_OFFSET(FLTP_AGGREGATE_STANDARD_INFORMATION, Type) == 8);
++C_ASSERT(RTL_SIZEOF_THROUGH_FIELD(FLTP_AGGREGATE_STANDARD_INFORMATION, Type.MiniFilter) == 28);
++C_ASSERT(RTL_SIZEOF_THROUGH_FIELD(FLTP_AGGREGATE_STANDARD_INFORMATION, Type.LegacyFilter) == 20);
++
++static __inline BOOLEAN
++FltpValidFilterQueryString(_In_opt_ PCUNICODE_STRING String)
++{
++    return String && !(String->Length % sizeof(WCHAR)) &&
++           !(String->MaximumLength % sizeof(WCHAR)) &&
++           String->Length <= String->MaximumLength &&
++           (!String->MaximumLength || String->Buffer != NULL);
++}
++
++_IRQL_requires_max_(APC_LEVEL)
 +NTSTATUS
 +FltpQueryMiniIndex(
 +    _Inout_ PULONG Index,
@@ -14511,9 +15060,11 @@ index f9eea36e32cf8f8fec16cdb88d412e52a1af374a..fdf08704938294eb697327697b7d44b2
 +    _Out_ PULONG BytesReturned
 +);
 +
++_IRQL_requires_max_(APC_LEVEL)
 +NTSTATUS
-+FltpQueryAggregateBasic(
++FltpQueryAggregateIndex(
 +    _In_ ULONG Index,
++    _In_ FILTER_INFORMATION_CLASS InformationClass,
 +    _Out_writes_bytes_to_opt_(BufferSize, *BytesReturned) PVOID Buffer,
 +    _In_ ULONG BufferSize,
 +    _Out_ PULONG BytesReturned
@@ -14537,7 +15088,7 @@ index f9eea36e32cf8f8fec16cdb88d412e52a1af374a..fdf08704938294eb697327697b7d44b2
  NTSTATUS
  FltpDispatchHandler(
      _In_ PDEVICE_OBJECT DeviceObject,
-@@ -469,4 +664,7 @@ FltpSetupCommunicationObjects(
+@@ -469,4 +718,7 @@ FltpSetupCommunicationObjects(
      _In_ PDRIVER_OBJECT DriverObject
  );
  

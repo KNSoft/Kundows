@@ -1,7 +1,25 @@
 # Filter Manager — NT 5.2 development
 
-**70 source layers.** `fltmgr.sys` and `fltlib.dll` target `NTDDI_WS03SP1`.
+**74 source layers.** `fltmgr.sys` and `fltlib.dll` target `NTDDI_WS03SP1`.
 `DLL_EXPORT_VERSION=0x600` sets the export level, not the target OS.
+
+**Layer 71 — `fltmc filters` (default).** `fltmgr.sys` and `fltmc.exe` **must come from the same build**.
+Layer 70 tests and ISOs do not cover later layers. See the [layer reviews](Development/ReviewIndex.md).
+
+- The CLI first requests `FilterAggregateStandardInformation` (class 2): 28-byte minifilter headers
+  and 20-byte legacy headers. By-name queries support only minifilters. Scope: a single frame and valid, supported data.
+- Any negative HRESULT from class 2 `FilterFindFirst` triggers a retry with `FilterFullInformation`.
+  The CLI never grows its 1024-byte buffer. If the buffer is too small for `FilterFindNext`, API callers
+  can retry with a larger buffer on the same handle.
+- At layer 71, legacy altitudes are empty.
+- **Layer 72.** FltMgr derives legacy altitudes from the driver's service `Group` only in permitted
+  `PASSIVE_LEVEL` query contexts. Missing, unrecognized or unreadable groups yield an empty altitude.
+- **Layer 73.** Only `fltmc filters` diagnostics change: a final `0x80070002` from First or Next
+  reports that FltMgr is not loaded. For other failures the CLI requests the system message for
+  the full HRESULT; if that fails, it prints the HRESULT and the lookup error.
+- **Layer 74.** `FltGetFilterFromName` and `FltGetVolumeInstanceFromName` compare names at or below
+  `APC_LEVEL` using a resident uppercase map built at `PASSIVE_LEVEL`. Both reject odd `Length` or
+  `MaximumLength`, `Length > MaximumLength` and a missing buffer with nonzero capacity.
 
 **Layer 70 (source).** Both modes manage passive minifilters. Native **OFF** (default) publishes
 no volumes. **ON** adds instances and four context types on eligible, already mounted FastFAT volumes.
@@ -93,26 +111,12 @@ must accept and call `FltUnregisterFilter`, which waits for references but does 
 See the [maintenance notes](Development/STATUS.md) and [review index](Development/ReviewIndex.md).
 Use separate checkouts for [RC2](README-S.md#reproduce-the-historical-rc2-receipt) and the [eleven-layer series](README-S.md#reproduce).
 
-For a reviewed checkout option (if supplied), start from layer 70 and select **one**. Never stack options.
-The default build ignores `Development/Options/`; `Overlay` omits that directory.
-This example covers passive registration with `FLT_REGISTRATION` 2.00, 2.02 or 2.03.
-For other options, replace `RegistrationCompat/layer.json` below with `Setup/layer.json` (SetupAPI `AddService` cleanup)
-or `InstanceFirstOrder/layer.json` (preserve the byte count on `FilterInstanceFindFirst` open/bind failure for valid filter names).
-`InstanceSdkStrict/layer.json` is a standalone, header-only option: for Win8+ targets it adds `SupportedFeatures`
-to both instance aggregate variants and selects `FLT_REGISTRATION` 2.03.
-The layer 70 runtime still rejects `InstanceAggregateStandardInformation` queries and 2.02 registrations.
-From the checkout root, create and verify a separate package (`../Opt` must not exist):
-
-```bat
-python -IB Build/IntegrateFilterManager.py pack ../Opt Upstream/ReactOS/Patches/Storage/FilterManager/Development/Options/RegistrationCompat/layer.json
-python -IB ../Opt/Overlay/Build/IntegrateFilterManager.py --repo . verify
-```
-
-[Use the new overlay](Development/STATUS.md) only on a fresh S checkout with ReactOS at the pin.
+Use the retained `Development/Options/` only at commit `0b25b85248cc54431ac0466afb6404ee942bad89`
+or in a separate layer 70 checkout. Never stack options.
 
 ## Source identity
 
-ReactOS tree **`a625574ba4f6af25b437f12b0eedde3b9d7286fa`**.
+ReactOS tree **`1ded5d67ebde3f4add4d6be4155d0849d8d15a55`**.
 Kundows S `bcfeceb2b8d2def8737bce9ffb3c7e93756b2589`, ReactOS pin `4fbbefd614b218afd3f0cbf09aa32998ea3ad7a6`.
 For i386/amd64 the [single Series](../../Series.tsv) selects 18 rows through 005 and
 [one aggregate from 010](010-NativeDevelopment.patch). Never apply the archived diffs separately.
@@ -121,8 +125,8 @@ The [source ledger](Development/layers.json) records layer order, hashes and tre
 | Input | SHA-256 |
 | --- | --- |
 | Series | `c251607c93de00606a1771d4957b011525743f4302c40de21fa28b59bb5182ba` |
-| Aggregate | `485dcb9125be20b59237247762ace5b4e5c878a71d8e0b4cc1c0efb726562310` |
-| Layer lock | `a1accda054f7617023a0840bbf45a7c2d36abc34e77cb453c74a49572b809b64` |
+| Aggregate | `b2b4432037b745dc78828b4364304fe6bb509c6be55b284eab42e487e94bd524` |
+| Layer lock | `b062d3d9020c0aaa668c6b8913f679e8970ca9e180141c6588322f80db276d7a` |
 
 [Scope, attribution, verification and updates](Development/STATUS.md) ·
 [Kundows MIT](Development/licenses/Kundows-MIT.txt) · [ReactOS COPYING](Development/licenses/ReactOS-COPYING).

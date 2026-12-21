@@ -1,0 +1,388 @@
+diff --git a/drivers/filters/fltmgr/Aggregate.c b/drivers/filters/fltmgr/Aggregate.c
+index 0515b5e660c05770e42c5d34415256bac5ff25a9..ff7dd0b7bcfe47149716b94468e8abb3e197303a 100644
+--- a/drivers/filters/fltmgr/Aggregate.c
++++ b/drivers/filters/fltmgr/Aggregate.c
+@@ -25,10 +25,119 @@
+ #include "fltmgr.h"
+ #include "fltmgrint.h"
+ 
++/* Legacy Standard reports literal group altitudes, independent of load order.
++ * FSFilter Infrastructure has no mapping. */
++static const struct
++{
++    UNICODE_STRING Group;
++    UNICODE_STRING Altitude;
++} FltpLegacyGroups[] =
++{
++    { RTL_CONSTANT_STRING(L"FSFilter System"),                    RTL_CONSTANT_STRING(L"29998.99") },
++    { RTL_CONSTANT_STRING(L"FSFilter Bottom"),                    RTL_CONSTANT_STRING(L"49998.99") },
++    { RTL_CONSTANT_STRING(L"FSFilter Copy Protection"),           RTL_CONSTANT_STRING(L"69998.99") },
++    { RTL_CONSTANT_STRING(L"FSFilter Security Enhancer"),         RTL_CONSTANT_STRING(L"89998.99") },
++    { RTL_CONSTANT_STRING(L"FSFilter Open File"),                 RTL_CONSTANT_STRING(L"109998.99") },
++    { RTL_CONSTANT_STRING(L"FSFilter Physical Quota Management"), RTL_CONSTANT_STRING(L"129998.99") },
++    { RTL_CONSTANT_STRING(L"FSFilter Virtualization"),            RTL_CONSTANT_STRING(L"139998.99") },
++    { RTL_CONSTANT_STRING(L"FSFilter Encryption"),                RTL_CONSTANT_STRING(L"149998.99") },
++    { RTL_CONSTANT_STRING(L"FSFilter Compression"),               RTL_CONSTANT_STRING(L"169998.99") },
++    { RTL_CONSTANT_STRING(L"FSFilter Imaging"),                   RTL_CONSTANT_STRING(L"174998.99") },
++    { RTL_CONSTANT_STRING(L"FSFilter HSM"),                       RTL_CONSTANT_STRING(L"189998.99") },
++    { RTL_CONSTANT_STRING(L"FSFilter Cluster File System"),       RTL_CONSTANT_STRING(L"209998.99") },
++    { RTL_CONSTANT_STRING(L"FSFilter System Recovery"),           RTL_CONSTANT_STRING(L"229998.99") },
++    { RTL_CONSTANT_STRING(L"FSFilter Quota Management"),          RTL_CONSTANT_STRING(L"249998.99") },
++    { RTL_CONSTANT_STRING(L"FSFilter Content Screener"),          RTL_CONSTANT_STRING(L"269998.99") },
++    { RTL_CONSTANT_STRING(L"FSFilter Continuous Backup"),         RTL_CONSTANT_STRING(L"289998.99") },
++    { RTL_CONSTANT_STRING(L"FSFilter Replication"),               RTL_CONSTANT_STRING(L"309998.99") },
++    { RTL_CONSTANT_STRING(L"FSFilter Anti-Virus"),                RTL_CONSTANT_STRING(L"329998.99") },
++    { RTL_CONSTANT_STRING(L"FSFilter Undelete"),                  RTL_CONSTANT_STRING(L"349998.99") },
++    { RTL_CONSTANT_STRING(L"FSFilter Activity Monitor"),          RTL_CONSTANT_STRING(L"389998.99") },
++    { RTL_CONSTANT_STRING(L"FSFilter Top"),                       RTL_CONSTANT_STRING(L"409998.99") },
++    { RTL_CONSTANT_STRING(L"Filter"),                             RTL_CONSTANT_STRING(L"429998.99") }
++};
++
++/* Only a complete match replaces the caller's empty altitude with static data. */
++_IRQL_requires_max_(PASSIVE_LEVEL)
++CODE_SEG("PAGE")
++static DECLSPEC_NOINLINE VOID
++FltpReadLegacyAltitude(_In_ PCUNICODE_STRING Service, _Inout_ PUNICODE_STRING Altitude)
++{
++    static const WCHAR Services[] = L"\\Registry\\Machine\\System\\CurrentControlSet\\Services\\";
++    const ULONG Header = FIELD_OFFSET(KEY_VALUE_PARTIAL_INFORMATION, Data);
++    UNICODE_STRING ValueName = RTL_CONSTANT_STRING(L"Group");
++    UNICODE_STRING Path, Group;
++    OBJECT_ATTRIBUTES Attributes;
++    union
++    {
++        WCHAR Path[RTL_NUMBER_OF(Services) + FILTER_NAME_MAX_CHARS];
++        UCHAR Query[0x140];
++        KEY_VALUE_PARTIAL_INFORMATION Value;
++    } Storage;
++    ULONG Returned = 0, i;
++    HANDLE Key;
++    NTSTATUS Status;
++
++    PAGED_CODE();
++    /* A service is one counted key component. ReactOS built-in drivers can
++     * have an object path here instead of a service name. */
++    if (!FltpValidFilterQueryString(Service) || !Service->Length ||
++        Service->Length > FILTER_NAME_MAX_BYTES)
++        return;
++    for (i = 0; i < Service->Length / sizeof(WCHAR); ++i)
++        if (!Service->Buffer[i] || Service->Buffer[i] == L'\\')
++            return;
++
++    RtlInitEmptyUnicodeString(&Path, Storage.Path, sizeof(Storage.Path));
++    if (!NT_SUCCESS(RtlAppendUnicodeToString(&Path, Services)) ||
++        !NT_SUCCESS(RtlAppendUnicodeStringToString(&Path, Service)))
++        return;
++    InitializeObjectAttributes(&Attributes, &Path, OBJ_KERNEL_HANDLE | OBJ_CASE_INSENSITIVE,
++                               NULL, NULL);
++
++    /* Normal APC disable makes same-thread registry callbacks fail the
++     * caller's entry check, including callbacks during close. */
++    KeEnterCriticalRegion();
++    Status = ZwOpenKey(&Key, KEY_QUERY_VALUE, &Attributes);
++    if (NT_SUCCESS(Status))
++    {
++        NTSTATUS CloseStatus;
++
++        /* The open consumed the path. Reuse its stack space for one aligned query. */
++        Status = ZwQueryValueKey(Key, &ValueName, KeyValuePartialInformation,
++                                 Storage.Query, sizeof(Storage.Query), &Returned);
++        CloseStatus = ZwClose(Key);
++        if (!NT_SUCCESS(CloseStatus))
++            Status = CloseStatus;
++    }
++    KeLeaveCriticalRegion();
++
++    if (!NT_SUCCESS(Status) || Returned < Header || Returned > sizeof(Storage.Query) ||
++        Storage.Value.Type != REG_SZ || Storage.Value.DataLength != Returned - Header ||
++        Storage.Value.DataLength < 2 * sizeof(WCHAR) || Storage.Value.DataLength % sizeof(WCHAR))
++        return;
++    Group.Buffer = (PWCHAR)Storage.Value.Data;
++    Group.MaximumLength = (USHORT)Storage.Value.DataLength;
++    Group.Length = (USHORT)(Group.MaximumLength - sizeof(WCHAR));
++    if (Group.Buffer[Group.Length / sizeof(WCHAR)] != UNICODE_NULL)
++        return;
++    for (i = 0; i < Group.Length / sizeof(WCHAR); ++i)
++        if (!Group.Buffer[i])
++            return;
++
++    for (i = 0; i < RTL_NUMBER_OF(FltpLegacyGroups); ++i)
++    {
++        if (RtlEqualUnicodeString(&Group, &FltpLegacyGroups[i].Group, TRUE))
++        {
++            *Altitude = FltpLegacyGroups[i].Altitude;
++            return;
++        }
++    }
++}
++
+ static NTSTATUS
+ FltpWriteLegacyRow(_In_ PDRIVER_OBJECT Driver,
+                    _In_ FILTER_INFORMATION_CLASS InformationClass,
+-                   _In_ PCUNICODE_STRING Altitude,
+                    _Out_writes_bytes_to_opt_(Size, *Bytes) PVOID Buffer,
+                    _In_ ULONG Size,
+                    _Out_ PULONG Bytes)
+@@ -38,6 +147,7 @@ FltpWriteLegacyRow(_In_ PDRIVER_OBJECT Driver,
+     const USHORT Offset = Standard
+                           ? RTL_SIZEOF_THROUGH_FIELD(FLTP_AGGREGATE_STANDARD_INFORMATION, Type.LegacyFilter)
+                           : RTL_SIZEOF_THROUGH_FIELD(FILTER_AGGREGATE_BASIC_INFORMATION, Type.LegacyFilter);
++    UNICODE_STRING Altitude = {0};
+     ULONG First, End, Required;
+     USHORT Length, AltitudeOffset = 0;
+ 
+@@ -53,12 +163,17 @@ FltpWriteLegacyRow(_In_ PDRIVER_OBJECT Driver,
+     Required = Offset + Length;
+     if (Standard)
+     {
+-        if (!FltpValidFilterQueryString(Altitude))
+-            return STATUS_INVALID_DEVICE_STATE;
+         if (Required > MAXUSHORT)
+             return STATUS_INTEGER_OVERFLOW;
+         AltitudeOffset = (USHORT)Required;
+-        Required += Altitude->Length;
++
++        /* ReactOS: query only outside list and CCB locks. At APC_LEVEL,
++         * with APCs disabled or in recursive file I/O (including FSRTL
++         * top-level markers), report a valid empty altitude at the row end. */
++        if (KeGetCurrentIrql() == PASSIVE_LEVEL && !KeAreApcsDisabled() &&
++            !IoGetTopLevelIrp() && Driver->DriverExtension)
++            FltpReadLegacyAltitude(&Driver->DriverExtension->ServiceKeyName, &Altitude);
++        Required += Altitude.Length;
+     }
+     *Bytes = Required;
+     if (Size < Required)
+@@ -72,7 +187,7 @@ FltpWriteLegacyRow(_In_ PDRIVER_OBJECT Driver,
+         Info->Type.LegacyFilter.Flags = 0;
+         Info->Type.LegacyFilter.FilterNameLength = Length;
+         Info->Type.LegacyFilter.FilterNameBufferOffset = Offset;
+-        Info->Type.LegacyFilter.FilterAltitudeLength = Altitude->Length;
++        Info->Type.LegacyFilter.FilterAltitudeLength = Altitude.Length;
+         Info->Type.LegacyFilter.FilterAltitudeBufferOffset = AltitudeOffset;
+     }
+     else
+@@ -85,23 +200,27 @@ FltpWriteLegacyRow(_In_ PDRIVER_OBJECT Driver,
+     }
+     if (Length)
+         RtlCopyMemory((PUCHAR)Buffer + Offset, Name->Buffer + First, Length);
+-    if (Standard && Altitude->Length)
+-        RtlCopyMemory((PUCHAR)Buffer + AltitudeOffset, Altitude->Buffer, Altitude->Length);
++    if (Altitude.Length)
++        RtlCopyMemory((PUCHAR)Buffer + AltitudeOffset, Altitude.Buffer, Altitude.Length);
+     return STATUS_SUCCESS;
+ }
+ 
++/* A mini hit completes the row here. A legacy hit transfers just the selected
++ * slot's reference, even when another slot names the same driver. */
+ static NTSTATUS
+-FltpQueryAggregateRow(_In_reads_(Count) PDRIVER_OBJECT *Drivers,
++FltpQueryAggregateRow(_Inout_updates_(Count) PDRIVER_OBJECT *Drivers,
+                       _In_ ULONG Count, _In_ ULONG Index,
+                       _In_ FILTER_INFORMATION_CLASS InformationClass,
+                       _Out_writes_bytes_to_opt_(Size, *Bytes) PVOID Buffer,
+-                      _In_ ULONG Size, _Out_ PULONG Bytes)
++                      _In_ ULONG Size, _Out_ PULONG Bytes,
++                      _Outptr_result_maybenull_ PDRIVER_OBJECT *Legacy)
+ {
+-    static const UNICODE_STRING Unmapped = {0};
+-    PDRIVER_OBJECT Legacy;
+-    ULONG i, Frame = Count, Above;
++    ULONG i, Frame = Count, Above, Slot;
+     NTSTATUS Status;
+ 
++    *Bytes = 0;
++    *Legacy = NULL;
++
+     /* The I/O manager lists registrations oldest first. Later registrations
+      * sit above the frame, identified by its driver object. */
+     for (i = 0; i < Count; ++i)
+@@ -118,7 +237,7 @@ FltpQueryAggregateRow(_In_reads_(Count) PDRIVER_OBJECT *Drivers,
+ 
+     Above = Count - Frame - 1;
+     if (Index < Above)
+-        Legacy = Drivers[Count - 1 - Index];
++        Slot = Count - 1 - Index;
+     else
+     {
+         Index -= Above;
+@@ -127,12 +246,12 @@ FltpQueryAggregateRow(_In_reads_(Count) PDRIVER_OBJECT *Drivers,
+             return Status;
+         if (Index >= Frame)
+             return STATUS_NO_MORE_ENTRIES;
+-        Legacy = Drivers[Frame - 1 - Index];
++        Slot = Frame - 1 - Index;
+     }
+ 
+-    /* A Group mapping here must be safe at APC_LEVEL. Unmapped drivers
+-     * still report the altitude offset immediately after the name. */
+-    return FltpWriteLegacyRow(Legacy, InformationClass, &Unmapped, Buffer, Size, Bytes);
++    *Legacy = Drivers[Slot];
++    Drivers[Slot] = NULL;
++    return STATUS_SUCCESS;
+ }
+ 
+ CODE_SEG("PAGE")
+@@ -151,6 +270,7 @@ FltpQueryAggregateIndex(_In_ ULONG Index,
+     *BytesReturned = 0;
+     for (Attempt = 0; ; ++Attempt)
+     {
++        PDRIVER_OBJECT Legacy = NULL;
+         ULONG Count = 0, Held;
+         BOOLEAN Grow = FALSE;
+ 
+@@ -164,18 +284,28 @@ FltpQueryAggregateIndex(_In_ ULONG Index,
+             Held = min(Count, Capacity);
+             if (Status == STATUS_SUCCESS && Count <= Capacity)
+                 Status = FltpQueryAggregateRow(Drivers, Count, Index, InformationClass,
+-                                               Buffer, BufferSize, BytesReturned);
++                                               Buffer, BufferSize, BytesReturned, &Legacy);
+             else if (Status == STATUS_BUFFER_TOO_SMALL && Count > Capacity)
+                 Grow = TRUE;
+             else
+                 Status = STATUS_INVALID_DEVICE_STATE;
+             while (Held)
+-                ObDereferenceObject(Drivers[--Held]);
++            {
++                PDRIVER_OBJECT Driver = Drivers[--Held];
++                if (Driver)
++                    ObDereferenceObject(Driver);
++            }
+         }
+         else if (NT_SUCCESS(Status))
+             Status = STATUS_INVALID_DEVICE_STATE;
+         if (Drivers != Local)
+             ExFreePoolWithTag(Drivers, FM_TAG_DRIVER_LIST);
++        if (Legacy)
++        {
++            Status = FltpWriteLegacyRow(Legacy, InformationClass, Buffer, BufferSize, BytesReturned);
++            ObDereferenceObject(Legacy);
++            return Status;
++        }
+         if (!Grow)
+             return Status;
+         if (Attempt == 3)
+diff --git a/drivers/filters/fltmgr/Dispatch.c b/drivers/filters/fltmgr/Dispatch.c
+index 18a162c65e2ec183c71cb0821c9467594e83b216..ef33f873bb4e28a64a42219ca6c71ef8fb99e0cd 100644
+--- a/drivers/filters/fltmgr/Dispatch.c
++++ b/drivers/filters/fltmgr/Dispatch.c
+@@ -4,6 +4,7 @@
+ * FILE:            drivers/filters/fltmgr/Dispatch.c
+ * PURPOSE:         Contains dispatch handler routines
+ * PROGRAMMERS:     Ged Murphy (gedmurphy@reactos.org)
++* MODIFIED:        2026-12-21, Kundows contributors: versioned filter search cursor
+ */
+ 
+ /* INCLUDES ******************************************************************/
+@@ -35,6 +36,7 @@ typedef struct _FLT_QUERY_CCB
+         {
+             FAST_MUTEX Lock;
+             ULONG NextIndex;
++            ULONGLONG Generation;
+         } Search;
+         struct
+         {
+@@ -124,6 +126,7 @@ FltpOpenQuery(_In_ PDEVICE_OBJECT DeviceObject, _Inout_ PIRP Irp, _In_ PIO_STACK
+     {
+         ExInitializeFastMutex(&Ccb->Search.Lock);
+         Ccb->Search.NextIndex = 0;
++        Ccb->Search.Generation = 0;
+     }
+     else
+     {
+@@ -197,6 +200,59 @@ FltpQueryInstanceInformation(PFLT_QUERY_CCB Ccb, ULONG Code, ULONG InputSize,
+     return Status;
+ }
+ 
++static NTSTATUS
++FltpQueryFilterSearch(PFLT_QUERY_CCB Ccb, ULONG Code, FILTER_INFORMATION_CLASS Class,
++                      PVOID Buffer, ULONG Size, PULONG Bytes)
++{
++    const BOOLEAN First = Code == IOCTL_FILTER_FIND_FIRST;
++    ULONG Attempt;
++
++    for (Attempt = 0; Attempt < 4; ++Attempt)
++    {
++        ULONGLONG Generation;
++        ULONG Index, Returned = 0;
++        BOOLEAN Advance;
++        NTSTATUS Status;
++
++        ExAcquireFastMutex(&Ccb->Search.Lock);
++        Generation = Ccb->Search.Generation;
++        Index = First ? 0 : Ccb->Search.NextIndex;
++        ExReleaseFastMutex(&Ccb->Search.Lock);
++
++        /* Restore the caller's IRQL for legacy Group lookup. A previous
++         * attempt may have overwritten Class in the METHOD_BUFFERED input. */
++        Status = FltEnumerateFilterInformation(Index, Class, Buffer, Size, &Returned);
++
++        ExAcquireFastMutex(&Ccb->Search.Lock);
++        if (Generation != Ccb->Search.Generation)
++        {
++            ExReleaseFastMutex(&Ccb->Search.Lock);
++            continue; /* Even an error or required size belongs to the old cursor. */
++        }
++
++        /* An empty aggregate result consumes no row. First still resets
++         * the iterator on failure, even if its numeric value is unchanged. */
++        if (NT_SUCCESS(Status) && Returned > Size)
++            Status = STATUS_INVALID_BUFFER_SIZE;
++        Advance = NT_SUCCESS(Status) && Returned != 0;
++        if (First || Advance)
++        {
++            if (Generation == (ULONGLONG)-1 || Index == MAXULONG)
++                Status = STATUS_INTEGER_OVERFLOW;
++            else
++            {
++                Ccb->Search.NextIndex = Advance ? Index + 1 : 0;
++                ++Ccb->Search.Generation;
++            }
++        }
++        ExReleaseFastMutex(&Ccb->Search.Lock);
++        *Bytes = Returned;
++        return Status;
++    }
++    *Bytes = 0;
++    return STATUS_RETRY;
++}
++
+ static NTSTATUS
+ FltpQueryInformation(_Inout_ PIRP Irp, _In_ PIO_STACK_LOCATION Stack)
+ {
+@@ -252,25 +308,26 @@ FltpQueryInformation(_Inout_ PIRP Irp, _In_ PIO_STACK_LOCATION Stack)
+         Status = FltpQueryInstanceInformation(Ccb, Code, Stack->Parameters.DeviceIoControl.InputBufferLength,
+                                               Buffer, Size, &Returned);
+     }
++    else if (Ccb->Type == FLT_CTL_FILTER_SEARCH)
++    {
++        Status = FltpQueryFilterSearch(Ccb, Code, (FILTER_INFORMATION_CLASS)Class, Buffer, Size, &Returned);
++        if (Status == STATUS_RETRY)
++            Irp->Flags &= ~IRP_INPUT_OPERATION;
++    }
+     else
+     {
+         ULONG Index;
+-        BOOLEAN VolumeQuery = (Ccb->Type == FLT_CTL_VOLUME_SEARCH);
+ 
+-        if (!VolumeQuery && Ccb->Type != FLT_CTL_FILTER_SEARCH)
++        if (Ccb->Type != FLT_CTL_VOLUME_SEARCH)
+             return STATUS_INVALID_HANDLE;
+-        if (VolumeQuery && (Class != FLT_CTL_QUERY_VOLUME_BASIC ||
+-                            Stack->Parameters.DeviceIoControl.InputBufferLength != sizeof(Class)))
++        if (Class != FLT_CTL_QUERY_VOLUME_BASIC ||
++            Stack->Parameters.DeviceIoControl.InputBufferLength != sizeof(Class))
+             return STATUS_INVALID_PARAMETER;
+ 
+         ExAcquireFastMutex(&Ccb->Search.Lock);
+         Index = Code == IOCTL_FILTER_FIND_FIRST ? 0 : Ccb->Search.NextIndex;
+-        if (VolumeQuery)
+-            Status = FltpQueryVolumeIndex(FltpDiskFrame(), Index, FilterVolumeBasicInformation,
+-                                         Buffer, Size, &Returned);
+-        else
+-            Status = FltEnumerateFilterInformation(Index, (FILTER_INFORMATION_CLASS)Class,
+-                                                   Buffer, Size, &Returned);
++        Status = FltpQueryVolumeIndex(FltpDiskFrame(), Index, FilterVolumeBasicInformation,
++                                     Buffer, Size, &Returned);
+         if (NT_SUCCESS(Status))
+             Ccb->Search.NextIndex = Index + 1;
+         ExReleaseFastMutex(&Ccb->Search.Lock);

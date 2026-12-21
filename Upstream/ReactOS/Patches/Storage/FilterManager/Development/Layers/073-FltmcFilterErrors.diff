@@ -1,0 +1,375 @@
+diff --git a/base/applications/fltmc/fltmc.cpp b/base/applications/fltmc/fltmc.cpp
+index 4bfb80ab1bb9fcad2c4aca5033e198bb8a9bbf38..75682a8c38cb2500a1c10c5537d131ebdd3053ea 100644
+--- a/base/applications/fltmc/fltmc.cpp
++++ b/base/applications/fltmc/fltmc.cpp
+@@ -4,7 +4,7 @@
+ * FILE:        base/applications/fltmc/fltmc.cpp
+ * PURPOSE:     Control utility for file system filter drivers
+ * PROGRAMMERS: Copyright 2016 Ged Murphy (gedmurphy@gmail.com)
+-* MODIFIED:    2026-12-21 (Kundows) - Align filter columns, batch handling and fallback.
++* MODIFIED:    2026-12-21 (Kundows) - Align filter columns, batch handling, fallback and diagnostics.
+ */
+ 
+ // Please leave this temporary hack in place
+@@ -151,27 +151,23 @@ LoadAndPrintString(ULONG MessageId, ...)
+ }
+ 
+ void
+-PrintErrorText(_In_ ULONG ErrorCode)
++PrintErrorText(_In_ ULONG ErrorCode, bool FilterList = false)
+ {
+     if (FAILED(OutputStatus))
+         return;
++    if (!FilterList && HRESULT_FACILITY(ErrorCode) == FACILITY_WIN32)
++        ErrorCode = HRESULT_CODE(ErrorCode);
++
+     WCHAR Buffer[512];
+     if (FormatMessageW(FORMAT_MESSAGE_FROM_SYSTEM | FORMAT_MESSAGE_IGNORE_INSERTS,
+-                       0,
+-                       HRESULT_FACILITY(ErrorCode) == FACILITY_WIN32 ? HRESULT_CODE(ErrorCode) : ErrorCode,
+-                       0,
+-                       Buffer,
+-                       _countof(Buffer),
+-                       0))
+-    {
++                       0, ErrorCode, 0, Buffer, _countof(Buffer), 0))
+         Print(L"%ls\n", Buffer);
+-    }
+     else
+     {
+-        /* Some FltLib HRESULTs have no system text. The localized message
+-         * with the numeric code has already been printed. */
+         DWORD Error = GetLastError();
+-        if (Error != ERROR_MR_MID_NOT_FOUND)
++        if (FilterList)
++            LoadAndPrintString(IDS_ERROR_LOOKUP, (UINT)ErrorCode, (UINT)Error);
++        else if (Error != ERROR_MR_MID_NOT_FOUND)
+             OutputStatus = HRESULT_FROM_WIN32(Error ? Error : ERROR_INVALID_DATA);
+     }
+ }
+@@ -684,8 +680,14 @@ Enumerate(VIEW View, PCWSTR Name, bool &Printed)
+ static int
+ ReportError(UINT Id, HRESULT hr)
+ {
+-    LoadAndPrintString(Id, (UINT)hr);
+-    PrintErrorText(hr);
++    const bool FilterList = Id == IDS_ERROR_FILTERS;
++    if (FilterList && hr == HRESULT_FROM_WIN32(ERROR_FILE_NOT_FOUND))
++        LoadAndPrintString(IDS_FLTMGR_NOT_LOADED);
++    else
++    {
++        LoadAndPrintString(Id, (UINT)hr);
++        PrintErrorText(hr, FilterList);
++    }
+     return 1;
+ }
+ 
+diff --git a/base/applications/fltmc/lang/bg-BG.rc b/base/applications/fltmc/lang/bg-BG.rc
+index e52b893df781444bbd8022da98e192fbca964929..d41d545aac2b5646f597a910e1beb10e7ba4688c 100644
+--- a/base/applications/fltmc/lang/bg-BG.rc
++++ b/base/applications/fltmc/lang/bg-BG.rc
+@@ -1,3 +1,5 @@
++/* Modified by Kundows contributors on 2026-12-21 (GPL, see COPYING). */
++
+ LANGUAGE LANG_BULGARIAN, SUBLANG_DEFAULT
+ 
+ STRINGTABLE
+@@ -42,4 +44,6 @@ BEGIN
+     IDS_NO_VOLUMES            "Няма томове\n"
+     IDS_NO_INSTANCES          "Няма екземпляри\n"
+     IDS_INVALID_COMMAND       "Невалидна команда или аргументи: %ls\n"
++    IDS_FLTMGR_NOT_LOADED     "Филтрите не могат да се изброят, защото FltMgr не е зареден\n"
++    IDS_ERROR_LOOKUP          "Неуспешно търсене на системното съобщение за 0x%08X (грешка 0x%08X)\n"
+ END
+diff --git a/base/applications/fltmc/lang/cs-CZ.rc b/base/applications/fltmc/lang/cs-CZ.rc
+index 9dc0fa664d6facbf7345b599dab0a9fb1c536987..83882f8a038c960859bc28f975bd0aa4ea359399 100644
+--- a/base/applications/fltmc/lang/cs-CZ.rc
++++ b/base/applications/fltmc/lang/cs-CZ.rc
+@@ -1,3 +1,5 @@
++/* Modified by Kundows contributors on 2026-12-21 (GPL, see COPYING). */
++
+ LANGUAGE LANG_CZECH, SUBLANG_DEFAULT
+ 
+ STRINGTABLE
+@@ -42,4 +44,6 @@ BEGIN
+     IDS_NO_VOLUMES            "Nebyly nalezeny žádné svazky\n"
+     IDS_NO_INSTANCES          "Nebyly nalezeny žádné instance\n"
+     IDS_INVALID_COMMAND       "Neplatný příkaz nebo argumenty: %ls\n"
++    IDS_FLTMGR_NOT_LOADED     "Nelze vypsat filtry, protože není načten ovladač FltMgr\n"
++    IDS_ERROR_LOOKUP          "Nelze získat systémovou zprávu pro kód 0x%08X (chyba 0x%08X)\n"
+ END
+diff --git a/base/applications/fltmc/lang/de-DE.rc b/base/applications/fltmc/lang/de-DE.rc
+index e0b6d6a42bdfa80ba23d1afbedc5cef1d7f05467..c14e023ce5f820813ac54a5b000f48ab5dfbe6b8 100644
+--- a/base/applications/fltmc/lang/de-DE.rc
++++ b/base/applications/fltmc/lang/de-DE.rc
+@@ -1,3 +1,5 @@
++/* Modified by Kundows contributors on 2026-12-21 (GPL, see COPYING). */
++
+ LANGUAGE LANG_GERMAN, SUBLANG_NEUTRAL
+ 
+ STRINGTABLE
+@@ -42,4 +44,6 @@ BEGIN
+     IDS_NO_VOLUMES            "Keine Volumes gefunden\n"
+     IDS_NO_INSTANCES          "Keine Instanzen gefunden\n"
+     IDS_INVALID_COMMAND       "Ungültiger Befehl oder ungültige Argumente: %ls\n"
++    IDS_FLTMGR_NOT_LOADED     "Die Filter können nicht aufgelistet werden, da FltMgr nicht geladen ist\n"
++    IDS_ERROR_LOOKUP          "Die Systemmeldung für 0x%08X konnte nicht abgerufen werden (Fehler 0x%08X)\n"
+ END
+diff --git a/base/applications/fltmc/lang/en-US.rc b/base/applications/fltmc/lang/en-US.rc
+index 96c30aed8c791ba51c7968afde8e8a996d26d005..b10f8419cbb08a3b23d920a6d386cf201d429bef 100644
+--- a/base/applications/fltmc/lang/en-US.rc
++++ b/base/applications/fltmc/lang/en-US.rc
+@@ -1,3 +1,5 @@
++/* Modified by Kundows contributors on 2026-12-21 (GPL, see COPYING). */
++
+ LANGUAGE LANG_ENGLISH, SUBLANG_ENGLISH_US
+ 
+ STRINGTABLE
+@@ -42,4 +44,6 @@ BEGIN
+     IDS_NO_VOLUMES            "No volumes found\n"
+     IDS_NO_INSTANCES          "No instances found\n"
+     IDS_INVALID_COMMAND       "Invalid command or arguments: %ls\n"
++    IDS_FLTMGR_NOT_LOADED     "Cannot list filters because FltMgr is not loaded\n"
++    IDS_ERROR_LOOKUP          "System message lookup for 0x%08X failed (error 0x%08X)\n"
+ END
+diff --git a/base/applications/fltmc/lang/es-ES.rc b/base/applications/fltmc/lang/es-ES.rc
+index 99d80746557433d38e1e9c847e2bdbaa3e92e03b..9b96d6681d24cc20eadee32e866837f4ff0cece1 100644
+--- a/base/applications/fltmc/lang/es-ES.rc
++++ b/base/applications/fltmc/lang/es-ES.rc
+@@ -1,3 +1,5 @@
++/* Modified by Kundows contributors on 2026-12-21 (GPL, see COPYING). */
++
+ LANGUAGE LANG_SPANISH, SUBLANG_NEUTRAL
+ 
+ STRINGTABLE
+@@ -42,4 +44,6 @@ BEGIN
+     IDS_NO_VOLUMES            "No se encontraron volúmenes\n"
+     IDS_NO_INSTANCES          "No se encontraron instancias\n"
+     IDS_INVALID_COMMAND       "Comando o argumentos no válidos: %ls\n"
++    IDS_FLTMGR_NOT_LOADED     "No se pueden enumerar los filtros porque FltMgr no está cargado\n"
++    IDS_ERROR_LOOKUP          "No se pudo obtener el mensaje del sistema para 0x%08X (error 0x%08X)\n"
+ END
+diff --git a/base/applications/fltmc/lang/fr-FR.rc b/base/applications/fltmc/lang/fr-FR.rc
+index 8fcfcdf5a2a4f4d8c7d498c3bed595cf2879d8f5..20b23f5964466c085bdcec0c043e98af1b906761 100644
+--- a/base/applications/fltmc/lang/fr-FR.rc
++++ b/base/applications/fltmc/lang/fr-FR.rc
+@@ -1,3 +1,5 @@
++/* Modified by Kundows contributors on 2026-12-21 (GPL, see COPYING). */
++
+ LANGUAGE LANG_FRENCH, SUBLANG_NEUTRAL
+ 
+ STRINGTABLE
+@@ -42,4 +44,6 @@ BEGIN
+     IDS_NO_VOLUMES            "Aucun volume trouvé\n"
+     IDS_NO_INSTANCES          "Aucune instance trouvée\n"
+     IDS_INVALID_COMMAND       "Commande ou arguments non valides: %ls\n"
++    IDS_FLTMGR_NOT_LOADED     "Impossible de lister les filtres : FltMgr n'est pas chargé\n"
++    IDS_ERROR_LOOKUP          "Impossible d'obtenir le message système pour 0x%08X (erreur 0x%08X)\n"
+ END
+diff --git a/base/applications/fltmc/lang/it-IT.rc b/base/applications/fltmc/lang/it-IT.rc
+index 1f438eda52ac37ba5c59ef44fd61029aea4b2d6a..1cc58a7343aac0b548419311e77f3706d26e22c6 100644
+--- a/base/applications/fltmc/lang/it-IT.rc
++++ b/base/applications/fltmc/lang/it-IT.rc
+@@ -1,3 +1,5 @@
++/* Modified by Kundows contributors on 2026-12-21 (GPL, see COPYING). */
++
+ LANGUAGE LANG_ITALIAN, SUBLANG_NEUTRAL
+ 
+ STRINGTABLE
+@@ -42,4 +44,6 @@ BEGIN
+     IDS_NO_VOLUMES            "Nessun volume trovato\n"
+     IDS_NO_INSTANCES          "Nessuna istanza trovata\n"
+     IDS_INVALID_COMMAND       "Comando o argomenti non validi: %ls\n"
++    IDS_FLTMGR_NOT_LOADED     "Impossibile elencare i filtri perché FltMgr non è caricato\n"
++    IDS_ERROR_LOOKUP          "Impossibile recuperare il messaggio di sistema per 0x%08X (errore 0x%08X)\n"
+ END
+diff --git a/base/applications/fltmc/lang/ja-JP.rc b/base/applications/fltmc/lang/ja-JP.rc
+index 6735131823d190686ae58387f16b7ddf3e4d656e..3f68806538b33a501044ad78aeee983da01f163f 100644
+--- a/base/applications/fltmc/lang/ja-JP.rc
++++ b/base/applications/fltmc/lang/ja-JP.rc
+@@ -1,3 +1,5 @@
++/* Modified by Kundows contributors on 2026-12-21 (GPL, see COPYING). */
++
+ LANGUAGE LANG_JAPANESE, SUBLANG_DEFAULT
+ 
+ STRINGTABLE
+@@ -42,4 +44,6 @@ BEGIN
+     IDS_NO_VOLUMES            "ボリュームが見つかりません\n"
+     IDS_NO_INSTANCES          "インスタンスが見つかりません\n"
+     IDS_INVALID_COMMAND       "コマンドまたは引数が無効です: %ls\n"
++    IDS_FLTMGR_NOT_LOADED     "FltMgr が読み込まれていないため、フィルターを一覧表示できません\n"
++    IDS_ERROR_LOOKUP          "0x%08X のシステム メッセージを取得できませんでした (エラー 0x%08X)\n"
+ END
+diff --git a/base/applications/fltmc/lang/pl-PL.rc b/base/applications/fltmc/lang/pl-PL.rc
+index 944d6c22ebbcab83a42641e1ba3536b406224313..e67535833158b34aef5f4649dd4517fdf920df8c 100644
+--- a/base/applications/fltmc/lang/pl-PL.rc
++++ b/base/applications/fltmc/lang/pl-PL.rc
+@@ -1,3 +1,5 @@
++/* Modified by Kundows contributors on 2026-12-21 (GPL, see COPYING). */
++
+ LANGUAGE LANG_POLISH, SUBLANG_DEFAULT
+ 
+ STRINGTABLE
+@@ -42,4 +44,6 @@ BEGIN
+     IDS_NO_VOLUMES            "Nie znaleziono woluminów\n"
+     IDS_NO_INSTANCES          "Nie znaleziono wystąpień\n"
+     IDS_INVALID_COMMAND       "Nieprawidłowe polecenie lub argumenty: %ls\n"
++    IDS_FLTMGR_NOT_LOADED     "Nie można wyświetlić listy filtrów, ponieważ sterownik FltMgr nie jest załadowany\n"
++    IDS_ERROR_LOOKUP          "Nie można pobrać komunikatu systemowego dla kodu 0x%08X (błąd 0x%08X)\n"
+ END
+diff --git a/base/applications/fltmc/lang/ro-RO.rc b/base/applications/fltmc/lang/ro-RO.rc
+index 0e4d20af052776803629037373502e846d39bd3b..65a12e26d4b11a0c60ef57d1598ef11ab7896f33 100644
+--- a/base/applications/fltmc/lang/ro-RO.rc
++++ b/base/applications/fltmc/lang/ro-RO.rc
+@@ -4,6 +4,7 @@
+  * PURPOSE:     Romanian resource file
+  * TRANSLATORS: Copyright 2011-2019 Ștefan Fulea <stefan.fulea@mail.com>
+  *              Copyright 2023-2024 Andrei Miloiu <miloiuandrei@gmail.com>
++ * MODIFIED:    2026-12-21 (Kundows) - Filter list errors.
+  */
+ 
+ LANGUAGE LANG_ROMANIAN, SUBLANG_NEUTRAL
+@@ -50,4 +51,6 @@ BEGIN
+     IDS_NO_VOLUMES            "Nu s-au găsit volume\n"
+     IDS_NO_INSTANCES          "Nu s-au găsit instanțe\n"
+     IDS_INVALID_COMMAND       "Comandă sau argumente nevalide: %ls\n"
++    IDS_FLTMGR_NOT_LOADED     "Nu se pot lista filtrele deoarece FltMgr nu este încărcat\n"
++    IDS_ERROR_LOOKUP          "Nu s-a putut obține mesajul de sistem pentru codul 0x%08X (eroare 0x%08X)\n"
+ END
+diff --git a/base/applications/fltmc/lang/ru-RU.rc b/base/applications/fltmc/lang/ru-RU.rc
+index 298f632a453359c9c5a6aadbddb32ee765329eb9..001c50089df628d513b14c73807b1d2e639c49dd 100644
+--- a/base/applications/fltmc/lang/ru-RU.rc
++++ b/base/applications/fltmc/lang/ru-RU.rc
+@@ -1,3 +1,5 @@
++/* Modified by Kundows contributors on 2026-12-21 (GPL, see COPYING). */
++
+ LANGUAGE LANG_RUSSIAN, SUBLANG_DEFAULT
+ 
+ STRINGTABLE
+@@ -42,4 +44,6 @@ BEGIN
+     IDS_NO_VOLUMES            "Тома не найдены\n"
+     IDS_NO_INSTANCES          "Экземпляры не найдены\n"
+     IDS_INVALID_COMMAND       "Неверная команда или аргументы: %ls\n"
++    IDS_FLTMGR_NOT_LOADED     "Невозможно вывести список фильтров: драйвер FltMgr не загружен\n"
++    IDS_ERROR_LOOKUP          "Не удалось получить системное сообщение для кода 0x%08X (ошибка 0x%08X)\n"
+ END
+diff --git a/base/applications/fltmc/lang/sq-AL.rc b/base/applications/fltmc/lang/sq-AL.rc
+index cd7abc73ae7a7d418f6725d2d2892499cf9fdf7a..2b9fb5752dc59ca7667072790b9fb1b6c43ed25a 100644
+--- a/base/applications/fltmc/lang/sq-AL.rc
++++ b/base/applications/fltmc/lang/sq-AL.rc
+@@ -1,3 +1,5 @@
++/* Modified by Kundows contributors on 2026-12-21 (GPL, see COPYING). */
++
+ LANGUAGE LANG_ALBANIAN, SUBLANG_NEUTRAL
+ 
+ STRINGTABLE
+@@ -42,4 +44,6 @@ BEGIN
+     IDS_NO_VOLUMES            "Nuk u gjetën vëllime\n"
+     IDS_NO_INSTANCES          "Nuk u gjetën instanca\n"
+     IDS_INVALID_COMMAND       "Komandë ose argumente të pavlefshme: %ls\n"
++    IDS_FLTMGR_NOT_LOADED     "Filtrat nuk mund të listohen sepse FltMgr nuk është ngarkuar\n"
++    IDS_ERROR_LOOKUP          "Nuk mund të merret mesazhi i sistemit për kodin 0x%08X (gabimi 0x%08X)\n"
+ END
+diff --git a/base/applications/fltmc/lang/sv-SE.rc b/base/applications/fltmc/lang/sv-SE.rc
+index 3134b0221a4523d74f12f845043d6e3a07178a75..01d957a7187c7afad4f81acfa5a804e08683065a 100644
+--- a/base/applications/fltmc/lang/sv-SE.rc
++++ b/base/applications/fltmc/lang/sv-SE.rc
+@@ -1,3 +1,5 @@
++/* Modified by Kundows contributors on 2026-12-21 (GPL, see COPYING). */
++
+ LANGUAGE LANG_SWEDISH, SUBLANG_NEUTRAL
+ 
+ STRINGTABLE
+@@ -42,4 +44,6 @@ BEGIN
+     IDS_NO_VOLUMES            "Inga volymer hittades\n"
+     IDS_NO_INSTANCES          "Inga instanser hittades\n"
+     IDS_INVALID_COMMAND       "Ogiltigt kommando eller ogiltiga argument: %ls\n"
++    IDS_FLTMGR_NOT_LOADED     "Det går inte att lista filtren eftersom FltMgr inte är inläst\n"
++    IDS_ERROR_LOOKUP          "Det gick inte att hämta systemmeddelandet för 0x%08X (fel 0x%08X)\n"
+ END
+diff --git a/base/applications/fltmc/lang/tr-TR.rc b/base/applications/fltmc/lang/tr-TR.rc
+index 971566f0870190635e20ea37146eeec6b02f2141..cb6a8776998becab939c9e60478b64f2d5009bb5 100644
+--- a/base/applications/fltmc/lang/tr-TR.rc
++++ b/base/applications/fltmc/lang/tr-TR.rc
+@@ -1,4 +1,5 @@
+ /* TRANSLATOR: 2016 Erdem Ersoy (eersoy93) (erdemersoy [at] erdemersoy [dot] net) */
++/* Modified by Kundows contributors on 2026-12-21 (GPL, see COPYING). */
+ 
+ LANGUAGE LANG_TURKISH, SUBLANG_DEFAULT
+ 
+@@ -44,4 +45,6 @@ BEGIN
+     IDS_NO_VOLUMES            "Birim bulunamadı\n"
+     IDS_NO_INSTANCES          "Örnek bulunamadı\n"
+     IDS_INVALID_COMMAND       "Geçersiz komut veya bağımsız değişkenler: %ls\n"
++    IDS_FLTMGR_NOT_LOADED     "FltMgr yüklü olmadığından süzgeçler listelenemiyor\n"
++    IDS_ERROR_LOOKUP          "0x%08X için sistem iletisi alınamadı (hata 0x%08X)\n"
+ END
+diff --git a/base/applications/fltmc/lang/uk-UA.rc b/base/applications/fltmc/lang/uk-UA.rc
+index e924555c3f343cc71e7ae2dd55ad07f43f29213f..14c5178df5c8b24387730758125e266a97253b1f 100644
+--- a/base/applications/fltmc/lang/uk-UA.rc
++++ b/base/applications/fltmc/lang/uk-UA.rc
+@@ -1,3 +1,5 @@
++/* Modified by Kundows contributors on 2026-12-21 (GPL, see COPYING). */
++
+ LANGUAGE LANG_UKRAINIAN, SUBLANG_DEFAULT
+ 
+ STRINGTABLE
+@@ -42,4 +44,6 @@ BEGIN
+     IDS_NO_VOLUMES            "Томи не знайдено\n"
+     IDS_NO_INSTANCES          "Екземпляри не знайдено\n"
+     IDS_INVALID_COMMAND       "Неприпустима команда або аргументи: %ls\n"
++    IDS_FLTMGR_NOT_LOADED     "Не вдалося вивести список фільтрів: драйвер FltMgr не завантажено\n"
++    IDS_ERROR_LOOKUP          "Не вдалося отримати системне повідомлення для коду 0x%08X (помилка 0x%08X)\n"
+ END
+diff --git a/base/applications/fltmc/lang/zh-CN.rc b/base/applications/fltmc/lang/zh-CN.rc
+index 2a42122a710129b3ca9432d92b3a124835c543b7..4a9b2d4a3bb2e5a4497e94dc8b5244a9bd2e25ff 100644
+--- a/base/applications/fltmc/lang/zh-CN.rc
++++ b/base/applications/fltmc/lang/zh-CN.rc
+@@ -4,6 +4,7 @@
+  * PURPOSE:     Chinese (Simplified) resource file
+  * TRANSLATORS: Copyright 2018 Li Keqing <forucial@icloud.com>
+  *              Copyright 2021 Wu Haotian <rigoligo03@gmail.com>
++ * MODIFIED:    2026-12-21 (Kundows) - Filter list errors.
+  */
+ 
+ /* Improved by Wu Haotian <rigoligo03@gmail.com> */
+@@ -52,4 +53,6 @@ BEGIN
+     IDS_NO_VOLUMES            "未找到卷\n"
+     IDS_NO_INSTANCES          "未找到实例\n"
+     IDS_INVALID_COMMAND       "命令或参数无效: %ls\n"
++    IDS_FLTMGR_NOT_LOADED     "FltMgr 未加载，无法列出过滤驱动\n"
++    IDS_ERROR_LOOKUP          "无法获取 0x%08X 的系统消息（查询错误 0x%08X）\n"
+ END
+diff --git a/base/applications/fltmc/lang/zh-TW.rc b/base/applications/fltmc/lang/zh-TW.rc
+index 7884b2fee160a25cf55f39f322216dd1865fc692..8ca6f385cf009134529ae51924971c19bd44978e 100644
+--- a/base/applications/fltmc/lang/zh-TW.rc
++++ b/base/applications/fltmc/lang/zh-TW.rc
+@@ -1,4 +1,5 @@
+ /* Chinese Traditional translation by Chan Chilung (eason066@gmail.com) 2020 */
++/* Modified by Kundows contributors on 2026-12-21 (GPL, see COPYING). */
+ 
+ LANGUAGE LANG_CHINESE, SUBLANG_CHINESE_TRADITIONAL
+ 
+@@ -44,4 +45,6 @@ BEGIN
+     IDS_NO_VOLUMES            "找不到磁碟區\n"
+     IDS_NO_INSTANCES          "找不到執行個體\n"
+     IDS_INVALID_COMMAND       "命令或引數無效: %ls\n"
++    IDS_FLTMGR_NOT_LOADED     "FltMgr 尚未載入，無法列出篩選器\n"
++    IDS_ERROR_LOOKUP          "無法取得 0x%08X 的系統訊息（查詢錯誤 0x%08X）\n"
+ END
+diff --git a/base/applications/fltmc/resource.h b/base/applications/fltmc/resource.h
+index 7195dbec6a6c3c4e821ba89c9f7b8191a26b66c3..8638af89c1a83044e0cd48f3500d312e9d16a7de 100644
+--- a/base/applications/fltmc/resource.h
++++ b/base/applications/fltmc/resource.h
+@@ -1,3 +1,5 @@
++/* Modified by Kundows contributors on 2026-12-21 (GPL, see COPYING). */
++
+ #pragma once
+ 
+ #define IDS_USAGE                   0
+@@ -29,3 +31,5 @@
+ #define IDS_NO_VOLUMES              30
+ #define IDS_NO_INSTANCES            31
+ #define IDS_INVALID_COMMAND         32
++#define IDS_FLTMGR_NOT_LOADED       33
++#define IDS_ERROR_LOOKUP            34

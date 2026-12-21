@@ -422,6 +422,23 @@ def formal(lane, arch, files, selected, rows, pin, target):
             "source_index_and_HEAD_unchanged": True, "projection_visible_to_S_file_selection": True}
 
 
+def query_layer(rows):
+    """Recognize the contiguous filter-query series even when later layers follow."""
+    series = (
+        ("FilterQueryWinABI.patch", "4fb35654041681223eeffd90cca4bfa3c2cfa1d6"),
+        ("LegacyGroupAltitude.patch", "9db3ff9a9d61e1e9bc623805fd5bd31c485d1976"),
+        ("FltmcFilterErrors.patch", "d7edad5bf2ca3978d95028102574256fc1ea5306"),
+        ("ResidentNameComparison.patch", "1ded5d67ebde3f4add4d6be4155d0849d8d15a55"),
+    )
+    layer, before = 70, "a625574ba4f6af25b437f12b0eedde3b9d7286fa"
+    for row, (origin, after) in zip(rows[70:], series):
+        if (row.get("order") != layer + 1 or row.get("origin") != origin or
+                row.get("before_tree") != before or row.get("after_tree") != after):
+            break
+        layer, before = layer + 1, after
+    return layer
+
+
 def overview(rows, files):
     option = """
 For a reviewed checkout option (if supplied), start from layer 70 and select **one**. Never stack options.
@@ -441,11 +458,43 @@ python -IB ../Opt/Overlay/Build/IntegrateFilterManager.py --repo . verify
 
 [Use the new overlay](Development/STATUS.md) only on a fresh S checkout with ReactOS at the pin.
 """ if len(rows) == 70 else ""
+    query = ""
+    layer = query_layer(rows)
+    if layer >= 71:
+        query = """
+**Layer 71 — `fltmc filters` (default).** `fltmgr.sys` and `fltmc.exe` **must come from the same build**.
+Layer 70 tests and ISOs do not cover later layers. See the [layer reviews](Development/ReviewIndex.md).
+
+- The CLI first requests `FilterAggregateStandardInformation` (class 2): 28-byte minifilter headers
+  and 20-byte legacy headers. By-name queries support only minifilters. Scope: a single frame and valid, supported data.
+- Any negative HRESULT from class 2 `FilterFindFirst` triggers a retry with `FilterFullInformation`.
+  The CLI never grows its 1024-byte buffer. If the buffer is too small for `FilterFindNext`, API callers
+  can retry with a larger buffer on the same handle.
+- At layer 71, legacy altitudes are empty.
+"""
+        if layer >= 72:
+            query += """- **Layer 72.** FltMgr derives legacy altitudes from the driver's service `Group` only in permitted
+  `PASSIVE_LEVEL` query contexts. Missing, unrecognized or unreadable groups yield an empty altitude.
+"""
+        if layer >= 73:
+            query += """- **Layer 73.** Only `fltmc filters` diagnostics change: a final `0x80070002` from First or Next
+  reports that FltMgr is not loaded. For other failures the CLI requests the system message for
+  the full HRESULT; if that fails, it prints the HRESULT and the lookup error.
+"""
+        if layer >= 74:
+            query += """- **Layer 74.** `FltGetFilterFromName` and `FltGetVolumeInstanceFromName` compare names at or below
+  `APC_LEVEL` using a resident uppercase map built at `PASSIVE_LEVEL`. Both reject odd `Length` or
+  `MaximumLength`, `Length > MaximumLength` and a missing buffer with nonzero capacity.
+"""
+        option = """
+Use the retained `Development/Options/` only at commit `0b25b85248cc54431ac0466afb6404ee942bad89`
+or in a separate layer 70 checkout. Never stack options.
+"""
     text = f"""# Filter Manager — NT 5.2 development
 
 **{len(rows)} source layers.** `fltmgr.sys` and `fltlib.dll` target `NTDDI_WS03SP1`.
 `DLL_EXPORT_VERSION=0x600` sets the export level, not the target OS.
-
+{query}
 **Layer 70 (source).** Both modes manage passive minifilters. Native **OFF** (default) publishes
 no volumes. **ON** adds instances and four context types on eligible, already mounted FastFAT volumes.
 Neither mode delivers minifilter I/O callbacks or supports two-way port messaging.
@@ -579,11 +628,30 @@ def documentation(repo, rows, files):
     for r in rows[18:28]:
         name = r["origin"].rsplit("/", 1)[1]
         links[name] = f"Development/Layers/{r['order']:03}-{Path(name).stem}.diff"
+    layer = query_layer(rows)
     for path, data in original.items():
         prefix = "" if path == history else "../"
         data = data.replace(b"](../README.md)", b"](../README-S.md)")
         for name, target in links.items():
             data = data.replace(f"]({prefix}{name})".encode(), f"]({prefix}{target})".encode())
+        if layer >= 71 and path == topic + "Analysis/Aggregate.md":
+            heading, body = data.split(b"\n\n", 1)
+            banner = (b"> **Historical scope.** The 060 patch (layer 25) added Basic enumeration but not Standard, "
+                      b"so `fltmc filters` fell back to Full and listed only minifilters. [Layer 071](../README.md) "
+                      b"adds Standard for enumeration and named minifilter queries, so `fltmc filters` can also "
+                      b"list legacy filters.")
+            data = b"\n\n".join((heading, banner, body))
+        if layer >= 71 and path == topic + "Analysis/Management.md":
+            old = (b"Name comparison\n"
+                   b"uses `RtlUpcaseUnicodeChar` (allowed through `APC_LEVEL`); the WDK specifies\n"
+                   b"`PASSIVE_LEVEL` for `RtlEqualUnicodeString`.")
+            new = (b"The 030 patch (layer 22)\n"
+                   b"incorrectly assumed that `FltGetFilterFromName` could compare names with\n"
+                   b"`RtlUpcaseUnicodeChar` at `APC_LEVEL`. WDK 26100 and the project headers\n"
+                   b"require `PASSIVE_LEVEL` for both `RtlUpcaseUnicodeChar` and\n"
+                   b"`RtlEqualUnicodeString` (see the [layer reviews](../Development/ReviewIndex.md)).")
+            need(data.count(old) == 1, f"unexpected S name comparison: {path}")
+            data = data.replace(old, new)
         if path == history or data != original[path]:
             files[path] = data
 
@@ -597,6 +665,9 @@ Read each scope at its result tree; later entries may revise earlier limits.
 The [ledger](layers.json) binds patch and review SHA-256, predecessor and result;
 [maintenance notes](STATUS.md) cover the earlier layers.
 """
+    if layer >= 74:
+        text += ("\nLayer 074 supplies the `fltmgrint.h` modification notice and date missing from layer 071 "
+                 "(both changes were made on 2026-12-21). Do not distribute layers 071–073 separately.\n")
     for r in rows[50:]:
         text += (f"\n- {r['order']}: [{r['origin']}]({r['file']}) · [{r['review']}]({r['review_file']}) "
                  f"→ `{r['after_tree']}`. {r['scope']} — {r['credit']}.\n")

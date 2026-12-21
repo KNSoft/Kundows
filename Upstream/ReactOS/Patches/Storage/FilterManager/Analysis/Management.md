@@ -73,9 +73,11 @@ The pointer APIs take rundown under the membership lock. The indexed query
 takes a temporary reference then releases the list lock before fetching
 instance count and formatting. The array API counts and acquires under one
 shared lock and rolls back on a failed reference. Callers match each
-successful returned pointer with `FltObjectDereference`. Name comparison
-uses `RtlUpcaseUnicodeChar` (allowed through `APC_LEVEL`); the WDK specifies
-`PASSIVE_LEVEL` for `RtlEqualUnicodeString`.
+successful returned pointer with `FltObjectDereference`. The 030 patch (layer 22)
+incorrectly assumed that `FltGetFilterFromName` could compare names with
+`RtlUpcaseUnicodeChar` at `APC_LEVEL`. WDK 26100 and the project headers
+require `PASSIVE_LEVEL` for both `RtlUpcaseUnicodeChar` and
+`RtlEqualUnicodeString` (see the [layer reviews](../Development/ReviewIndex.md)).
 
 Each management file object owns a CCB, freed on final `IRP_MJ_CLOSE`.
 A search holds a serialized **index**, not a list entry, iterator pointer

@@ -1,0 +1,719 @@
+diff --git a/base/applications/fltmc/fltmc.cpp b/base/applications/fltmc/fltmc.cpp
+index ec46304960093d64c1f9cff4ea83c6c321cb069d..4bfb80ab1bb9fcad2c4aca5033e198bb8a9bbf38 100644
+--- a/base/applications/fltmc/fltmc.cpp
++++ b/base/applications/fltmc/fltmc.cpp
+@@ -4,6 +4,7 @@
+ * FILE:        base/applications/fltmc/fltmc.cpp
+ * PURPOSE:     Control utility for file system filter drivers
+ * PROGRAMMERS: Copyright 2016 Ged Murphy (gedmurphy@gmail.com)
++* MODIFIED:    2026-12-21 (Kundows) - Align filter columns, batch handling and fallback.
+ */
+ 
+ // Please leave this temporary hack in place
+@@ -308,47 +309,72 @@ static const HRESULT InvalidData = HRESULT_FROM_WIN32(ERROR_INVALID_DATA);
+ static HRESULT
+ PrintFilterInfo(PBYTE Row, DWORD Bytes, bool Standard, bool &Printed)
+ {
++    (void)Printed; // Enumerate prints the header even for an empty first batch.
+     FIELD Name, Altitude = { L"", 0 };
++    LONG Count = 0, Frame = 0;
++    bool IsLegacy = false;
+     if (!Standard)
+     {
+         const DWORD Header = FIELD_OFFSET(FILTER_FULL_INFORMATION, FilterNameBuffer);
+         PFILTER_FULL_INFORMATION Info = (PFILTER_FULL_INFORMATION)Row;
+-        if (Bytes < Header || !Info->FilterNameLength ||
+-            !Name.Read(Row, Bytes, Header, Header, Info->FilterNameLength))
++        if (Bytes < Header || !Name.Read(Row, Bytes, Header, Header, Info->FilterNameLength))
+             return InvalidData;
+-        PrintHeader(Printed, IDS_DISPLAY_FILTERS2, L"------------------------------  -------------  -----");
+-        Print(L"%-38.*ls %-10lu %-10lu\n", Name.Chars, Name.Text,
+-              Info->NumberOfInstances, Info->FrameID);
+-        return S_OK;
++        /* Full supplies no altitude. Leave that column blank. */
++        Count = (LONG)Info->NumberOfInstances;
++        Frame = (LONG)Info->FrameID;
+     }
+-
+-    PFILTER_AGGREGATE_STANDARD_INFORMATION Info = (PFILTER_AGGREGATE_STANDARD_INFORMATION)Row;
+-    WCHAR Count[16] = L"", Frame[16] = L"<Legacy>";
+-    if (Bytes < sizeof(*Info))
+-        return InvalidData;
+-    if (Info->Flags & FLTFL_ASI_IS_MINIFILTER)
++    else
+     {
+-        const auto &Mini = Info->Type.MiniFilter;
+-        if (!Name.Read(Row, Bytes, sizeof(*Info), Mini.FilterNameBufferOffset, Mini.FilterNameLength) ||
+-            !Altitude.Read(Row, Bytes, sizeof(*Info), Mini.FilterAltitudeBufferOffset, Mini.FilterAltitudeLength))
++        PFILTER_AGGREGATE_STANDARD_INFORMATION Info = (PFILTER_AGGREGATE_STANDARD_INFORMATION)Row;
++        if (Bytes < FIELD_OFFSET(FILTER_AGGREGATE_STANDARD_INFORMATION, Type))
+             return InvalidData;
+-        OutputStatus = StringCchPrintfW(Count, _countof(Count), L"%lu", Mini.NumberOfInstances);
+-        if (SUCCEEDED(OutputStatus))
+-            OutputStatus = StringCchPrintfW(Frame, _countof(Frame), L"%lu", Mini.FrameID);
++        if (Info->Flags & FLTFL_ASI_IS_MINIFILTER)
++        {
++            const DWORD Header = RTL_SIZEOF_THROUGH_FIELD(FILTER_AGGREGATE_STANDARD_INFORMATION, Type.MiniFilter);
++            if (Bytes < Header)
++                return InvalidData;
++            const auto &Mini = Info->Type.MiniFilter;
++            if (!Name.Read(Row, Bytes, Header, Mini.FilterNameBufferOffset, Mini.FilterNameLength) ||
++                !Altitude.Read(Row, Bytes, Header, Mini.FilterAltitudeBufferOffset, Mini.FilterAltitudeLength))
++                return InvalidData;
++            Count = (LONG)Mini.NumberOfInstances;
++            Frame = (LONG)Mini.FrameID;
++        }
++        else if (Info->Flags & FLTFL_ASI_IS_LEGACYFILTER)
++        {
++            const DWORD Header = RTL_SIZEOF_THROUGH_FIELD(FILTER_AGGREGATE_STANDARD_INFORMATION, Type.LegacyFilter);
++            if (Bytes < Header)
++                return InvalidData;
++            const auto &Legacy = Info->Type.LegacyFilter;
++            if (!Name.Read(Row, Bytes, Header, Legacy.FilterNameBufferOffset, Legacy.FilterNameLength) ||
++                !Altitude.Read(Row, Bytes, Header, Legacy.FilterAltitudeBufferOffset, Legacy.FilterAltitudeLength))
++                return InvalidData;
++            IsLegacy = true;
++        }
++        else
++            return S_OK; // The outer loop has already checked the link to the next row.
+     }
+-    else if (Info->Flags & FLTFL_ASI_IS_LEGACYFILTER)
++    if (!Name.Chars)
++        return InvalidData;
++
++    /* Align on the first dot without limiting either part to its column.
++     * Even at zero precision, give the CRT a readable empty string. */
++    int Dot = 0;
++    while (Dot < Altitude.Chars && Altitude.Text[Dot] != L'.')
++        ++Dot;
++    const FIELD Whole = { Dot ? Altitude.Text : L"", Dot };
++    const FIELD Fraction = { Dot < Altitude.Chars ? Altitude.Text + Dot : L"", Altitude.Chars - Dot };
++
++    if (!IsLegacy)
+     {
+-        const auto &Legacy = Info->Type.LegacyFilter;
+-        if (!Name.Read(Row, Bytes, sizeof(*Info), Legacy.FilterNameBufferOffset, Legacy.FilterNameLength))
+-            return InvalidData;
++        Print(L"%-30.*ls      %5ld      %7.*ls%-5.*ls  %3ld\n",
++              Name.Chars, Name.Text, Count, Whole.Chars, Whole.Text, Fraction.Chars, Fraction.Text, Frame);
+     }
+     else
+-        return InvalidData;
+-    if (!Name.Chars)
+-        return InvalidData;
+-    PrintHeader(Printed, IDS_DISPLAY_FILTERS1, L"------------------------------  -------------  ------------  -----");
+-    Print(L"%-38.*ls %-10ls %-10.*ls %3ls\n", Name.Chars, Name.Text, Count,
+-          Altitude.Chars, Altitude.Text, Frame);
++    {
++        Print(L"%-30.*ls      %5ls      %7.*ls%-5.*ls <Legacy>\n",
++              Name.Chars, Name.Text, L"", Whole.Chars, Whole.Text, Fraction.Chars, Fraction.Text);
++    }
+     return S_OK;
+ }
+ 
+@@ -507,7 +533,8 @@ PrintEntries(VIEW View, PBYTE Row, DWORD Bytes, bool Standard, bool &Printed)
+             if (Bytes < sizeof(ULONG))
+                 return InvalidData;
+             Next = *(PULONG)Row;
+-            if (Next && ((Next & 3) || Next >= Bytes))
++            const DWORD AlignmentMask = View == Filters && Standard ? 7 : 3;
++            if (Next && ((Next & AlignmentMask) || Next >= Bytes))
+                 return InvalidData;
+         }
+         DWORD Span = Next ? Next : Bytes;
+@@ -580,10 +607,10 @@ Enumerate(VIEW View, PCWSTR Name, bool &Printed)
+         hr = FindEntry(View, Name, Standard, Find, Buffer, Capacity, Bytes);
+         if (First && FAILED(hr))
+         {
+-            /* Only a successful First transfers a handle. Do not mask a
+-             * missing parent, access failure or a failure mid-enumeration. */
++            /* A failed First never transfers a handle. For filters, retry any
++             * Standard failure with Full before testing for an empty list. */
+             Find = INVALID_HANDLE_VALUE;
+-            if (Standard && (hr == E_INVALIDARG || hr == E_NOTIMPL ||
++            if (Standard && (View == Filters || hr == E_INVALIDARG || hr == E_NOTIMPL ||
+                              hr == HRESULT_FROM_WIN32(ERROR_NOT_SUPPORTED)))
+             {
+                 Standard = false;
+@@ -595,7 +622,8 @@ Enumerate(VIEW View, PCWSTR Name, bool &Printed)
+             hr = S_OK;
+             break;
+         }
+-        if (hr == HRESULT_FROM_WIN32(ERROR_INSUFFICIENT_BUFFER))
++        /* Keep filters at 1024 bytes for both First and Next. */
++        if (View != Filters && hr == HRESULT_FROM_WIN32(ERROR_INSUFFICIENT_BUFFER))
+         {
+             /* Some providers return no size on failure. A single entry is
+              * bounded by a USHORT offset plus a USHORT length. */
+@@ -616,13 +644,26 @@ Enumerate(VIEW View, PCWSTR Name, bool &Printed)
+             Capacity = NewCapacity;
+             continue; // repeat Next on the same cursor, or open a new First
+         }
+-        if (hr != S_OK)
++        /* A successful filters batch may be empty, but still needs a valid cursor. */
++        if (View == Filters ? FAILED(hr) : hr != S_OK)
+             break;
+-        if (!Find || Find == INVALID_HANDLE_VALUE || !Bytes || Bytes > Capacity || (Bytes & 1))
++        if (!Find || Find == INVALID_HANDLE_VALUE || Bytes > Capacity || (Bytes & 1) ||
++            (!Bytes && View != Filters))
+         {
+             hr = InvalidData;
+             break;
+         }
++        if (View == Filters && First)
++        {
++            PrintHeader(Printed, IDS_DISPLAY_FILTERS1, L"------------------------------  -------------  ------------  -----");
++            if (FAILED(OutputStatus))
++            {
++                hr = OutputStatus;
++                break;
++            }
++        }
++        if (!Bytes)
++            continue;
+         *(PWSTR)(Buffer + Bytes) = UNICODE_NULL;
+         hr = PrintEntries(View, Buffer, Bytes, Standard, Printed);
+         if (hr != S_OK)
+@@ -631,7 +672,8 @@ Enumerate(VIEW View, PCWSTR Name, bool &Printed)
+     if (Find && Find != INVALID_HANDLE_VALUE)
+     {
+         HRESULT CloseHr = CloseSearch(View, Find);
+-        if (hr == S_OK)
++        /* Windows filters reports the enumeration result, even if close fails. */
++        if (View != Filters && hr == S_OK)
+             hr = CloseHr;
+     }
+     if (Buffer != InlineBuffer)
+diff --git a/drivers/filters/fltmgr/Aggregate.c b/drivers/filters/fltmgr/Aggregate.c
+index 5efbc5c96c165caa6a7aefb87e0766ecfef5c576..0515b5e660c05770e42c5d34415256bac5ff25a9 100644
+--- a/drivers/filters/fltmgr/Aggregate.c
++++ b/drivers/filters/fltmgr/Aggregate.c
+@@ -26,52 +26,84 @@
+ #include "fltmgrint.h"
+ 
+ static NTSTATUS
+-FltpWriteLegacyBasic(_In_ PDRIVER_OBJECT Driver,
+-                     _Out_writes_bytes_to_opt_(Size, *Bytes) PVOID Buffer,
+-                     _In_ ULONG Size,
+-                     _Out_ PULONG Bytes)
++FltpWriteLegacyRow(_In_ PDRIVER_OBJECT Driver,
++                   _In_ FILTER_INFORMATION_CLASS InformationClass,
++                   _In_ PCUNICODE_STRING Altitude,
++                   _Out_writes_bytes_to_opt_(Size, *Bytes) PVOID Buffer,
++                   _In_ ULONG Size,
++                   _Out_ PULONG Bytes)
+ {
+     const UNICODE_STRING *Name = &Driver->DriverName;
+-    const USHORT Offset = RTL_SIZEOF_THROUGH_FIELD(FILTER_AGGREGATE_BASIC_INFORMATION, Type.LegacyFilter);
+-    PFILTER_AGGREGATE_BASIC_INFORMATION Info = Buffer;
+-    ULONG First, End;
+-    USHORT Length;
++    const BOOLEAN Standard = InformationClass == FilterAggregateStandardInformation;
++    const USHORT Offset = Standard
++                          ? RTL_SIZEOF_THROUGH_FIELD(FLTP_AGGREGATE_STANDARD_INFORMATION, Type.LegacyFilter)
++                          : RTL_SIZEOF_THROUGH_FIELD(FILTER_AGGREGATE_BASIC_INFORMATION, Type.LegacyFilter);
++    ULONG First, End, Required;
++    USHORT Length, AltitudeOffset = 0;
+ 
+     /* The I/O manager owns the counted name for the lifetime of this
+      * referenced driver object. A driver's service key need not match it. */
+-    if (Name->Length % sizeof(WCHAR) || Name->Length > Name->MaximumLength ||
+-        (Name->Length && !Name->Buffer))
++    if (!FltpValidFilterQueryString(Name))
+         return STATUS_INVALID_DEVICE_STATE;
+     End = Name->Length / sizeof(WCHAR);
+     First = End;
+     while (First && Name->Buffer[First - 1] != L'\\')
+         --First;
+     Length = (USHORT)((End - First) * sizeof(WCHAR));
+-    *Bytes = Offset + Length;
+-    if (Size < *Bytes)
++    Required = Offset + Length;
++    if (Standard)
++    {
++        if (!FltpValidFilterQueryString(Altitude))
++            return STATUS_INVALID_DEVICE_STATE;
++        if (Required > MAXUSHORT)
++            return STATUS_INTEGER_OVERFLOW;
++        AltitudeOffset = (USHORT)Required;
++        Required += Altitude->Length;
++    }
++    *Bytes = Required;
++    if (Size < Required)
+         return STATUS_BUFFER_TOO_SMALL;
+ 
+-    Info->NextEntryOffset = 0;
+-    Info->Flags = FLTFL_AGGREGATE_INFO_IS_LEGACYFILTER;
+-    Info->Type.LegacyFilter.FilterNameLength = Length;
+-    Info->Type.LegacyFilter.FilterNameBufferOffset = Offset;
++    if (Standard)
++    {
++        PFLTP_AGGREGATE_STANDARD_INFORMATION Info = Buffer;
++        Info->NextEntryOffset = 0;
++        Info->Flags = FLTFL_AGGREGATE_INFO_IS_LEGACYFILTER;
++        Info->Type.LegacyFilter.Flags = 0;
++        Info->Type.LegacyFilter.FilterNameLength = Length;
++        Info->Type.LegacyFilter.FilterNameBufferOffset = Offset;
++        Info->Type.LegacyFilter.FilterAltitudeLength = Altitude->Length;
++        Info->Type.LegacyFilter.FilterAltitudeBufferOffset = AltitudeOffset;
++    }
++    else
++    {
++        PFILTER_AGGREGATE_BASIC_INFORMATION Info = Buffer;
++        Info->NextEntryOffset = 0;
++        Info->Flags = FLTFL_AGGREGATE_INFO_IS_LEGACYFILTER;
++        Info->Type.LegacyFilter.FilterNameLength = Length;
++        Info->Type.LegacyFilter.FilterNameBufferOffset = Offset;
++    }
+     if (Length)
+         RtlCopyMemory((PUCHAR)Buffer + Offset, Name->Buffer + First, Length);
++    if (Standard && Altitude->Length)
++        RtlCopyMemory((PUCHAR)Buffer + AltitudeOffset, Altitude->Buffer, Altitude->Length);
+     return STATUS_SUCCESS;
+ }
+ 
+ static NTSTATUS
+-FltpQueryBasicRow(_In_reads_(Count) PDRIVER_OBJECT *Drivers,
+-                  _In_ ULONG Count, _In_ ULONG Index,
+-                  _Out_writes_bytes_to_opt_(Size, *Bytes) PVOID Buffer,
+-                  _In_ ULONG Size, _Out_ PULONG Bytes)
++FltpQueryAggregateRow(_In_reads_(Count) PDRIVER_OBJECT *Drivers,
++                      _In_ ULONG Count, _In_ ULONG Index,
++                      _In_ FILTER_INFORMATION_CLASS InformationClass,
++                      _Out_writes_bytes_to_opt_(Size, *Bytes) PVOID Buffer,
++                      _In_ ULONG Size, _Out_ PULONG Bytes)
+ {
++    static const UNICODE_STRING Unmapped = {0};
++    PDRIVER_OBJECT Legacy;
+     ULONG i, Frame = Count, Above;
+     NTSTATUS Status;
+ 
+-    /* At this pin IoRegisterFsRegistrationChange inserts at the tail;
+-     * IoEnumerateRegisteredFiltersList returns head to tail. Later peers
+-     * are above frame zero. Locate the frame by identity, not its name. */
++    /* The I/O manager lists registrations oldest first. Later registrations
++     * sit above the frame, identified by its driver object. */
+     for (i = 0; i < Count; ++i)
+     {
+         if (Drivers[i] == DriverData.DriverObject)
+@@ -86,50 +118,66 @@ FltpQueryBasicRow(_In_reads_(Count) PDRIVER_OBJECT *Drivers,
+ 
+     Above = Count - Frame - 1;
+     if (Index < Above)
+-        return FltpWriteLegacyBasic(Drivers[Count - 1 - Index], Buffer, Size, Bytes);
++        Legacy = Drivers[Count - 1 - Index];
++    else
++    {
++        Index -= Above;
++        Status = FltpQueryMiniIndex(&Index, InformationClass, Buffer, Size, Bytes);
++        if (Status != STATUS_NO_MORE_ENTRIES)
++            return Status;
++        if (Index >= Frame)
++            return STATUS_NO_MORE_ENTRIES;
++        Legacy = Drivers[Frame - 1 - Index];
++    }
+ 
+-    Index -= Above;
+-    Status = FltpQueryMiniIndex(&Index, FilterAggregateBasicInformation, Buffer, Size, Bytes);
+-    if (Status != STATUS_NO_MORE_ENTRIES)
+-        return Status;
+-    if (Index >= Frame)
+-        return STATUS_NO_MORE_ENTRIES;
+-    return FltpWriteLegacyBasic(Drivers[Frame - 1 - Index], Buffer, Size, Bytes);
++    /* A Group mapping here must be safe at APC_LEVEL. Unmapped drivers
++     * still report the altitude offset immediately after the name. */
++    return FltpWriteLegacyRow(Legacy, InformationClass, &Unmapped, Buffer, Size, Bytes);
+ }
+ 
+ CODE_SEG("PAGE")
+ NTSTATUS
+-FltpQueryAggregateBasic(_In_ ULONG Index,
++FltpQueryAggregateIndex(_In_ ULONG Index,
++                        _In_ FILTER_INFORMATION_CLASS InformationClass,
+                         _Out_writes_bytes_to_opt_(BufferSize, *BytesReturned) PVOID Buffer,
+                         _In_ ULONG BufferSize,
+                         _Out_ PULONG BytesReturned)
+ {
+     PDRIVER_OBJECT Local[8], *Drivers = Local;
+-    ULONG Capacity = RTL_NUMBER_OF(Local), Count, Held, Attempt;
++    ULONG Capacity = RTL_NUMBER_OF(Local), Attempt;
+     NTSTATUS Status;
+-    BOOLEAN Short;
+ 
+     PAGED_CODE();
++    *BytesReturned = 0;
+     for (Attempt = 0; ; ++Attempt)
+     {
++        ULONG Count = 0, Held;
++        BOOLEAN Grow = FALSE;
++
+         /* Capacity is derived solely from the registered drivers, never
+          * from the requested row or user buffer. No FltMgr list lock here. */
+         Status = IoEnumerateRegisteredFiltersList(Drivers, (ULONG)(Capacity * sizeof(*Drivers)), &Count);
+-        if (Status != STATUS_SUCCESS && Status != STATUS_BUFFER_TOO_SMALL)
+-            break;
+-        Short = (Status == STATUS_BUFFER_TOO_SMALL);
+-        Held = min(Count, Capacity); /* A short array owns the copied prefix. */
+-        if (!Short)
+-            Status = FltpQueryBasicRow(Drivers, Count, Index, Buffer, BufferSize, BytesReturned);
+-        while (Held)
+-            ObDereferenceObject(Drivers[--Held]);
+-        if (!Short)
+-            break;
+-        if (Drivers != Local)
++        if (Status == STATUS_SUCCESS || Status == STATUS_BUFFER_TOO_SMALL)
+         {
+-            ExFreePoolWithTag(Drivers, FM_TAG_DRIVER_LIST);
+-            Drivers = Local;
++            /* A short snapshot owns its copied prefix. A short row must
++             * return to the caller without taking another snapshot. */
++            Held = min(Count, Capacity);
++            if (Status == STATUS_SUCCESS && Count <= Capacity)
++                Status = FltpQueryAggregateRow(Drivers, Count, Index, InformationClass,
++                                               Buffer, BufferSize, BytesReturned);
++            else if (Status == STATUS_BUFFER_TOO_SMALL && Count > Capacity)
++                Grow = TRUE;
++            else
++                Status = STATUS_INVALID_DEVICE_STATE;
++            while (Held)
++                ObDereferenceObject(Drivers[--Held]);
+         }
++        else if (NT_SUCCESS(Status))
++            Status = STATUS_INVALID_DEVICE_STATE;
++        if (Drivers != Local)
++            ExFreePoolWithTag(Drivers, FM_TAG_DRIVER_LIST);
++        if (!Grow)
++            return Status;
+         if (Attempt == 3)
+             return STATUS_RETRY; /* Persistent membership growth, no row consumed. */
+         if (Count > MAXULONG / sizeof(*Drivers))
+@@ -139,7 +187,4 @@ FltpQueryAggregateBasic(_In_ ULONG Index,
+         if (!Drivers)
+             return STATUS_INSUFFICIENT_RESOURCES;
+     }
+-    if (Drivers != Local)
+-        ExFreePoolWithTag(Drivers, FM_TAG_DRIVER_LIST);
+-    return Status;
+ }
+diff --git a/drivers/filters/fltmgr/AggregateIndex.inc b/drivers/filters/fltmgr/AggregateIndex.inc
+index 1419a26097366c11754afdb8740ce853a2309c4d..6608d5e1b25825fbb70b1575cbce8e2c529f876a 100644
+--- a/drivers/filters/fltmgr/AggregateIndex.inc
++++ b/drivers/filters/fltmgr/AggregateIndex.inc
+@@ -13,6 +13,7 @@ FltpQueryMiniIndex(_Inout_ PULONG Index,
+     NTSTATUS Status = STATUS_NO_MORE_ENTRIES;
+ 
+     PAGED_CODE();
++    *BytesReturned = 0;
+     KeEnterCriticalRegion();
+     ExAcquireResourceSharedLite(&FilterListLock, TRUE);
+     /* Registration maintains the list in descending altitude order. */
+@@ -45,18 +46,26 @@ FltEnumerateFilterInformation(_In_ ULONG Index,
+                               _In_ ULONG BufferSize,
+                               _Out_ PULONG BytesReturned)
+ {
++    ULONG Bytes = 0;
++    NTSTATUS Status;
++
+     PAGED_CODE();
+-    if (!BytesReturned)
++    /* Invalid classes and Full exhaustion leave the caller's length untouched. */
++    if (!BytesReturned || !FltpValidFilterInformationClass(InformationClass))
+         return STATUS_INVALID_PARAMETER;
+-    *BytesReturned = 0;
+     if (BufferSize && !Buffer)
+-        return STATUS_INVALID_PARAMETER;
+-    if (InformationClass != FilterFullInformation && InformationClass != FilterAggregateBasicInformation)
+-        return STATUS_INVALID_PARAMETER;
+-    if (!FltpRegistrationReady())
+-        return STATUS_FLT_NOT_INITIALIZED;
++        Status = STATUS_INVALID_PARAMETER;
++    else if (!FltpRegistrationReady())
++        Status = STATUS_FLT_NOT_INITIALIZED;
++    else if (InformationClass == FilterFullInformation)
++    {
++        Status = FltpQueryMiniIndex(&Index, InformationClass, Buffer, BufferSize, &Bytes);
++        if (Status == STATUS_NO_MORE_ENTRIES)
++            return Status;
++    }
++    else
++        Status = FltpQueryAggregateIndex(Index, InformationClass, Buffer, BufferSize, &Bytes);
+ 
+-    if (InformationClass == FilterAggregateBasicInformation)
+-        return FltpQueryAggregateBasic(Index, Buffer, BufferSize, BytesReturned);
+-    return FltpQueryMiniIndex(&Index, InformationClass, Buffer, BufferSize, BytesReturned);
++    *BytesReturned = (Status == STATUS_SUCCESS || Status == STATUS_BUFFER_TOO_SMALL) ? Bytes : 0;
++    return Status;
+ }
+diff --git a/drivers/filters/fltmgr/Query.c b/drivers/filters/fltmgr/Query.c
+index fc903cf449cede438a12b6a2052357b6aa6e2aeb..befb82b6fc1d64bc4718c1b30410b653e8796745 100644
+--- a/drivers/filters/fltmgr/Query.c
++++ b/drivers/filters/fltmgr/Query.c
+@@ -191,6 +191,14 @@ FltEnumerateFilters(_Out_writes_to_opt_(FilterListSize, *NumberFiltersReturned)
+     return Status;
+ }
+ 
++static BOOLEAN
++FltpValidFilterInformationClass(_In_ FILTER_INFORMATION_CLASS InformationClass)
++{
++    return InformationClass == FilterFullInformation ||
++           InformationClass == FilterAggregateBasicInformation ||
++           InformationClass == FilterAggregateStandardInformation;
++}
++
+ /* Name, altitude and frame are set before publication and remain valid
+  * under rundown. Instance membership is protected by its own resource. */
+ static NTSTATUS
+@@ -200,26 +208,39 @@ FltpGetFilterInformation(_In_ PFLT_FILTER Filter,
+                          _In_ ULONG BufferSize,
+                          _Out_ PULONG BytesReturned)
+ {
+-    PFILTER_FULL_INFORMATION Full = Buffer;
+-    PFILTER_AGGREGATE_BASIC_INFORMATION Basic = Buffer;
+-    ULONG Required, Instances, AltitudeOffset = 0;
++    PCUNICODE_STRING Name = &Filter->Name;
++    PCUNICODE_STRING Altitude = &Filter->DefaultAltitude;
++    USHORT NameOffset, AltitudeOffset = 0;
++    ULONG Required, Instances;
+ 
+-    if (InformationClass == FilterFullInformation)
++    switch (InformationClass)
+     {
+-        Required = FIELD_OFFSET(FILTER_FULL_INFORMATION, FilterNameBuffer) + Filter->Name.Length;
++        case FilterFullInformation:
++            NameOffset = FIELD_OFFSET(FILTER_FULL_INFORMATION, FilterNameBuffer);
++            break;
++        case FilterAggregateBasicInformation:
++            NameOffset = RTL_SIZEOF_THROUGH_FIELD(FILTER_AGGREGATE_BASIC_INFORMATION, Type.MiniFilter);
++            break;
++        case FilterAggregateStandardInformation:
++            NameOffset = RTL_SIZEOF_THROUGH_FIELD(FLTP_AGGREGATE_STANDARD_INFORMATION, Type.MiniFilter);
++            break;
++        default:
++            return STATUS_INVALID_PARAMETER;
+     }
+-    else if (InformationClass == FilterAggregateBasicInformation)
++
++    if (!Filter->Frame || !FltpValidFilterQueryString(Name))
++        return STATUS_INVALID_DEVICE_STATE;
++    Required = NameOffset + Name->Length;
++    if (InformationClass != FilterFullInformation)
+     {
+-        AltitudeOffset = sizeof(*Basic) + Filter->Name.Length;
+-        if (AltitudeOffset > MAXUSHORT)
++        if (!FltpValidFilterQueryString(Altitude))
++            return STATUS_INVALID_DEVICE_STATE;
++        if (Required > MAXUSHORT)
+             return STATUS_INTEGER_OVERFLOW;
+-        Required = AltitudeOffset + Filter->DefaultAltitude.Length;
++        AltitudeOffset = (USHORT)Required;
++        Required += Altitude->Length;
+     }
+-    else
+-        return STATUS_INVALID_PARAMETER;
+ 
+-    if (!Filter->Frame)
+-        return STATUS_INVALID_DEVICE_STATE;
+     *BytesReturned = Required;
+     if (BufferSize < Required)
+         return STATUS_BUFFER_TOO_SMALL;
+@@ -232,26 +253,41 @@ FltpGetFilterInformation(_In_ PFLT_FILTER Filter,
+ 
+     if (InformationClass == FilterFullInformation)
+     {
++        PFILTER_FULL_INFORMATION Full = Buffer;
+         Full->NextEntryOffset = 0;
+         Full->FrameID = Filter->Frame->FrameID;
+         Full->NumberOfInstances = Instances;
+-        Full->FilterNameLength = Filter->Name.Length;
+-        RtlCopyMemory(Full->FilterNameBuffer, Filter->Name.Buffer, Filter->Name.Length);
++        Full->FilterNameLength = Name->Length;
+     }
+-    else
++    else if (InformationClass == FilterAggregateBasicInformation)
+     {
++        PFILTER_AGGREGATE_BASIC_INFORMATION Basic = Buffer;
+         Basic->NextEntryOffset = 0;
+         Basic->Flags = FLTFL_AGGREGATE_INFO_IS_MINIFILTER;
+         Basic->Type.MiniFilter.FrameID = Filter->Frame->FrameID;
+         Basic->Type.MiniFilter.NumberOfInstances = Instances;
+-        Basic->Type.MiniFilter.FilterNameLength = Filter->Name.Length;
+-        Basic->Type.MiniFilter.FilterNameBufferOffset = sizeof(*Basic);
+-        Basic->Type.MiniFilter.FilterAltitudeLength = Filter->DefaultAltitude.Length;
+-        Basic->Type.MiniFilter.FilterAltitudeBufferOffset = (USHORT)AltitudeOffset;
+-        RtlCopyMemory(Basic + 1, Filter->Name.Buffer, Filter->Name.Length);
+-        RtlCopyMemory((PUCHAR)Buffer + AltitudeOffset, Filter->DefaultAltitude.Buffer,
+-                      Filter->DefaultAltitude.Length);
++        Basic->Type.MiniFilter.FilterNameLength = Name->Length;
++        Basic->Type.MiniFilter.FilterNameBufferOffset = NameOffset;
++        Basic->Type.MiniFilter.FilterAltitudeLength = Altitude->Length;
++        Basic->Type.MiniFilter.FilterAltitudeBufferOffset = AltitudeOffset;
+     }
++    else
++    {
++        PFLTP_AGGREGATE_STANDARD_INFORMATION Standard = Buffer;
++        Standard->NextEntryOffset = 0;
++        Standard->Flags = FLTFL_AGGREGATE_INFO_IS_MINIFILTER;
++        Standard->Type.MiniFilter.Flags = 0;
++        Standard->Type.MiniFilter.FrameID = Filter->Frame->FrameID;
++        Standard->Type.MiniFilter.NumberOfInstances = Instances;
++        Standard->Type.MiniFilter.FilterNameLength = Name->Length;
++        Standard->Type.MiniFilter.FilterNameBufferOffset = NameOffset;
++        Standard->Type.MiniFilter.FilterAltitudeLength = Altitude->Length;
++        Standard->Type.MiniFilter.FilterAltitudeBufferOffset = AltitudeOffset;
++    }
++    if (Name->Length)
++        RtlCopyMemory((PUCHAR)Buffer + NameOffset, Name->Buffer, Name->Length);
++    if (AltitudeOffset && Altitude->Length)
++        RtlCopyMemory((PUCHAR)Buffer + AltitudeOffset, Altitude->Buffer, Altitude->Length);
+     return STATUS_SUCCESS;
+ }
+ 
+@@ -270,7 +306,7 @@ FltGetFilterInformation(_In_ PFLT_FILTER Filter,
+     if (!BytesReturned)
+         return STATUS_INVALID_PARAMETER;
+     *BytesReturned = 0;
+-    if (!Filter || (BufferSize && !Buffer))
++    if (!Filter || (BufferSize && !Buffer) || !FltpValidFilterInformationClass(InformationClass))
+         return STATUS_INVALID_PARAMETER;
+     Status = FltObjectReference(Filter);
+     if (NT_SUCCESS(Status))
+@@ -320,7 +356,12 @@ FltpQueryFilterById(_In_ ULONGLONG Id,
+     PFLT_FILTER Filter;
+     NTSTATUS Status;
+ 
++    PAGED_CODE();
++    if (!BytesReturned)
++        return STATUS_INVALID_PARAMETER;
+     *BytesReturned = 0;
++    if (!Id || (BufferSize && !Buffer) || !FltpValidFilterInformationClass(InformationClass))
++        return STATUS_INVALID_PARAMETER;
+     Status = FltpReferenceFilterById(Id, &Filter);
+     if (NT_SUCCESS(Status))
+     {
+@@ -348,56 +389,4 @@ FltpQueryFilterInstanceById(ULONGLONG Id, ULONG Index, INSTANCE_INFORMATION_CLAS
+     return Status;
+ }
+ 
+-#ifdef FLTMGR_AGGREGATE_INDEX
+ #include "AggregateIndex.inc"
+-#else
+-CODE_SEG("PAGE")
+-NTSTATUS
+-FLTAPI
+-FltEnumerateFilterInformation(_In_ ULONG Index,
+-                              _In_ FILTER_INFORMATION_CLASS InformationClass,
+-                              _Out_writes_bytes_to_opt_(BufferSize, *BytesReturned) PVOID Buffer,
+-                              _In_ ULONG BufferSize,
+-                              _Out_ PULONG BytesReturned)
+-{
+-    PLIST_ENTRY Entry;
+-    PFLT_FILTER Filter = NULL;
+-    NTSTATUS Status = STATUS_NO_MORE_ENTRIES;
+-
+-    PAGED_CODE();
+-    if (!BytesReturned)
+-        return STATUS_INVALID_PARAMETER;
+-    *BytesReturned = 0;
+-    if (BufferSize && !Buffer)
+-        return STATUS_INVALID_PARAMETER;
+-    /* Aggregate enumeration also includes legacy drivers. Never present
+-     * the minifilter-only list as a complete aggregate result. */
+-    if (InformationClass == FilterAggregateBasicInformation)
+-        return STATUS_NOT_SUPPORTED;
+-    if (InformationClass != FilterFullInformation)
+-        return STATUS_INVALID_PARAMETER;
+-    if (!FltpRegistrationReady())
+-        return STATUS_FLT_NOT_INITIALIZED;
+-
+-    KeEnterCriticalRegion();
+-    ExAcquireResourceSharedLite(&FilterListLock, TRUE);
+-    /* Registration maintains the list in descending altitude order. */
+-    for (Entry = FilterList.Flink; Entry != &FilterList; Entry = Entry->Flink)
+-    {
+-        if (!Index--)
+-        {
+-            Filter = CONTAINING_RECORD(Entry, FLT_FILTER, Base.PrimaryLink);
+-            Status = FltpReferenceListedFilter(Filter);
+-            break;
+-        }
+-    }
+-    ExReleaseResourceLite(&FilterListLock);
+-    KeLeaveCriticalRegion();
+-    if (NT_SUCCESS(Status))
+-    {
+-        Status = FltpGetFilterInformation(Filter, InformationClass, Buffer, BufferSize, BytesReturned);
+-        FltObjectDereference(Filter);
+-    }
+-    return Status;
+-}
+-#endif
+diff --git a/drivers/filters/fltmgr/fltmgrint.h b/drivers/filters/fltmgr/fltmgrint.h
+index fdf08704938294eb697327697b7d44b2cbc9b692..d04063e3843d10cfae624991b208f54f91e29991 100644
+--- a/drivers/filters/fltmgr/fltmgrint.h
++++ b/drivers/filters/fltmgr/fltmgrint.h
+@@ -607,8 +607,51 @@ FltpQueryVolumeIndex(
+     _Out_ PULONG BytesReturned
+ );
+ 
+-#define FLTMGR_AGGREGATE_INDEX
++/* WS03 SP1 exposes class 2 but not its public layout. Counted strings
++ * follow the selected arm, even when it is shorter than the union. */
++typedef struct _FLTP_AGGREGATE_STANDARD_INFORMATION
++{
++    ULONG NextEntryOffset;
++    ULONG Flags;
++    union
++    {
++        struct
++        {
++            ULONG Flags;
++            ULONG FrameID;
++            ULONG NumberOfInstances;
++            USHORT FilterNameLength;
++            USHORT FilterNameBufferOffset;
++            USHORT FilterAltitudeLength;
++            USHORT FilterAltitudeBufferOffset;
++        } MiniFilter;
++        struct
++        {
++            ULONG Flags;
++            USHORT FilterNameLength;
++            USHORT FilterNameBufferOffset;
++            USHORT FilterAltitudeLength;
++            USHORT FilterAltitudeBufferOffset;
++        } LegacyFilter;
++    } Type;
++} FLTP_AGGREGATE_STANDARD_INFORMATION, *PFLTP_AGGREGATE_STANDARD_INFORMATION;
++
++C_ASSERT(FIELD_OFFSET(FILTER_FULL_INFORMATION, FilterNameBuffer) == 14);
++C_ASSERT(FLTFL_AGGREGATE_INFO_IS_MINIFILTER == 1 && FLTFL_AGGREGATE_INFO_IS_LEGACYFILTER == 2);
++C_ASSERT(RTL_SIZEOF_THROUGH_FIELD(FILTER_AGGREGATE_BASIC_INFORMATION, Type.MiniFilter) == 24);
++C_ASSERT(RTL_SIZEOF_THROUGH_FIELD(FILTER_AGGREGATE_BASIC_INFORMATION, Type.LegacyFilter) == 12);
++C_ASSERT(FIELD_OFFSET(FLTP_AGGREGATE_STANDARD_INFORMATION, Type) == 8);
++C_ASSERT(RTL_SIZEOF_THROUGH_FIELD(FLTP_AGGREGATE_STANDARD_INFORMATION, Type.MiniFilter) == 28);
++C_ASSERT(RTL_SIZEOF_THROUGH_FIELD(FLTP_AGGREGATE_STANDARD_INFORMATION, Type.LegacyFilter) == 20);
++
++static __inline BOOLEAN
++FltpValidFilterQueryString(_In_ PCUNICODE_STRING String)
++{
++    return !(String->Length % sizeof(WCHAR)) && String->Length <= String->MaximumLength &&
++           (!String->Length || String->Buffer != NULL);
++}
+ 
++_IRQL_requires_max_(APC_LEVEL)
+ NTSTATUS
+ FltpQueryMiniIndex(
+     _Inout_ PULONG Index,
+@@ -618,9 +661,11 @@ FltpQueryMiniIndex(
+     _Out_ PULONG BytesReturned
+ );
+ 
++_IRQL_requires_max_(APC_LEVEL)
+ NTSTATUS
+-FltpQueryAggregateBasic(
++FltpQueryAggregateIndex(
+     _In_ ULONG Index,
++    _In_ FILTER_INFORMATION_CLASS InformationClass,
+     _Out_writes_bytes_to_opt_(BufferSize, *BytesReturned) PVOID Buffer,
+     _In_ ULONG BufferSize,
+     _Out_ PULONG BytesReturned
