@@ -1,0 +1,353 @@
+diff --git a/dll/win32/fltlib/fltlib.c b/dll/win32/fltlib/fltlib.c
+index 227030902602b8b1d9d65ca047fc9a42d6f15768..00e051bd3310bb7b17da35aff18333fe36b21941 100644
+--- a/dll/win32/fltlib/fltlib.c
++++ b/dll/win32/fltlib/fltlib.c
+@@ -4,6 +4,7 @@
+  * PURPOSE:     Implementing Filter Manager interfaces in user-mode
+  * COPYRIGHT:   Ged Murphy <ged.murphy@reactos.org>
+  *              Copyright 2023 Ratin Gao <ratin@knsoft.org>
++ * MODIFIED:    2026-12-22, Kundows contributors: rename the status and device I/O helpers
+  */
+ 
+ #include <stdarg.h>
+@@ -62,7 +63,7 @@
+  * ReactOS PR #5100 (a585448721ff23f3c92060b15d821b5483c5c402).
+  */
+ static HRESULT
+-FilterpManagementResult(_In_ NTSTATUS Status)
++FilterHResultFromNtStatus(_In_ NTSTATUS Status)
+ {
+     ULONG Facility = ((ULONG)Status >> 16) & 0xfff;
+     DWORD Error;
+@@ -85,13 +86,13 @@
+ }
+ 
+ HRESULT
+-FilterpManagementControl(_In_ HANDLE Handle,
+-                         _In_ ULONG Code,
+-                         _In_reads_bytes_(InputSize) PVOID Input,
+-                         _In_ DWORD InputSize,
+-                         _Out_writes_bytes_opt_(OutputSize) PVOID Output,
+-                         _In_ DWORD OutputSize,
+-                         _Out_ LPDWORD BytesReturned)
++FilterpDeviceIoControl(_In_ HANDLE Handle,
++                       _In_ ULONG Code,
++                       _In_reads_bytes_(InputSize) PVOID Input,
++                       _In_ DWORD InputSize,
++                       _Out_writes_bytes_opt_(OutputSize) PVOID Output,
++                       _In_ DWORD OutputSize,
++                       _Out_ LPDWORD BytesReturned)
+ {
+     IO_STATUS_BLOCK IoStatus = {0};
+     HANDLE Event;
+@@ -116,7 +117,7 @@
+ 
+     /* On a sizing warning this is the required capacity, not data copied. */
+     *BytesReturned = (DWORD)IoStatus.Information;
+-    return FilterpManagementResult(Status);
++    return FilterHResultFromNtStatus(Status);
+ }
+ 
+ HRESULT
+@@ -189,7 +190,7 @@
+     RtlFreeHeap(GetProcessHeap(), 0, FilterName);
+     CloseHandle(hFltMgr);
+ 
+-    return FilterpManagementResult(Status);
++    return FilterHResultFromNtStatus(Status);
+ }
+ 
+ static
+diff --git a/dll/win32/fltlib/fltlib.h b/dll/win32/fltlib/fltlib.h
+index 4fb886053f299c6fad027466b782bbde100446a9..d709c4b238e8d8f94bf842ae4dc82dd4665b5b5c 100644
+--- a/dll/win32/fltlib/fltlib.h
++++ b/dll/win32/fltlib/fltlib.h
+@@ -5,11 +5,12 @@
+     _In_ NTSTATUS Status
+ );
+ 
++/* Modified 2026-12-22 by Kundows contributors: rename the device I/O helper. */
+ HRESULT
+-FilterpManagementControl(_In_ HANDLE Handle,
+-                         _In_ ULONG Code,
+-                         _In_reads_bytes_(InputSize) PVOID Input,
+-                         _In_ DWORD InputSize,
+-                         _Out_writes_bytes_opt_(OutputSize) PVOID Output,
+-                         _In_ DWORD OutputSize,
+-                         _Out_ LPDWORD BytesReturned);
++FilterpDeviceIoControl(_In_ HANDLE Handle,
++                       _In_ ULONG Code,
++                       _In_reads_bytes_(InputSize) PVOID Input,
++                       _In_ DWORD InputSize,
++                       _Out_writes_bytes_opt_(OutputSize) PVOID Output,
++                       _In_ DWORD OutputSize,
++                       _Out_ LPDWORD BytesReturned);
+diff --git a/dll/win32/fltlib/management.c b/dll/win32/fltlib/management.c
+index 25d937db9ad62735a97da9bd8e6aa1f411e0e08d..81d6dc6d3f204d5b5089407555d707e515673c54 100644
+--- a/dll/win32/fltlib/management.c
++++ b/dll/win32/fltlib/management.c
+@@ -73,8 +73,8 @@
+             return HRESULT_FROM_WIN32(GetLastError());
+     }
+ 
+-    hr = FilterpManagementControl(File, IOCTL_FILTER_CREATE, Request, Size,
+-                                  NULL, 0, BytesReturned);
++    hr = FilterpDeviceIoControl(File, IOCTL_FILTER_CREATE, Request, Size,
++                                NULL, 0, BytesReturned);
+     if (FAILED(hr))
+         CloseHandle(File);
+     else
+@@ -89,8 +89,8 @@
+ {
+     if (!BytesReturned || (Size && !Buffer))
+         return E_INVALIDARG;
+-    return FilterpManagementControl(File, Code, &Class, sizeof(Class),
+-                                    Buffer, Size, BytesReturned);
++    return FilterpDeviceIoControl(File, Code, &Class, sizeof(Class),
++                                  Buffer, Size, BytesReturned);
+ }
+ 
+ static HRESULT
+@@ -139,16 +139,15 @@
+     return CloseHandle(FindHandle) ? S_OK : HRESULT_FROM_WIN32(GetLastError());
+ }
+ 
++C_ASSERT(FilterVolumeBasicInformation == 0 && FilterVolumeStandardInformation == 1);
++
+ /* 2026-12-15, 2026-12-21 Kundows contributors: First and Next each select their own class. */
+ HRESULT WINAPI
+ FilterVolumeFindFirst(FILTER_VOLUME_INFORMATION_CLASS Class, LPVOID Buffer, DWORD Size,
+                        LPDWORD BytesReturned, PHANDLE FindHandle)
+ {
+-    if (Class == FilterVolumeBasicInformation)
+-        return FilterpFindFirst(FLT_CTL_VOLUME_SEARCH, FLT_CTL_QUERY_VOLUME_BASIC,
+-                                Buffer, Size, BytesReturned, FindHandle);
+-    if (Class == FilterVolumeStandardInformation)
+-        return FilterpFindFirst(FLT_CTL_VOLUME_SEARCH, FLT_CTL_QUERY_VOLUME_STANDARD,
++    if (Class == FilterVolumeBasicInformation || Class == FilterVolumeStandardInformation)
++        return FilterpFindFirst(FLT_CTL_WINDOWS_VOLUME_SEARCH, (ULONG)Class,
+                                 Buffer, Size, BytesReturned, FindHandle);
+     if (FindHandle)
+         *FindHandle = INVALID_HANDLE_VALUE;
+@@ -161,11 +160,8 @@
+ FilterVolumeFindNext(HANDLE FindHandle, FILTER_VOLUME_INFORMATION_CLASS Class,
+                       LPVOID Buffer, DWORD Size, LPDWORD BytesReturned)
+ {
+-    if (Class == FilterVolumeBasicInformation)
+-        return FilterpReadRecord(FindHandle, IOCTL_FILTER_FIND_NEXT, FLT_CTL_QUERY_VOLUME_BASIC,
+-                                 Buffer, Size, BytesReturned);
+-    if (Class == FilterVolumeStandardInformation)
+-        return FilterpReadRecord(FindHandle, IOCTL_FILTER_FIND_NEXT, FLT_CTL_QUERY_VOLUME_STANDARD,
++    if (Class == FilterVolumeBasicInformation || Class == FilterVolumeStandardInformation)
++        return FilterpReadRecord(FindHandle, IOCTL_FILTER_FIND_NEXT, (ULONG)Class,
+                                  Buffer, Size, BytesReturned);
+     if (BytesReturned)
+         *BytesReturned = 0;
+@@ -323,7 +319,7 @@
+     hr = FilterpOpenFixedManager(FILE_WRITE_DATA, &File);
+     if (SUCCEEDED(hr))
+     {
+-        hr = FilterpManagementControl(File, Code, Input, InputSize, CreatedName, OutputSize, &Returned);
++        hr = FilterpDeviceIoControl(File, Code, Input, InputSize, CreatedName, OutputSize, &Returned);
+         CloseHandle(File);
+     }
+     if (Extended)
+@@ -376,7 +372,7 @@
+     *Bytes = 0;
+     if ((Size && !Buffer) || (ULONG)Class > InstanceFullInformation)
+         return E_INVALIDARG;
+-    return FilterpManagementControl(File, Code, &Request, sizeof(Request), Buffer, Size, Bytes);
++    return FilterpDeviceIoControl(File, Code, &Request, sizeof(Request), Buffer, Size, Bytes);
+ }
+ 
+ HRESULT WINAPI
+diff --git a/drivers/filters/fltmgr/Dispatch.c b/drivers/filters/fltmgr/Dispatch.c
+index 84f8d268820f3f315264ab09aa11aec92df33da0..0f541dbb241e90420770f1f74d278a52ba176a93 100644
+--- a/drivers/filters/fltmgr/Dispatch.c
++++ b/drivers/filters/fltmgr/Dispatch.c
+@@ -7,6 +7,7 @@
+ * MODIFIED:        2026-12-21, Kundows contributors: versioned filter search cursor
+ * MODIFIED:        2026-12-15, Kundows contributors: select the volume class per request
+ * MODIFIED:        2026-12-21, Kundows contributors: integrate selection in the volume branch
++* MODIFIED:        2026-12-21, Kundows contributors: use the renamed volume enumerator
+ */
+ 
+ /* INCLUDES ******************************************************************/
+@@ -81,6 +82,7 @@
+             return FltpBindInstance(DeviceObject, Irp, Stack);
+ 
+         case FLT_CTL_FILTER_SEARCH:
++        case FLT_CTL_WINDOWS_VOLUME_SEARCH:
+         case FLT_CTL_VOLUME_SEARCH:
+             if (Open->DataOffset != 0 || Length != sizeof(*Open))
+                 return STATUS_INVALID_PARAMETER;
+@@ -124,7 +126,8 @@
+     if (!Ccb)
+         return STATUS_INSUFFICIENT_RESOURCES;
+     Ccb->Type = Type;
+-    if (Type == FLT_CTL_FILTER_SEARCH || Type == FLT_CTL_VOLUME_SEARCH)
++    if (Type == FLT_CTL_FILTER_SEARCH ||
++        Type == FLT_CTL_WINDOWS_VOLUME_SEARCH || Type == FLT_CTL_VOLUME_SEARCH)
+     {
+         ExInitializeFastMutex(&Ccb->Search.Lock);
+         Ccb->Search.NextIndex = 0;
+@@ -298,6 +301,8 @@ FltpQueryInformation(_Inout_ PIRP Irp, _In_ PIO_STACK_LOCATION Stack)
+     }
+     else if (Code == IOCTL_FILTER_GET_INFO)
+     {
++        if (Ccb->Type == FLT_CTL_WINDOWS_VOLUME_SEARCH)
++            return STATUS_INVALID_PARAMETER;
+         if (Ccb->Type != FLT_CTL_NAMED_FILTER)
+             return STATUS_INVALID_HANDLE;
+         Status = FltpQueryFilterById(Ccb->FilterId, (FILTER_INFORMATION_CLASS)Class,
+@@ -321,17 +326,38 @@ FltpQueryInformation(_Inout_ PIRP Irp, _In_ PIO_STACK_LOCATION Stack)
+         ULONG Index;
+         FILTER_VOLUME_INFORMATION_CLASS VolumeClass;
+ 
+-        if (Ccb->Type != FLT_CTL_VOLUME_SEARCH)
++        if (Ccb->Type == FLT_CTL_WINDOWS_VOLUME_SEARCH)
++        {
++            if (Class != (ULONG)FilterVolumeBasicInformation &&
++                Class != (ULONG)FilterVolumeStandardInformation)
++                return STATUS_INVALID_PARAMETER;
++            VolumeClass = (FILTER_VOLUME_INFORMATION_CLASS)Class;
++        }
++        else if (Ccb->Type == FLT_CTL_VOLUME_SEARCH)
++        {
++            if (Class == FLT_CTL_QUERY_VOLUME_BASIC)
++                VolumeClass = FilterVolumeBasicInformation;
++            else if (Class == FLT_CTL_QUERY_VOLUME_STANDARD)
++                VolumeClass = FilterVolumeStandardInformation;
++            else
++                return STATUS_INVALID_PARAMETER;
++        }
++        else
+             return STATUS_INVALID_HANDLE;
+-        if ((Class != FLT_CTL_QUERY_VOLUME_BASIC && Class != FLT_CTL_QUERY_VOLUME_STANDARD) ||
+-            Stack->Parameters.DeviceIoControl.InputBufferLength != sizeof(Class))
++        if (Stack->Parameters.DeviceIoControl.InputBufferLength != sizeof(Class))
+             return STATUS_INVALID_PARAMETER;
+ 
+-        VolumeClass = Class == FLT_CTL_QUERY_VOLUME_STANDARD ?
+-                      FilterVolumeStandardInformation : FilterVolumeBasicInformation;
+         ExAcquireFastMutex(&Ccb->Search.Lock);
+-        Index = Code == IOCTL_FILTER_FIND_FIRST ? 0 : Ccb->Search.NextIndex;
+-        Status = FltpQueryVolumeIndex(FltpDiskFrame(), Index, VolumeClass, Buffer, Size, &Returned);
++        Index = Ccb->Search.NextIndex;
++        if (Code == IOCTL_FILTER_FIND_FIRST)
++        {
++            Index = 0;
++            /* Type 4 resets before lookup; legacy 0x1000 restarts only on success. */
++            if (Ccb->Type == FLT_CTL_WINDOWS_VOLUME_SEARCH)
++                Ccb->Search.NextIndex = 0;
++        }
++        Status = FltpEnumerateVolumeInformationInternal(FltpDiskFrame(), Index, VolumeClass,
++                                                        Buffer, Size, &Returned);
+         if (NT_SUCCESS(Status))
+             Ccb->Search.NextIndex = Index + 1;
+         ExReleaseFastMutex(&Ccb->Search.Lock);
+diff --git a/drivers/filters/fltmgr/Volume.c b/drivers/filters/fltmgr/Volume.c
+index 3d05080f0416fea5a15a3fd20ff80e65536345d9..7c6224774abfee9c2d80f97a74ef4b23cb77b6c1 100644
+--- a/drivers/filters/fltmgr/Volume.c
++++ b/drivers/filters/fltmgr/Volume.c
+@@ -7,6 +7,7 @@
+ * MODIFIED:        2026-12-16, Kundows contributors: FltGetFileSystemType
+ * MODIFIED:        2026-12-15, Kundows contributors: counted volume queries by object and index
+ * MODIFIED:        2026-12-21, Kundows contributors: preserve the DDI byte count on an index miss
++* MODIFIED:        2026-12-21, Kundows contributors: align internal volume query names
+ * MODIFIED:        2026-12-21, Kundows contributors: FltIsFltMgrVolumeDeviceObject
+ */
+ 
+@@ -44,9 +45,9 @@ FltEnumerateVolumeInformation(
+         return STATUS_INVALID_PARAMETER;
+ 
+     /* Only the DDI leaves the byte count untouched on a miss. Management
+-     * still receives zero from FltpQueryVolumeIndex. */
+-    Status = FltpQueryVolumeIndex(Filter ? Filter->Frame : NULL, Index, InformationClass,
+-                                  Buffer, BufferSize, &Returned);
++     * still receives zero. */
++    Status = FltpEnumerateVolumeInformationInternal(Filter ? Filter->Frame : NULL, Index,
++                                                    InformationClass, Buffer, BufferSize, &Returned);
+     if (Status != STATUS_NO_MORE_ENTRIES)
+         *BytesReturned = Returned;
+     return Status;
+@@ -772,6 +773,17 @@ FltpValidVolumeQuery(FILTER_VOLUME_INFORMATION_CLASS Class, PVOID Buffer, ULONG Size, PULONG Bytes)
+            (Buffer || !Size);
+ }
+ 
++/* Kundows approximates detachment with the volume's retirement flags.
++ * Detaching precedes IoDetachDevice. There is no detached-volume snapshot. */
++static BOOLEAN
++FltpIsVolumeDetached(_In_ PFLT_VOLUME Volume)
++{
++    PFLTMGR_DEVICE_EXTENSION Edge = Volume->DeviceObject->DeviceExtension;
++
++    return FlagOn(Volume->Base.Flags, FLT_OBFL_DRAINING | FLT_OBFL_ZOMBIED) ||
++           ReadAcquire(&Edge->Detaching);
++}
++
+ /* A volume reference pins the immutable name and frame DO through the
+  * entire copy. Neither the list resource nor the VPB lock is held here. */
+ static NTSTATUS
+@@ -780,15 +792,13 @@ FltpWriteVolumeInformation(PFLT_VOLUME Volume, FILTER_VOLUME_INFORMATION_CLASS Class,
+ {
+     FLTP_VOLUME_STANDARD_INFORMATION Row = {0};
+     PCUNICODE_STRING Name = &Volume->DeviceName;
+-    PFLTMGR_DEVICE_EXTENSION Edge = Volume->DeviceObject->DeviceExtension;
+     const BOOLEAN Standard = (Class == FilterVolumeStandardInformation);
+     const ULONG Header = Standard ? FIELD_OFFSET(FLTP_VOLUME_STANDARD_INFORMATION, Basic.FilterVolumeName)
+                                   : FIELD_OFFSET(FILTER_VOLUME_BASIC_INFORMATION, FilterVolumeName);
+     PVOID Prefix = &Row.Basic;
+ 
+-    /* FIXME: no detached-volume snapshot. Do not fabricate an attached
+-     * record for a retiring owner, even on a size probe. */
+-    if (FlagOn(Volume->Base.Flags, FLT_OBFL_DRAINING | FLT_OBFL_ZOMBIED) || ReadAcquire(&Edge->Detaching))
++    /* Do not report a retiring volume as attached, even on a size probe. */
++    if (FltpIsVolumeDetached(Volume))
+         return STATUS_FLT_DELETING_OBJECT;
+     if (Name->Length % sizeof(WCHAR) || Name->Length > Name->MaximumLength || (Name->Length && !Name->Buffer))
+         return STATUS_INVALID_PARAMETER;
+@@ -866,7 +876,7 @@
+  * Borrow it under rLock; never call the direct DDI or skip a leaving row. */
+ CODE_SEG("PAGE")
+ NTSTATUS
+-FltpQueryVolumeIndex(
++FltpEnumerateVolumeInformationInternal(
+     _In_ PFLTP_FRAME Frame,
+     _In_ ULONG Index,
+     _In_ FILTER_VOLUME_INFORMATION_CLASS InformationClass,
+diff --git a/drivers/filters/fltmgr/fltmgrint.h b/drivers/filters/fltmgr/fltmgrint.h
+index 4e79af78bb2e834af8777821d0a3c61fbf599830..849ae51dbbb8b8b1f466aeb49dc031a86aef96af 100644
+--- a/drivers/filters/fltmgr/fltmgrint.h
++++ b/drivers/filters/fltmgr/fltmgrint.h
+@@ -606,9 +606,11 @@ FltpQueryFilterInstanceById(
+     _Out_ PULONG Bytes
+ );
+ 
++/* 2026-12-21 Kundows contributors: The Windows name denotes the role;
++ * this frame-based interface is private to Kundows. */
+ _IRQL_requires_max_(APC_LEVEL)
+ NTSTATUS
+-FltpQueryVolumeIndex(
++FltpEnumerateVolumeInformationInternal(
+     _In_ PFLTP_FRAME Frame,
+     _In_ ULONG Index,
+     _In_ FILTER_VOLUME_INFORMATION_CLASS InformationClass,
+diff --git a/sdk/include/reactos/drivers/fltmgr/fltmgr_shared.h b/sdk/include/reactos/drivers/fltmgr/fltmgr_shared.h
+index 51593d58c19e2ae55f8c327d94af147c1a7255c0..59420f4971b507536b54069f4679584a1c1cd30a 100644
+--- a/sdk/include/reactos/drivers/fltmgr/fltmgr_shared.h
++++ b/sdk/include/reactos/drivers/fltmgr/fltmgr_shared.h
+@@ -18,11 +18,11 @@
+  * the counted UTF-16 string are in bytes; the packet contains no pointers. */
+ #define FLT_CTL_NAMED_FILTER  0
+ #define FLT_CTL_FILTER_SEARCH 3
++#define FLT_CTL_WINDOWS_VOLUME_SEARCH 4UL /* FIND: one ULONG, raw FILTER_VOLUME_INFORMATION_CLASS */
+ 
+ /* Modified 2026-12-15 and 2026-12-21 by Kundows contributors (GPL, see COPYING). */
+ /* ReactOS additions to the management protocol, not Windows wire values.
+- * Use the same OPEN and FIND IOCTLs. FIND uses a distinct ULONG selector
+- * so a volume search and a filter search cannot exchange record types. */
++ * Only legacy volume search CCBs accept these private FIND selectors. */
+ #define FLT_CTL_VOLUME_SEARCH      0x1000
+ #define FLT_CTL_QUERY_VOLUME_BASIC 0x1001
+ #define FLT_CTL_QUERY_VOLUME_STANDARD 0x1002

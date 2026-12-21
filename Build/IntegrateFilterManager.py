@@ -445,6 +445,12 @@ def query_layer(rows):
         ("ParseInfo.patch", "a8233555410d4033693e4ca8423f7fc9bbb5343f"),
         ("VolumeColumns.patch", "064237ab98155c7758ee9cde1c2d5d0483be7db7"),
         ("ModificationDates.patch", "8aaffd2e1c5f2ea9f8fc7e0500839eea5f642f40"),
+        ("VolumeQuery.patch", "14cc69b471d113a7356519e68919b3022ec0d42c"),
+        ("InstanceWire.patch", "8088216fe20927b639ae8e8d6ec87ea65968b45e"),
+        ("AltitudeSplit.patch", "9f31ff690c16a6c3966bb3af6dd050ffc4a39dbb"),
+        ("DisplayResult.patch", "89511ba6e127bd7751668b78213d9729c31a09ed"),
+        ("ParseEmpty.patch", "63ead0921ad0ea3aad0938f859819904896b7c6e"),
+        ("Requestor.patch", "73b78575bfbde63a2fc2c5025f3d4bc768230992"),
     )
     layer, before = 70, "a625574ba4f6af25b437f12b0eedde3b9d7286fa"
     for row, (origin, after) in zip(rows[70:], series):
@@ -474,6 +480,9 @@ python -IB ../Opt/Overlay/Build/IntegrateFilterManager.py --repo . verify
 
 [Use the new overlay](Development/STATUS.md) only on a fresh S checkout with ReactOS at the pin.
 """ if len(rows) == 70 else ""
+    usage_layer = 70
+    exit_codes = """**0** success, help or empty list; **1** operation or output error (including invalid UTF-16
+  or a short write); **2** syntax error."""
     query = ""
     layer = query_layer(rows)
     if layer >= 71:
@@ -590,6 +599,47 @@ Layer 70 tests and ISOs do not cover later layers. See the [layer reviews](Devel
             query += """- **Layer 90.** Adds modification notices dated 2026-12-22 for the `IrpNames` table in `Misc.c`
   and the `fltmc volumes` display in `fltmc.cpp`. No behavior changes.
 """
+        if layer >= 91:
+            searches = "volume FIND (layer 91)"
+            if layer >= 92:
+                searches += " and instance FIND (layer 92)"
+            query += f"""
+**Build and install `fltlib.dll` and `fltmgr.sys` together.** For {searches},
+the new driver accepts legacy requests from old clients. The new DLL cannot use a driver that predates
+the corresponding change. First resets new cursors before lookup; legacy searches restart only on success.
+
+- **Layer 91.** `FilterVolumeFindFirst` opens type 4. First and Next each send one `ULONG` (Basic 0
+  or Standard 1). Legacy type `0x1000` uses `0x1001` and `0x1002` respectively.
+"""
+        if layer >= 92:
+            query += """- **Layer 92.** `FilterInstanceFindFirst` binds a filter ID (type 0). `FilterVolumeInstanceFindFirst`
+  saves the volume name (type 2) and resolves it on each FIND, using the caller's device map
+  for DOS names. Both searches send one `ULONG` per FIND (classes 0–2, no instance Standard).
+  Legacy types `0x1010`/`0x1011` keep the parent ID and take a type/class pair.
+"""
+        if layer >= 93:
+            query += """- **Layer 93.** `fltmc filters` and `fltmc instances` align altitudes at the first dot without truncation.
+"""
+        if layer >= 94:
+            query += """- **Layer 94.** Use `fltmc help <command>` for display help. `instances -f` and `-v` now pass even
+  empty names to FltLib. Displays ignore search close errors. See exit codes below.
+"""
+            usage_layer = 94
+            exit_codes = """**0** for success, valid help or an empty list. Enumeration failures print a diagnostic
+  and return **1** for `filters` but **0** for `volumes` and `instances`. Output errors (including invalid
+  UTF-16 or a short write), unknown commands or help topics and display syntax errors return **1**.
+  `load`, `unload`, `attach` and `detach` return **1** for operation errors and **2** for syntax errors."""
+        if layer >= 95:
+            query += """- **Layer 95.** For an empty name, `FltParseFileName` keeps the input pointer in `FinalComponent.Buffer`.
+  A trailing separator still yields a NULL buffer.
+"""
+        if layer >= 96:
+            query += """- **Layer 96.** `FltGetRequestorProcessIdEx` (`@195`, HANDLE) and `FltGetRequestorSessionId`
+  (`@196`, Win7+ headers) are exported only at `0x600+`. Both PID widths use the captured process
+  for IRPs and the current attachment otherwise. The session comes from the thread's owning process.
+  `FltIs32bitProcess` (`@197`, no version gate) returns TRUE on x86. On x64 the saved CREATE result
+  can be FALSE even for WOW64 callers.
+"""
         if layer >= 87:
             query += "\n**Do not distribute layers 087–089 separately.**\n"
         option = """
@@ -659,7 +709,7 @@ its QueryTeardown callback prevents Start. With ON, its original INF (`Flags=1`)
 
 ## System `fltmc`
 
-**Layer 70 usage.** For later packages, follow the [reviews for each added layer](Development/ReviewIndex.md).
+**Layer {usage_layer} usage.** For later packages, follow the [reviews for each added layer](Development/ReviewIndex.md).
 When switching packages, use the new build's `fltmc.exe` with its matching `fltlib.dll` and `fltmgr.sys`.
 
 Start FltMgr on demand with `sc.exe start FltMgr` if stopped. For load, unload, attach and detach,
@@ -683,8 +733,7 @@ must accept and call `FltUnregisterFilter`, which waits for references but does 
   silently. A missing filter or volume in an instance query is an error.
 - **Output.** To avoid CRT truncation, the CLI uses `WriteConsoleW` when it can query the console mode
   and BOM-less UTF-8 with CRLF for files and byte pipes. A write-only console (`>CON`) can garble text even on exit 0.
-- **Exit codes.** **0** success, help or empty list; **1** operation or output error (including invalid UTF-16
-  or a short write); **2** syntax error.
+- **Exit codes.** {exit_codes}
 
 ## Reproduce
 

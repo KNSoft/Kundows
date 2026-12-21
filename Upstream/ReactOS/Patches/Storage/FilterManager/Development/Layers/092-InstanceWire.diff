@@ -1,0 +1,564 @@
+diff --git a/dll/win32/fltlib/management.c b/dll/win32/fltlib/management.c
+index 81d6dc6d3f204d5b5089407555d707e515673c54..a70e3e293ac83af8c0227d30a66beef3ac82d3ee 100644
+--- a/dll/win32/fltlib/management.c
++++ b/dll/win32/fltlib/management.c
+@@ -21,6 +21,8 @@
+  * SOFTWARE.
+  */
+ 
++/* Modified 2026-12-22 by Kundows contributors: named-parent instance searches. */
++
+ #define WIN32_NO_STATUS
+ #include <windef.h>
+ #include <winbase.h>
+@@ -174,11 +176,24 @@
+     return FilterFindClose(FindHandle);
+ }
+ 
++/* Callers bound the name and select the manager access independently of Type. */
++static DWORD
++FilterpPackNamedOpen(PFLT_CTL_OPEN Bind, ULONG Type, LPCWSTR Text, SIZE_T Chars)
++{
++    PFLT_CTL_NAME Name = (PFLT_CTL_NAME)(Bind + 1);
++
++    Bind->Type = Type;
++    Bind->DataOffset = sizeof(*Bind);
++    Name->Length = (USHORT)(Chars * sizeof(WCHAR));
++    Name->Offset = sizeof(*Name);
++    CopyMemory(Name + 1, Text, Name->Length);
++    return (DWORD)(sizeof(*Bind) + sizeof(*Name) + Name->Length);
++}
++
+ HRESULT WINAPI
+ FilterCreate(LPCWSTR FilterName, HFILTER *FilterHandle)
+ {
+     PFLT_CTL_OPEN Bind;
+-    PFLT_CTL_NAME Name;
+     SIZE_T Chars;
+     DWORD Size, Transferred;
+     HRESULT hr;
+@@ -192,17 +207,10 @@
+     Chars = wcslen(FilterName);
+     if (Chars > MAXUSHORT / sizeof(WCHAR))
+         return HRESULT_FROM_WIN32(ERROR_FILENAME_EXCED_RANGE);
+-    Size = (DWORD)(sizeof(*Bind) + sizeof(*Name) + Chars * sizeof(WCHAR));
+-    Bind = HeapAlloc(GetProcessHeap(), 0, Size);
++    Bind = HeapAlloc(GetProcessHeap(), 0, sizeof(*Bind) + sizeof(FLT_CTL_NAME) + Chars * sizeof(WCHAR));
+     if (!Bind)
+         return E_OUTOFMEMORY;
+-    Bind->Type = FLT_CTL_NAMED_FILTER;
+-    Bind->DataOffset = sizeof(*Bind);
+-    Name = (PFLT_CTL_NAME)(Bind + 1);
+-    Name->Length = (USHORT)(Chars * sizeof(WCHAR));
+-    Name->Offset = sizeof(*Name);
+-    CopyMemory(Name + 1, FilterName, Name->Length);
+-
++    Size = FilterpPackNamedOpen(Bind, FLT_CTL_NAMED_FILTER, FilterName, Chars);
+     hr = FilterpOpenManagement(Bind, Size, &Transferred, FilterHandle);
+     HeapFree(GetProcessHeap(), 0, Bind);
+     return hr;
+@@ -362,17 +370,20 @@
+ }
+ 
+ static HRESULT
+-FilterpReadInstance(ULONG Type, HANDLE File, ULONG Code, INSTANCE_INFORMATION_CLASS Class,
++FilterpReadInstance(HANDLE File, ULONG Code, INSTANCE_INFORMATION_CLASS Class,
+                      LPVOID Buffer, DWORD Size, LPDWORD Bytes)
+ {
+-    FLT_CTL_INSTANCE_QUERY Request = {Type, Class};
+-
+     if (!Bytes)
+         return E_INVALIDARG;
+     *Bytes = 0;
+     if ((Size && !Buffer) || (ULONG)Class > InstanceFullInformation)
+         return E_INVALIDARG;
+-    return FilterpDeviceIoControl(File, Code, &Request, sizeof(Request), Buffer, Size, Bytes);
++    if (Code == IOCTL_FILTER_GET_INSTANCE_INFO)
++    {
++        FLT_CTL_INSTANCE_QUERY Request = {FLT_CTL_NAMED_INSTANCE, Class};
++        return FilterpDeviceIoControl(File, Code, &Request, sizeof(Request), Buffer, Size, Bytes);
++    }
++    return FilterpReadRecord(File, Code, (ULONG)Class, Buffer, Size, Bytes);
+ }
+ 
+ HRESULT WINAPI
+@@ -406,8 +417,7 @@
+                              _Out_writes_bytes_to_(Size, *Bytes) LPVOID Buffer,
+                              _In_ DWORD Size, _Out_ LPDWORD Bytes)
+ {
+-    return FilterpReadInstance(FLT_CTL_NAMED_INSTANCE, Instance, IOCTL_FILTER_GET_INSTANCE_INFO,
+-                               Class, Buffer, Size, Bytes);
++    return FilterpReadInstance(Instance, IOCTL_FILTER_GET_INSTANCE_INFO, Class, Buffer, Size, Bytes);
+ }
+ 
+ HRESULT WINAPI
+@@ -417,7 +427,7 @@
+ }
+ 
+ static HRESULT
+-FilterpInstanceFindFirst(ULONG Type, LPCWSTR Name, INSTANCE_INFORMATION_CLASS Class,
++FilterpInstanceFindFirst(BOOL Volume, LPCWSTR Name, INSTANCE_INFORMATION_CLASS Class,
+                         LPVOID Buffer, DWORD Size, LPDWORD Bytes, LPHANDLE Find)
+ {
+     struct
+@@ -426,10 +436,10 @@
+         FLT_CTL_NAME Data;
+         WCHAR Name[FILTER_NAME_MAX_CHARS];
+     } Bind;
+-    const BOOL Volume = Type == FLT_CTL_VOLUME_INSTANCE_SEARCH;
+     const SIZE_T Max = Volume ? FLT_CTL_VOLUME_NAME_MAX_CHARS : FILTER_NAME_MAX_CHARS;
++    BOOL FilterPath = FALSE;
+     SIZE_T Chars;
+-    DWORD Transferred;
++    DWORD BindSize, Transferred;
+     HANDLE File;
+     HRESULT hr;
+ 
+@@ -440,40 +450,44 @@
+         return E_INVALIDARG;
+     }
+     Chars = FilterpBoundName(Name, Max);
+-    if (Volume || !Chars || Chars > Max)
++    if (!Chars || Chars > Max)
+         *Bytes = 0;
+     if (!Chars) return E_INVALIDARG;
+     if (Chars > Max)
+         return Volume ? HRESULT_FROM_WIN32(ERROR_NOT_SUPPORTED) : E_INVALIDARG;
+ 
+-    Bind.Open.Type = Type;
+-    Bind.Open.DataOffset = sizeof(Bind.Open);
+-    Bind.Data.Offset = sizeof(Bind.Data);
+-    Bind.Data.Length = (USHORT)(Chars * sizeof(WCHAR));
+-    CopyMemory(Bind.Name, Name, Bind.Data.Length);
+-    hr = FilterpOpenManagement(&Bind.Open, sizeof(Bind.Open) + sizeof(Bind.Data) + Bind.Data.Length,
+-                                Volume ? Bytes : &Transferred, &File);
+-    if (SUCCEEDED(hr))
+-    {
+-        hr = FilterpReadInstance(Type, File, IOCTL_FILTER_FIND_FIRST, Class, Buffer, Size, Bytes);
+-        if (FAILED(hr))
+-            CloseHandle(File);
+-        else
+-            *Find = File;
+-    }
+-    else if (!Volume)
++    BindSize = FilterpPackNamedOpen(&Bind.Open, Volume ? FLT_CTL_NAMED_VOLUME : FLT_CTL_NAMED_FILTER,
++                                    Name, Chars);
++    /* Even a filter search uses the fixed, synchronous, read-only manager. */
++    hr = FilterpOpenFixedManager(FILE_READ_DATA, &File);
++    if (!Volume)
+     {
+-        /* A path still reports zero, but must not mask an earlier manager error. */
+         SIZE_T i;
+         for (i = 0; i < Chars; ++i)
+         {
+             if (Bind.Name[i] == L'\\')
+             {
++                FilterPath = TRUE;
+                 *Bytes = 0;
+                 break;
+             }
+         }
+     }
++    if (FAILED(hr))
++        return hr;
++
++    /* OPEN owns its count. Only FIND writes the caller's count for a valid
++     * name: a missing filter fails OPEN, a missing volume fails FIND. */
++    hr = FilterpDeviceIoControl(File, IOCTL_FILTER_CREATE, &Bind.Open, BindSize, NULL, 0, &Transferred);
++    /* Keep earlier manager errors ahead of the filter path error. */
++    if (FilterPath && (SUCCEEDED(hr) || hr == ERROR_FLT_FILTER_NOT_FOUND))
++        hr = E_INVALIDARG;
++    if (SUCCEEDED(hr))
++        hr = FilterpReadInstance(File, IOCTL_FILTER_FIND_FIRST, Class, Buffer, Size, Bytes);
++    if (FAILED(hr))
++        CloseHandle(File);
++    else
++        *Find = File;
+     return hr;
+ }
+ 
+@@ -481,14 +495,13 @@
+ FilterInstanceFindFirst(LPCWSTR Name, INSTANCE_INFORMATION_CLASS Class, LPVOID Buffer,
+                         DWORD Size, LPDWORD Bytes, LPHANDLE Find)
+ {
+-    return FilterpInstanceFindFirst(FLT_CTL_FILTER_INSTANCE_SEARCH, Name, Class, Buffer, Size, Bytes, Find);
++    return FilterpInstanceFindFirst(FALSE, Name, Class, Buffer, Size, Bytes, Find);
+ }
+ 
+ HRESULT WINAPI
+ FilterInstanceFindNext(HANDLE Find, INSTANCE_INFORMATION_CLASS Class, LPVOID Buffer, DWORD Size, LPDWORD Bytes)
+ {
+-    return FilterpReadInstance(FLT_CTL_FILTER_INSTANCE_SEARCH, Find, IOCTL_FILTER_FIND_NEXT, Class,
+-                               Buffer, Size, Bytes);
++    return FilterpReadInstance(Find, IOCTL_FILTER_FIND_NEXT, Class, Buffer, Size, Bytes);
+ }
+ 
+ HRESULT WINAPI
+@@ -501,14 +514,13 @@
+ FilterVolumeInstanceFindFirst(LPCWSTR Name, INSTANCE_INFORMATION_CLASS Class, LPVOID Buffer,
+                               DWORD Size, LPDWORD Bytes, LPHANDLE Find)
+ {
+-    return FilterpInstanceFindFirst(FLT_CTL_VOLUME_INSTANCE_SEARCH, Name, Class, Buffer, Size, Bytes, Find);
++    return FilterpInstanceFindFirst(TRUE, Name, Class, Buffer, Size, Bytes, Find);
+ }
+ 
+ HRESULT WINAPI
+ FilterVolumeInstanceFindNext(HANDLE Find, INSTANCE_INFORMATION_CLASS Class, LPVOID Buffer, DWORD Size, LPDWORD Bytes)
+ {
+-    return FilterpReadInstance(FLT_CTL_VOLUME_INSTANCE_SEARCH, Find, IOCTL_FILTER_FIND_NEXT, Class,
+-                               Buffer, Size, Bytes);
++    return FilterpReadInstance(Find, IOCTL_FILTER_FIND_NEXT, Class, Buffer, Size, Bytes);
+ }
+ 
+ HRESULT WINAPI
+diff --git a/drivers/filters/fltmgr/Dispatch.c b/drivers/filters/fltmgr/Dispatch.c
+index 0f541dbb241e90420770f1f74d278a52ba176a93..b195144d18db6da5e4a1a30eb1306556011e148b 100644
+--- a/drivers/filters/fltmgr/Dispatch.c
++++ b/drivers/filters/fltmgr/Dispatch.c
+@@ -8,6 +8,7 @@
+ * MODIFIED:        2026-12-15, Kundows contributors: select the volume class per request
+ * MODIFIED:        2026-12-21, Kundows contributors: integrate selection in the volume branch
+ * MODIFIED:        2026-12-21, Kundows contributors: use the renamed volume enumerator
++* MODIFIED:        2026-12-22, Kundows contributors: per-request named volume instance lookup
+ */
+ 
+ /* INCLUDES ******************************************************************/
+@@ -43,21 +44,49 @@
+         } Search;
+         struct
+         {
+-            ULONGLONG ParentId;
++            union
++            {
++                ULONGLONG ParentId;
++                UNICODE_STRING VolumeName; /* Type 2 only; storage follows the CCB. */
++            };
+             ULONG NextIndex;
+             LONG Busy;
++            BOOLEAN CanFind;
+         } InstanceSearch;
+-        ULONGLONG FilterId;
+         ULONGLONG InstanceId;
+     };
+ } FLT_QUERY_CCB, *PFLT_QUERY_CCB;
+ 
+ static BOOLEAN
+-FltpIsInstanceSearch(ULONG Type)
++FltpIsLegacyInstanceSearch(ULONG Type)
+ {
+     return Type == FLT_CTL_FILTER_INSTANCE_SEARCH || Type == FLT_CTL_VOLUME_INSTANCE_SEARCH;
+ }
+ 
++static BOOLEAN
++FltpIsSynchronousManagerCall(PDEVICE_OBJECT DeviceObject, PIRP Irp, PFILE_OBJECT File);
++
++static NTSTATUS
++FltpCheckVolumeQueryCaller(PDEVICE_OBJECT DeviceObject, PIRP Irp, PFILE_OBJECT File)
++{
++    if (KeGetCurrentIrql() != PASSIVE_LEVEL || KeAreAllApcsDisabled())
++        return STATUS_INVALID_DEVICE_STATE;
++    if (!FltpIsSynchronousManagerCall(DeviceObject, Irp, File))
++        return STATUS_ACCESS_DENIED;
++    return STATUS_SUCCESS;
++}
++
++/* Preserve the exact spelling, not the current caller's device-map binding. */
++static VOID
++FltpInitializeVolumeCcb(PFLT_QUERY_CCB Ccb, PCUNICODE_STRING Name)
++{
++    PUNICODE_STRING Saved = &Ccb->InstanceSearch.VolumeName;
++
++    Saved->Buffer = (PWCHAR)(Ccb + 1);
++    Saved->Length = Saved->MaximumLength = Name->Length;
++    RtlCopyMemory(Saved->Buffer, Name->Buffer, Saved->Length);
++}
++
+ static NTSTATUS
+ FltpBindInstance(PDEVICE_OBJECT DeviceObject, PIRP Irp, PIO_STACK_LOCATION Stack);
+ 
+@@ -70,6 +99,8 @@
+     PFLT_QUERY_CCB Ccb;
+     NTSTATUS Status;
+     ULONG Type;
++    SIZE_T CcbSize = sizeof(*Ccb);
++    BOOLEAN CanFind = FALSE;
+ 
+     if (!Open || Length < sizeof(*Open))
+         return STATUS_INVALID_PARAMETER;
+@@ -89,12 +120,14 @@
+             break;
+ 
+         case FLT_CTL_NAMED_FILTER:
++        case FLT_CTL_NAMED_VOLUME:
+         case FLT_CTL_FILTER_INSTANCE_SEARCH:
+         case FLT_CTL_VOLUME_INSTANCE_SEARCH:
+         {
+             PFLT_CTL_NAME Data = (PFLT_CTL_NAME)(Open + 1);
+-            ULONG Max = Type == FLT_CTL_VOLUME_INSTANCE_SEARCH ?
+-                        FLT_CTL_VOLUME_NAME_MAX_CHARS * sizeof(WCHAR) : FILTER_NAME_MAX_BYTES;
++            const BOOLEAN Volume = Type == FLT_CTL_NAMED_VOLUME || Type == FLT_CTL_VOLUME_INSTANCE_SEARCH;
++            ULONG Max = Volume ? FLT_CTL_VOLUME_NAME_MAX_CHARS * sizeof(WCHAR) : FILTER_NAME_MAX_BYTES;
++            ULONG i;
+             if (Open->DataOffset != sizeof(*Open) ||
+                 Length < sizeof(*Open) + sizeof(*Data) ||
+                 Data->Offset != sizeof(*Data) ||
+@@ -104,25 +137,31 @@
+                 return STATUS_INVALID_PARAMETER;
+             Name.Buffer = (PWCHAR)(Data + 1);
+             Name.MaximumLength = Name.Length = Data->Length;
+-            if (FltpIsInstanceSearch(Type))
+-            {
+-                ULONG i;
+-                if (!(Irp->Flags & IRP_BUFFERED_IO) || !Name.Length)
+-                    return STATUS_INVALID_PARAMETER;
+-                for (i = 0; i < Name.Length / sizeof(WCHAR); ++i)
+-                {
+-                    if (!Name.Buffer[i] ||
+-                        (Type == FLT_CTL_FILTER_INSTANCE_SEARCH && Name.Buffer[i] == L'\\'))
+-                        return STATUS_INVALID_PARAMETER;
+-                }
+-            }
++
++            /* Type 0 also binds ordinary GET_INFO handles. Capture the stricter
++             * FIND rules now, without narrowing that OPEN or retaining Name. */
++            CanFind = (Irp->Flags & IRP_BUFFERED_IO) && Name.Length != 0;
++            for (i = 0; CanFind && i < Name.Length / sizeof(WCHAR); ++i)
++            {
++                if (!Name.Buffer[i] || (!Volume && Name.Buffer[i] == L'\\'))
++                    CanFind = FALSE;
++            }
++            if (!CanFind && Type != FLT_CTL_NAMED_FILTER)
++                return STATUS_INVALID_PARAMETER;
++            if (Type == FLT_CTL_NAMED_VOLUME)
++            {
++                Status = FltpCheckVolumeQueryCaller(DeviceObject, Irp, Stack->FileObject);
++                if (!NT_SUCCESS(Status))
++                    return Status;
++                CcbSize += Name.Length;
++            }
+             break;
+         }
+         default:
+             return STATUS_NOT_SUPPORTED;
+     }
+ 
+-    Ccb = ExAllocatePoolWithTag(NonPagedPool, sizeof(*Ccb), FM_TAG_CCB);
++    Ccb = ExAllocatePoolWithTag(NonPagedPool, CcbSize, FM_TAG_CCB);
+     if (!Ccb)
+         return STATUS_INSUFFICIENT_RESOURCES;
+     Ccb->Type = Type;
+@@ -135,8 +174,15 @@
+     }
+     else
+     {
+-        ULONGLONG Id;
+-        if (Type == FLT_CTL_VOLUME_INSTANCE_SEARCH)
++        Ccb->InstanceSearch.NextIndex = 0;
++        Ccb->InstanceSearch.Busy = FALSE;
++        Ccb->InstanceSearch.CanFind = CanFind;
++        if (Type == FLT_CTL_NAMED_VOLUME)
++        {
++            FltpInitializeVolumeCcb(Ccb, &Name);
++            Status = STATUS_SUCCESS;
++        }
++        else if (Type == FLT_CTL_VOLUME_INSTANCE_SEARCH)
+         {
+             /* Device map and link access checks must run in the original
+              * caller context; neither the CCB nor Next resolves names. */
+@@ -150,23 +196,15 @@
+                      !(Stack->FileObject->Flags & FO_SYNCHRONOUS_IO))
+                 Status = STATUS_ACCESS_DENIED;
+             else
+-                Status = FltpGetVolumeQueryId(&Name, &Id);
++                Status = FltpGetVolumeQueryId(&Name, &Ccb->InstanceSearch.ParentId);
+         }
+         else
+-            Status = FltpGetFilterQueryId(&Name, &Id);
++            Status = FltpGetFilterQueryId(&Name, &Ccb->InstanceSearch.ParentId);
+         if (!NT_SUCCESS(Status))
+         {
+             ExFreePoolWithTag(Ccb, FM_TAG_CCB);
+             return Status;
+         }
+-        if (FltpIsInstanceSearch(Type))
+-        {
+-            Ccb->InstanceSearch.ParentId = Id;
+-            Ccb->InstanceSearch.NextIndex = 0;
+-            Ccb->InstanceSearch.Busy = FALSE;
+-        }
+-        else
+-            Ccb->FilterId = Id;
+     }
+     if (InterlockedCompareExchangePointer(&Stack->FileObject->FsContext2, Ccb, NULL))
+     {
+@@ -176,29 +214,53 @@
+     return STATUS_SUCCESS;
+ }
+ 
++/* Each verified synchronous request resolves in its own device map. Hold
++ * the same published volume through the row query, including size probes. */
++static NTSTATUS
++FltEnumerateInstanceInformationByVolumeName(PCUNICODE_STRING Name, ULONG Index,
++                                            INSTANCE_INFORMATION_CLASS Class, PVOID Buffer,
++                                            ULONG Size, PULONG Bytes)
++{
++    PFLT_VOLUME Volume;
++    NTSTATUS Status;
++
++    PAGED_CODE();
++    *Bytes = 0;
++    Status = FltpResolvePublishedVolume(FltpDiskFrame(), Name, &Volume);
++    if (NT_SUCCESS(Status))
++    {
++        Status = FltEnumerateInstanceInformationByVolume(Volume, Index, Class, Buffer, Size, Bytes);
++        FltObjectDereference(Volume);
++    }
++    return Status;
++}
++
+ static NTSTATUS
+-FltpQueryInstanceInformation(PFLT_QUERY_CCB Ccb, ULONG Code, ULONG InputSize,
++FltpQueryInstanceInformation(PFLT_QUERY_CCB Ccb, ULONG Code, INSTANCE_INFORMATION_CLASS Class,
+                              PVOID Buffer, ULONG Size, PULONG Bytes)
+ {
+-    const FLT_CTL_INSTANCE_QUERY *Request = Buffer;
+-    INSTANCE_INFORMATION_CLASS Class;
+     ULONG Index;
+     NTSTATUS Status;
+ 
+-    if (InputSize != sizeof(*Request) || Request->Type != Ccb->Type ||
+-        Request->InformationClass > InstanceFullInformation)
+-        return STATUS_INVALID_PARAMETER;
+-    Class = (INSTANCE_INFORMATION_CLASS)Request->InformationClass;
+-
+     /* Serialize one operation per file object, without holding a mutex
+      * across parent/instance lookup. Independent opens have separate CCBs. */
+     if (InterlockedCompareExchange(&Ccb->InstanceSearch.Busy, TRUE, FALSE))
+         return STATUS_DEVICE_BUSY;
+-    Index = Code == IOCTL_FILTER_FIND_FIRST ? 0 : Ccb->InstanceSearch.NextIndex;
+-    if (Ccb->Type == FLT_CTL_FILTER_INSTANCE_SEARCH)
+-        Status = FltpQueryFilterInstanceById(Ccb->InstanceSearch.ParentId, Index, Class, Buffer, Size, Bytes);
+-    else
+-        Status = FltpQueryVolumeInstanceById(Ccb->InstanceSearch.ParentId, Index, Class, Buffer, Size, Bytes);
++    Index = Ccb->InstanceSearch.NextIndex;
++    if (Code == IOCTL_FILTER_FIND_FIRST)
++    {
++        Index = 0;
++        /* Legacy searches commit a restart only on success. */
++        if (!FltpIsLegacyInstanceSearch(Ccb->Type))
++            Ccb->InstanceSearch.NextIndex = 0;
++    }
++    if (Ccb->Type == FLT_CTL_NAMED_VOLUME)
++        Status = FltEnumerateInstanceInformationByVolumeName(&Ccb->InstanceSearch.VolumeName,
++                                                            Index, Class, Buffer, Size, Bytes);
++    else if (Ccb->Type == FLT_CTL_VOLUME_INSTANCE_SEARCH)
++        Status = FltpQueryVolumeInstanceById(Ccb->InstanceSearch.ParentId, Index, Class, Buffer, Size, Bytes);
++    else
++        Status = FltpQueryFilterInstanceById(Ccb->InstanceSearch.ParentId, Index, Class, Buffer, Size, Bytes);
+     if (NT_SUCCESS(Status))
+         Ccb->InstanceSearch.NextIndex = Index + 1;
+     InterlockedExchange(&Ccb->InstanceSearch.Busy, FALSE);
+@@ -259,7 +321,7 @@
+ }
+ 
+ static NTSTATUS
+-FltpQueryInformation(_Inout_ PIRP Irp, _In_ PIO_STACK_LOCATION Stack)
++FltpQueryInformation(_In_ PDEVICE_OBJECT DeviceObject, _Inout_ PIRP Irp, _In_ PIO_STACK_LOCATION Stack)
+ {
+     ULONG Code = Stack->Parameters.DeviceIoControl.IoControlCode;
+     ULONG Size = Stack->Parameters.DeviceIoControl.OutputBufferLength;
+@@ -301,18 +363,40 @@
+     }
+     else if (Code == IOCTL_FILTER_GET_INFO)
+     {
++        if (Ccb->Type == FLT_CTL_NAMED_VOLUME)
++            return STATUS_INVALID_PARAMETER;
+         if (Ccb->Type == FLT_CTL_WINDOWS_VOLUME_SEARCH)
+             return STATUS_INVALID_PARAMETER;
+         if (Ccb->Type != FLT_CTL_NAMED_FILTER)
+             return STATUS_INVALID_HANDLE;
+-        Status = FltpQueryFilterById(Ccb->FilterId, (FILTER_INFORMATION_CLASS)Class,
++        Status = FltpQueryFilterById(Ccb->InstanceSearch.ParentId, (FILTER_INFORMATION_CLASS)Class,
+                                     Buffer, Size, &Returned);
+     }
+-    else if (FltpIsInstanceSearch(Ccb->Type))
++    else if (Ccb->Type == FLT_CTL_NAMED_FILTER || Ccb->Type == FLT_CTL_NAMED_VOLUME ||
++             FltpIsLegacyInstanceSearch(Ccb->Type))
+     {
+-        if (!(Irp->Flags & IRP_BUFFERED_IO))
+-            return STATUS_INVALID_PARAMETER;
+-        Status = FltpQueryInstanceInformation(Ccb, Code, Stack->Parameters.DeviceIoControl.InputBufferLength,
++        const ULONG InputSize = Stack->Parameters.DeviceIoControl.InputBufferLength;
++
++        if (!(Irp->Flags & IRP_BUFFERED_IO) || !Ccb->InstanceSearch.CanFind)
++            return STATUS_INVALID_PARAMETER;
++        if (FltpIsLegacyInstanceSearch(Ccb->Type))
++        {
++            const FLT_CTL_INSTANCE_QUERY *Request = Buffer;
++            if (InputSize != sizeof(*Request) || Request->Type != Ccb->Type)
++                return STATUS_INVALID_PARAMETER;
++            Class = Request->InformationClass;
++        }
++        else if (InputSize != sizeof(Class))
++            return STATUS_INVALID_PARAMETER;
++        if (Class > InstanceFullInformation)
++            return STATUS_INVALID_PARAMETER;
++        if (Ccb->Type == FLT_CTL_NAMED_VOLUME)
++        {
++            Status = FltpCheckVolumeQueryCaller(DeviceObject, Irp, Stack->FileObject);
++            if (!NT_SUCCESS(Status))
++                return Status;
++        }
++        Status = FltpQueryInstanceInformation(Ccb, Code, (INSTANCE_INFORMATION_CLASS)Class,
+                                               Buffer, Size, &Returned);
+     }
+     else if (Ccb->Type == FLT_CTL_FILTER_SEARCH)
+@@ -628,7 +712,7 @@
+         case IOCTL_FILTER_FIND_NEXT:
+         case IOCTL_FILTER_GET_INFO:
+         case IOCTL_FILTER_GET_INSTANCE_INFO:
+-            Status = FltpQueryInformation(Irp, StackPtr);
++            Status = FltpQueryInformation(DeviceObject, Irp, StackPtr);
+             break;
+ 
+         default:
+diff --git a/sdk/include/reactos/drivers/fltmgr/fltmgr_shared.h b/sdk/include/reactos/drivers/fltmgr/fltmgr_shared.h
+index 59420f4971b507536b54069f4679584a1c1cd30a..d309bbd3cbb5065397a8af5522d425b1a57fc2ed 100644
+--- a/sdk/include/reactos/drivers/fltmgr/fltmgr_shared.h
++++ b/sdk/include/reactos/drivers/fltmgr/fltmgr_shared.h
+@@ -14,9 +14,15 @@
+ #define IOCTL_FILTER_ATTACH_ALTITUDE CTL_CODE(FILE_DEVICE_DISK_FILE_SYSTEM, 0x0C, METHOD_BUFFERED, FILE_WRITE_DATA)
+ #define IOCTL_FILTER_GET_INSTANCE_INFO CTL_CODE(FILE_DEVICE_DISK_FILE_SYSTEM, 0x0D, METHOD_BUFFERED, FILE_READ_DATA)
+ 
++/* Modified 2026-12-22 by Kundows contributors: named-parent instance FIND. */
+ /* IOCTL_FILTER_CREATE on the manager control device. The offsets and
+- * the counted UTF-16 string are in bytes; the packet contains no pointers. */
++ * the counted UTF-16 string are in bytes; the packet contains no pointers.
++ * NAMED_FILTER and NAMED_VOLUME take one FLT_CTL_NAME. Instance FIND_FIRST
++ * and FIND_NEXT on these handles take exactly one ULONG information class.
++ * NAMED_VOLUME binds the name, resolved by each FIND in its caller's map.
++ * GET_INFO on NAMED_FILTER is independent of the instance cursor. */
+ #define FLT_CTL_NAMED_FILTER  0
++#define FLT_CTL_NAMED_VOLUME  2
+ #define FLT_CTL_FILTER_SEARCH 3
+ #define FLT_CTL_WINDOWS_VOLUME_SEARCH 4UL /* FIND: one ULONG, raw FILTER_VOLUME_INFORMATION_CLASS */
+ 
+@@ -27,8 +33,8 @@
+ #define FLT_CTL_QUERY_VOLUME_BASIC 0x1001
+ #define FLT_CTL_QUERY_VOLUME_STANDARD 0x1002
+ 
+-/* Instance searches use OPEN with one FLT_CTL_NAME (filter or volume).
+- * FIND takes exactly one FLT_CTL_INSTANCE_QUERY, not the old selector. */
++/* Legacy instance searches still bind a parent ID at OPEN. Their FIND
++ * requires exactly one FLT_CTL_INSTANCE_QUERY with the matching Type. */
+ #define FLT_CTL_FILTER_INSTANCE_SEARCH 0x1010
+ #define FLT_CTL_VOLUME_INSTANCE_SEARCH 0x1011
+ #define FLT_CTL_NAMED_INSTANCE         0x1012
+@@ -51,6 +57,7 @@
+     ULONG InformationClass; /* INSTANCE_INFORMATION_CLASS */
+ } FLT_CTL_INSTANCE_QUERY, *PFLT_CTL_INSTANCE_QUERY;
+ 
++C_ASSERT(sizeof(ULONG) == 4);
+ C_ASSERT(sizeof(FLT_CTL_OPEN) == 8);
+ C_ASSERT(sizeof(FLT_CTL_NAME) == 4);
+ C_ASSERT(sizeof(FLT_CTL_INSTANCE_QUERY) == 8);

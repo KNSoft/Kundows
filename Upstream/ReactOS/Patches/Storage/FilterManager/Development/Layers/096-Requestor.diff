@@ -1,0 +1,150 @@
+diff --git a/drivers/filters/fltmgr/CreateOwner.c b/drivers/filters/fltmgr/CreateOwner.c
+index 1302e8a7dc04d56d54666af65fe184650e1d94dd..9f7a04e857e264a14f53c306515583d0afd0885a 100644
+--- a/drivers/filters/fltmgr/CreateOwner.c
++++ b/drivers/filters/fltmgr/CreateOwner.c
+@@ -29,6 +29,11 @@
+ #include "fltmgrint.h"
+ #include "CreateOwner.h"
+ 
++/* 2026-12-22 Kundows contributors: requestor queries. The pin exports
++ * this session helper but its DDK does not declare it. */
++NTKERNELAPI ULONG NTAPI
++PsGetProcessSessionIdEx(_In_ PEPROCESS Process);
++
+ #define CREATE_IRP_FLAGS (IRP_CREATE_OPERATION | IRP_SYNCHRONOUS_API | IRP_DEFER_IO_COMPLETION)
+ #define CREATE_FIXED_OPTIONS (FILE_SYNCHRONOUS_IO_NONALERT | FILE_NON_DIRECTORY_FILE)
+ #define CREATE_OPTION_MASK (CREATE_FIXED_OPTIONS | FILE_SEQUENTIAL_ONLY | FILE_RANDOM_ACCESS)
+@@ -94,7 +99,11 @@ CaptureCreateQuery(FLTP_CREATE_OWNER *Owner)
+ 
+     ObReferenceObject(Process);
+     Owner->Query.Process = Process;
+-    Owner->Query.ProcessId = IoGetRequestorProcessId(Irp);
++#ifdef _WIN64
++    /* Preserve the original IRP result. At this pin IopParseDevice uses a
++     * kernel IOSB, so the helper returns FALSE even for a WOW64 caller. */
++    Owner->Query.Is32bitProcess = IoIs32bitProcess(Irp);
++#endif
+     /* At this point the current IRP stack slot still belongs to the top
+      * CREATE; the pin helper needs that slot. It is not callable on an
+      * unwound stack slot or on an IOPB whose fields the client can edit. */
+@@ -116,15 +125,56 @@ _IRQL_requires_max_(DISPATCH_LEVEL)
+ PEPROCESS FLTAPI
+ FltGetRequestorProcess(_In_ PFLT_CALLBACK_DATA Data)
+ {
+-    /* Borrowed for the CBD's lifetime; not a reference for the caller. */
+-    return CreateQuery(Data)->Process;
++    /* Neither path transfers a reference. Non-IRP queries observe the
++     * current attachment at the time of the call. */
++    return FLT_IS_IRP_OPERATION(Data) ? CreateQuery(Data)->Process : IoGetCurrentProcess();
++}
++
++_IRQL_requires_max_(DISPATCH_LEVEL)
++HANDLE FLTAPI
++FltGetRequestorProcessIdEx(_In_ PFLT_CALLBACK_DATA Data)
++{
++    PEPROCESS Process = FltGetRequestorProcess(Data);
++
++    return Process ? PsGetProcessId(Process) : NULL;
+ }
+ 
+ _IRQL_requires_max_(DISPATCH_LEVEL)
+ ULONG FLTAPI
+ FltGetRequestorProcessId(_In_ PFLT_CALLBACK_DATA Data)
+ {
+-    return CreateQuery(Data)->ProcessId;
++    return HandleToUlong(FltGetRequestorProcessIdEx(Data));
++}
++
++_Must_inspect_result_
++_IRQL_requires_max_(APC_LEVEL)
++NTSTATUS FLTAPI
++FltGetRequestorSessionId(_In_ PFLT_CALLBACK_DATA Data, _Out_ PULONG SessionId)
++{
++    PETHREAD Thread = Data->Thread;
++
++    if (!Thread)
++        return STATUS_UNSUCCESSFUL;
++
++    /* Use the thread's owning process even when attached. No session is
++     * a successful query with the pin's (ULONG)-1 result. */
++    *SessionId = PsGetProcessSessionIdEx(IoThreadToProcess(Thread));
++    return STATUS_SUCCESS;
++}
++
++_IRQL_requires_max_(DISPATCH_LEVEL)
++BOOLEAN FLTAPI
++FltIs32bitProcess(_In_opt_ PFLT_CALLBACK_DATA Data)
++{
++#ifdef _WIN64
++    if (Data && FLT_IS_IRP_OPERATION(Data))
++        return CreateQuery(Data)->Is32bitProcess;
++
++    return IoIs32bitProcess(NULL);
++#else
++    UNREFERENCED_PARAMETER(Data);
++    return TRUE;
++#endif
+ }
+ 
+ BOOLEAN FLTAPI
+diff --git a/drivers/filters/fltmgr/CreateOwner.h b/drivers/filters/fltmgr/CreateOwner.h
+index 3fbc1556d0efac68f3419e38a1384744fd5d68f9..bcf6db367e5c09860f7877a17d5d24725278290c 100644
+--- a/drivers/filters/fltmgr/CreateOwner.h
++++ b/drivers/filters/fltmgr/CreateOwner.h
+@@ -8,10 +8,13 @@ typedef enum _FLTP_CREATE_WINDOW
+     CreatePostWindow
+ } FLTP_CREATE_WINDOW;
+ 
++/* 2026-12-22 Kundows contributors: derive both PID widths from Process. */
+ typedef struct _FLTP_CREATE_QUERY
+ {
+     PEPROCESS Process; /* Referenced once by the original request owner. */
+-    ULONG ProcessId;
++#ifdef _WIN64
++    BOOLEAN Is32bitProcess;
++#endif
+     BOOLEAN Synchronous;
+ } FLTP_CREATE_QUERY;
+ 
+diff --git a/drivers/filters/fltmgr/RoutineAddress.c.in b/drivers/filters/fltmgr/RoutineAddress.c.in
+index 23a821a423552b454bdb44728453c52402063c13..30f84575cffb239150afb7e207e3ae2c5f8d55d7 100644
+--- a/drivers/filters/fltmgr/RoutineAddress.c.in
++++ b/drivers/filters/fltmgr/RoutineAddress.c.in
+@@ -50,6 +50,24 @@ BOOLEAN
+ FLTAPI
+ FltIsFltMgrVolumeDeviceObject(
+     _In_ PDEVICE_OBJECT DeviceObject);
++
++/* 2026-12-22 Kundows contributors: add the requestor queries. */
++_IRQL_requires_max_(DISPATCH_LEVEL)
++HANDLE
++FLTAPI
++FltGetRequestorProcessIdEx(
++    _In_ PFLT_CALLBACK_DATA CallbackData);
++#endif
++
++/* The Win7 declaration is hidden on Vista as well as WS03 SP1. */
++#if !FLT_MGR_WIN7
++_Must_inspect_result_
++_IRQL_requires_max_(APC_LEVEL)
++NTSTATUS
++FLTAPI
++FltGetRequestorSessionId(
++    _In_ PFLT_CALLBACK_DATA CallbackData,
++    _Out_ PULONG SessionId);
+ #endif
+ 
+ /* 2026-12-21 Kundows contributors: The 0x600 DEF can name the Win8 pair
+diff --git a/drivers/filters/fltmgr/fltmgr.spec b/drivers/filters/fltmgr/fltmgr.spec
+index 8e0b048920af186adf53bd937c15f4e20fceefbe..48fe6c6937fe82c47de3ce7f9f3ce10c8def53ce 100644
+--- a/drivers/filters/fltmgr/fltmgr.spec
++++ b/drivers/filters/fltmgr/fltmgr.spec
+@@ -125,3 +125,8 @@
+ 
+ # 2026-12-22 Kundows contributors: export the file name information parser.
+ 194 stdcall FltParseFileNameInformation(ptr)
++
++# 2026-12-22 Kundows contributors: backport the Win7 session query to the 0x600 set.
++195 stdcall -version=0x600+ FltGetRequestorProcessIdEx(ptr)
++196 stdcall -version=0x600+ FltGetRequestorSessionId(ptr ptr)
++197 stdcall FltIs32bitProcess(ptr)

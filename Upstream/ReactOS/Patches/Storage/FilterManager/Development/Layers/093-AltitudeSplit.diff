@@ -1,0 +1,68 @@
+diff --git a/base/applications/fltmc/fltmc.cpp b/base/applications/fltmc/fltmc.cpp
+index c927d03ddf42470f22aae5340f7524f71bb67ec4..aefcbd5a394c7064e762259935ca4476e40e6eaf 100644
+--- a/base/applications/fltmc/fltmc.cpp
++++ b/base/applications/fltmc/fltmc.cpp
+@@ -6,6 +6,7 @@
+ * PROGRAMMERS: Copyright 2016 Ged Murphy (gedmurphy@gmail.com)
+ * MODIFIED:    2026-12-21 (Kundows) - Align filter columns, batch handling, fallback and diagnostics.
+ * MODIFIED:    2026-12-22 (Kundows contributors) - Update volume columns and file system labels.
++* MODIFIED:    2026-12-22 (Kundows) - Share altitude alignment for filters and instances.
+ */
+ 
+ // Please leave this temporary hack in place
+@@ -285,6 +286,20 @@
+     }
+ };
+ 
++/* Keep the first dot with the fraction as in Windows fltMC, but use
++ * counted slices instead of fixed-size buffers to avoid truncation. */
++static void
++AltitudeSplit(const FIELD &Altitude, FIELD &Whole, FIELD &Fraction)
++{
++    int Dot = 0;
++    while (Dot < Altitude.Chars && Altitude.Text[Dot] != L'.')
++        ++Dot;
++
++    /* Even at zero precision, give the CRT a readable empty string. */
++    Whole = { Dot ? Altitude.Text : L"", Dot };
++    Fraction = { Dot < Altitude.Chars ? Altitude.Text + Dot : L"", Altitude.Chars - Dot };
++}
++
+ enum VIEW { Filters, Volumes, AllInstances, ByFilter, ByVolume };
+ 
+ static HRESULT
+@@ -354,13 +369,8 @@
+     if (!Name.Chars)
+         return InvalidData;
+ 
+-    /* Align on the first dot without limiting either part to its column.
+-     * Even at zero precision, give the CRT a readable empty string. */
+-    int Dot = 0;
+-    while (Dot < Altitude.Chars && Altitude.Text[Dot] != L'.')
+-        ++Dot;
+-    const FIELD Whole = { Dot ? Altitude.Text : L"", Dot };
+-    const FIELD Fraction = { Dot < Altitude.Chars ? Altitude.Text + Dot : L"", Altitude.Chars - Dot };
++    FIELD Whole, Fraction;
++    AltitudeSplit(Altitude, Whole, Fraction);
+ 
+     if (!IsLegacy)
+     {
+@@ -461,11 +471,16 @@
+         if (Bytes < sizeof(*Info) || !Names.ReadMini(Row, Bytes, sizeof(*Info), *Info))
+             return InvalidData;
+     }
++
++    FIELD Whole, Fraction;
++    AltitudeSplit(Names.Altitude, Whole, Fraction);
++
+     PrintHeader(Printed, IDS_DISPLAY_INSTANCES,
+                 L"--------------------  -------------------------------------  ------------  ----------------------  -----");
+-    Print(L"%-20.*ls  %-37.*ls  %-12.*ls  %-22.*ls  %5ls\n",
++    Print(L"%-20.*ls  %-37.*ls  %9.*ls%-3.*ls  %-22.*ls  %5ls\n",
+           Names.Filter.Chars, Names.Filter.Text, Names.Volume.Chars, Names.Volume.Text,
+-          Names.Altitude.Chars, Names.Altitude.Text, Names.Instance.Chars, Names.Instance.Text, Frame);
++          Whole.Chars, Whole.Text, Fraction.Chars, Fraction.Text,
++          Names.Instance.Chars, Names.Instance.Text, Frame);
+     return S_OK;
+ }
+ 

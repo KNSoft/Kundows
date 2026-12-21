@@ -1,0 +1,110 @@
+diff --git a/base/applications/fltmc/fltmc.cpp b/base/applications/fltmc/fltmc.cpp
+index aefcbd5a394c7064e762259935ca4476e40e6eaf..09727c3817b0d965ee8d3f0a8d32f76ebe4162e8 100644
+--- a/base/applications/fltmc/fltmc.cpp
++++ b/base/applications/fltmc/fltmc.cpp
+@@ -7,6 +7,7 @@
+ * MODIFIED:    2026-12-21 (Kundows) - Align filter columns, batch handling, fallback and diagnostics.
+ * MODIFIED:    2026-12-22 (Kundows contributors) - Update volume columns and file system labels.
+ * MODIFIED:    2026-12-22 (Kundows) - Share altitude alignment for filters and instances.
++* MODIFIED:    2026-12-22 (Kundows) - Align display and help command diagnostics and exit codes.
+ */
+ 
+ // Please leave this temporary hack in place
+@@ -666,12 +667,7 @@
+             break;
+     }
+     if (Find && Find != INVALID_HANDLE_VALUE)
+-    {
+-        HRESULT CloseHr = CloseSearch(View, Find);
+-        /* Windows filters reports the enumeration result, even if close fails. */
+-        if (View != Filters && hr == S_OK)
+-            hr = CloseHr;
+-    }
++        (void)CloseSearch(View, Find);
+     if (Buffer != InlineBuffer)
+         HeapFree(GetProcessHeap(), 0, Buffer);
+     return hr;
+@@ -699,9 +695,13 @@
+     if (FAILED(OutputStatus))
+         return 1;
+     if (hr != S_OK)
+-        return ReportError(View == Filters ? IDS_ERROR_FILTERS :
+-                           View == Volumes ? IDS_ERROR_VOLUMES : IDS_ERROR_INSTANCES, hr);
+-    if (!Printed)
++    {
++        /* Only filters propagates enumeration errors to the exit code. */
++        if (View == Filters)
++            return ReportError(IDS_ERROR_FILTERS, hr);
++        ReportError(View == Volumes ? IDS_ERROR_VOLUMES : IDS_ERROR_INSTANCES, hr);
++    }
++    else if (!Printed)
+         LoadAndPrintString(View == Filters ? IDS_NO_FILTERS :
+                            View == Volumes ? IDS_NO_VOLUMES : IDS_NO_INSTANCES);
+     return 0;
+@@ -814,26 +814,28 @@
+         return List(Filters);
+ 
+     const COMMAND *Command = Lookup(argv[1]);
+-    if (argc == 2 && (HelpSwitch(argv[1]) || !_wcsicmp(argv[1], L"help")))
+-    {
+-        Usage(NULL);
+-        return 0;
+-    }
+-    if (argc == 3 && !_wcsicmp(argv[1], L"help"))
+-    {
+-        Command = Lookup(argv[2]);
+-        if (!Command)
+-            LoadAndPrintString(IDS_INVALID_COMMAND, argv[2]);
+-        Usage(Command);
+-        return Command ? 0 : 2;
+-    }
+     if (!Command)
+     {
+         LoadAndPrintString(IDS_INVALID_COMMAND, argv[1]);
+         Usage(NULL);
+-        return 2;
+-    }
+-    if (argc == 3 && HelpSwitch(argv[2]))
++        return 1;
++    }
++    if (Command->Description == IDS_USAGE_HELP)
++    {
++        const COMMAND *Topic = argc > 2 ? Lookup(argv[2]) : NULL;
++        if (Topic == Command) // "help" is not a help topic.
++            Topic = NULL;
++        const bool Unknown = argc > 2 && !Topic;
++        if (Unknown)
++            LoadAndPrintString(IDS_INVALID_COMMAND, argv[2]);
++        Usage(Topic);
++        return Unknown ? 1 : 0;
++    }
++
++    const bool Display = Command->Description == IDS_USAGE_FILTERS ||
++                         Command->Description == IDS_USAGE_VOLUMES ||
++                         Command->Description == IDS_USAGE_INSTANCES;
++    if (!Display && argc == 3 && HelpSwitch(argv[2]))
+     {
+         Usage(Command);
+         return 0;
+@@ -860,7 +862,7 @@
+         case IDS_USAGE_INSTANCES:
+             if (argc == 2)
+                 return List(AllInstances);
+-            if (argc == 4 && Value(argv[3]))
++            if (argc == 4)
+             {
+                 if (!_wcsicmp(argv[2], L"-f"))
+                     return List(ByFilter, argv[3]);
+@@ -901,9 +903,10 @@
+             }
+             break;
+     }
+-    LoadAndPrintString(IDS_INVALID_COMMAND, Command->Name);
++    if (!Display)
++        LoadAndPrintString(IDS_INVALID_COMMAND, Command->Name);
+     Usage(Command);
+-    return 2;
++    return Display ? 1 : 2;
+ }
+ 
+ int wmain(int argc, WCHAR *argv[])

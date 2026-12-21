@@ -1,6 +1,6 @@
 # Filter Manager — NT 5.2 development
 
-**90 source layers.** `fltmgr.sys` and `fltlib.dll` target `NTDDI_WS03SP1`.
+**96 source layers.** `fltmgr.sys` and `fltlib.dll` target `NTDDI_WS03SP1`.
 `DLL_EXPORT_VERSION=0x600` sets the export level, not the target OS.
 
 **Layer 71 — `fltmc filters` (default).** `fltmgr.sys` and `fltmc.exe` **must come from the same build**.
@@ -73,6 +73,27 @@ Layer 70 tests and ISOs do not cover later layers. See the [layer reviews](Devel
 - **Layer 90.** Adds modification notices dated 2026-12-22 for the `IrpNames` table in `Misc.c`
   and the `fltmc volumes` display in `fltmc.cpp`. No behavior changes.
 
+**Build and install `fltlib.dll` and `fltmgr.sys` together.** For volume FIND (layer 91) and instance FIND (layer 92),
+the new driver accepts legacy requests from old clients. The new DLL cannot use a driver that predates
+the corresponding change. First resets new cursors before lookup; legacy searches restart only on success.
+
+- **Layer 91.** `FilterVolumeFindFirst` opens type 4. First and Next each send one `ULONG` (Basic 0
+  or Standard 1). Legacy type `0x1000` uses `0x1001` and `0x1002` respectively.
+- **Layer 92.** `FilterInstanceFindFirst` binds a filter ID (type 0). `FilterVolumeInstanceFindFirst`
+  saves the volume name (type 2) and resolves it on each FIND, using the caller's device map
+  for DOS names. Both searches send one `ULONG` per FIND (classes 0–2, no instance Standard).
+  Legacy types `0x1010`/`0x1011` keep the parent ID and take a type/class pair.
+- **Layer 93.** `fltmc filters` and `fltmc instances` align altitudes at the first dot without truncation.
+- **Layer 94.** Use `fltmc help <command>` for display help. `instances -f` and `-v` now pass even
+  empty names to FltLib. Displays ignore search close errors. See exit codes below.
+- **Layer 95.** For an empty name, `FltParseFileName` keeps the input pointer in `FinalComponent.Buffer`.
+  A trailing separator still yields a NULL buffer.
+- **Layer 96.** `FltGetRequestorProcessIdEx` (`@195`, HANDLE) and `FltGetRequestorSessionId`
+  (`@196`, Win7+ headers) are exported only at `0x600+`. Both PID widths use the captured process
+  for IRPs and the current attachment otherwise. The session comes from the thread's owning process.
+  `FltIs32bitProcess` (`@197`, no version gate) returns TRUE on x86. On x64 the saved CREATE result
+  can be FALSE even for WOW64 callers.
+
 **Do not distribute layers 087–089 separately.**
 
 **Layer 70 (source).** Both modes manage passive minifilters. Native **OFF** (default) publishes
@@ -133,7 +154,7 @@ its QueryTeardown callback prevents Start. With ON, its original INF (`Flags=1`)
 
 ## System `fltmc`
 
-**Layer 70 usage.** For later packages, follow the [reviews for each added layer](Development/ReviewIndex.md).
+**Layer 94 usage.** For later packages, follow the [reviews for each added layer](Development/ReviewIndex.md).
 When switching packages, use the new build's `fltmc.exe` with its matching `fltlib.dll` and `fltmgr.sys`.
 
 Start FltMgr on demand with `sc.exe start FltMgr` if stopped. For load, unload, attach and detach,
@@ -157,8 +178,10 @@ must accept and call `FltUnregisterFilter`, which waits for references but does 
   silently. A missing filter or volume in an instance query is an error.
 - **Output.** To avoid CRT truncation, the CLI uses `WriteConsoleW` when it can query the console mode
   and BOM-less UTF-8 with CRLF for files and byte pipes. A write-only console (`>CON`) can garble text even on exit 0.
-- **Exit codes.** **0** success, help or empty list; **1** operation or output error (including invalid UTF-16
-  or a short write); **2** syntax error.
+- **Exit codes.** **0** for success, valid help or an empty list. Enumeration failures print a diagnostic
+  and return **1** for `filters` but **0** for `volumes` and `instances`. Output errors (including invalid
+  UTF-16 or a short write), unknown commands or help topics and display syntax errors return **1**.
+  `load`, `unload`, `attach` and `detach` return **1** for operation errors and **2** for syntax errors.
 
 ## Reproduce
 
@@ -170,7 +193,7 @@ or in a separate layer 70 checkout. Never stack options.
 
 ## Source identity
 
-ReactOS tree **`8aaffd2e1c5f2ea9f8fc7e0500839eea5f642f40`**.
+ReactOS tree **`73b78575bfbde63a2fc2c5025f3d4bc768230992`**.
 Kundows S `bcfeceb2b8d2def8737bce9ffb3c7e93756b2589`, ReactOS pin `4fbbefd614b218afd3f0cbf09aa32998ea3ad7a6`.
 For i386/amd64 the [single Series](../../Series.tsv) selects 18 rows through 005 and
 [one aggregate from 010](010-NativeDevelopment.patch). Never apply the archived diffs separately.
@@ -179,8 +202,8 @@ The [source ledger](Development/layers.json) records layer order, hashes and tre
 | Input | SHA-256 |
 | --- | --- |
 | Series | `c251607c93de00606a1771d4957b011525743f4302c40de21fa28b59bb5182ba` |
-| Aggregate | `8f10074e639f3dbbd1c59d4ae66744219e3587b02adf11f423744621f4363a93` |
-| Layer lock | `d9e2aae417f09fc7737552e72556b12bd480abf66c6aeddcff276a469d6d644d` |
+| Aggregate | `6c4c9ce9523fd5a37ef5c861dd32f0a7a2b57a9ad7cec5553208720e3b51d15a` |
+| Layer lock | `bb3d4e48b445312e32ac316cdc36c3d6993d73eaacd4da7ce8c5cfdee1d859f3` |
 
 [Scope, attribution, verification and updates](Development/STATUS.md) ·
 [Kundows MIT](Development/licenses/Kundows-MIT.txt) · [ReactOS COPYING](Development/licenses/ReactOS-COPYING).
