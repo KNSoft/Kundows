@@ -432,6 +432,12 @@ def query_layer(rows):
         ("PassiveRegistration.patch", "9c76a2987b352193120e2349a167b9f6406b5159"),
         ("InstanceFirstOrder.patch", "04a96fd4d9b205e8686b50def27a81dc17993dc8"),
         ("InstanceSdk.patch", "33c3025a2a8bb6dbd168860b5d2f926552d2e386"),
+        ("FileSystemType.patch", "0e8fc363e92e42486c0e98b6dad60b73db9476e9"),
+        ("RoutineAddress.patch", "8acb50304f4e99371486630ae61d15280acd51bf"),
+        ("IrpNames.patch", "30ecd9a5b754c2de17e3b9cc8e45a14f9a2f6d6c"),
+        ("ParseTail.patch", "a17dbc7916bd55be8fc77c96ad2a375773cfb9ae"),
+        ("ContextInit.patch", "a2181f92604cd90d18dd59b5c2a9db984de07217"),
+        ("VolumeInfo.patch", "cb449ca3d940e7db28c89bb98f09a73eb99aac7d"),
     )
     layer, before = 70, "a625574ba4f6af25b437f12b0eedde3b9d7286fa"
     for row, (origin, after) in zip(rows[70:], series):
@@ -508,6 +514,37 @@ Layer 70 tests and ISOs do not cover later layers. See the [layer reviews](Devel
   `INSTANCE_AGGREGATE_STANDARD_INFORMATION` at byte offsets +36 (minifilter) and +24 (legacy).
   This is a header-only change. Runtime instance queries still support only classes 0–2,
   not `InstanceAggregateStandardInformation`.
+"""
+        if layer >= 78:
+            query += """- **Layer 78.** `FltGetFileSystemType` (Vista+ headers, `@189` at `0x600+`) reads the cached type
+  at or below `DISPATCH_LEVEL`, even while draining. Hold an instance or volume reference throughout.
+  Use resident output at high IRQL. Success does not imply the volume is still mounted.
+"""
+        if layer >= 79:
+            query += """- **Layer 79.** On MSVC x86/x64, `FltGetRoutineAddress` (project `@190`) looks up FltMgr exports
+  at or below `APC_LEVEL`. It compares NUL-terminated narrow names case-sensitively and returns
+  `NULL` on a miss. Both the routine itself and exported stubs can match.
+"""
+        if layer >= 80:
+            query += """- **Layer 80.** `FltGetIrpName` (`@144`) adds eight diagnostic names (`0xEA–0xEB`, `0xF4–0xF9`).
+  Codes `0x1C–0xE9` return `<Invalid IRP Code>`. The ANSI strings are borrowed and read-only.
+  The new names do not enable operation registration or dispatch.
+"""
+        if layer >= 81:
+            query += """- **Layer 81.** `FltParseFileName` (`@180`, at or below `APC_LEVEL`) keeps `Extension.Buffer` just
+  past a trailing dot in the final component: at the first stream colon or the counted end.
+  Both lengths are zero. With no dot before the stream, the extension remains `NULL/0/0`.
+"""
+        if layer >= 82:
+            query += """- **Layer 82.** With Native FAT ON, `FltAllocateContext` (`@96`) zeroes the requested 1–65,535 bytes
+  of variable-size volume, instance, stream and stream handle contexts. This extends the 2.02/2.03
+  behavior to passive 2.00. Fixed-size allocations and Native FAT OFF are unchanged.
+"""
+        if layer >= 83:
+            query += """- **Layer 83.** For published Native FAT volumes, the five-argument `FltGetVolumeInformation`
+  (`@187`, `0x600+` only) and six-argument `FltEnumerateVolumeInformation` (`@136`) support both
+  Basic and Standard. `FilterVolumeFindFirst` and `FilterVolumeFindNext` accept either class per call.
+  On an index miss, `@136` preserves `BytesReturned`. Management reports zero bytes at end of list.
 """
         option = """
 Use the retained `Development/Options/` only at commit `0b25b85248cc54431ac0466afb6404ee942bad89`

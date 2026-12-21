@@ -1,0 +1,22 @@
+diff --git a/drivers/filters/fltmgr/Lib.c b/drivers/filters/fltmgr/Lib.c
+index 6316c35a41c87dd0c045be597b9e53641c397c81..811cde4237780fe60439e787bf41a779b3e50eba 100644
+--- a/drivers/filters/fltmgr/Lib.c
++++ b/drivers/filters/fltmgr/Lib.c
+@@ -4,6 +4,7 @@
+ * FILE:            drivers/filters/fltmgr/Lib.c
+ * PURPOSE:         Miscellaneous library functions
+ * PROGRAMMERS:     Ged Murphy (gedmurphy@reactos.org)
++* MODIFIED:        2026-12-21, Kundows contributors: FltParseFileName: retained the extension pointer after a trailing dot
+ */
+ 
+ /* INCLUDES ******************************************************************/
+@@ -60,6 +61,9 @@ FltParseFileName(
+     }
+ 
+     FltpSetNamePart(Extension, Buffer, ExtStart ? ExtStart : Colon, Colon);
++    /* A trailing dot leaves an empty extension at the colon or counted end. */
++    if (Extension && ExtStart && ExtStart == Colon)
++        Extension->Buffer = Buffer + ExtStart;
+     FltpSetNamePart(Stream, Buffer, Colon, Count);
+     FltpSetNamePart(FinalComponent, Buffer, Start, Count);
+     return STATUS_SUCCESS;

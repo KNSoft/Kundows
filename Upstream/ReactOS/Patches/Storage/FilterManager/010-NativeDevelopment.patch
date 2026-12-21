@@ -1,6 +1,6 @@
-Kundows Filter Manager development: original layers 19-77 (from 010).
+Kundows Filter Manager development: original layers 19-83 (from 010).
 Before: 337c3ec5e0cd84ebd1a6f1e437c6ecb4ba5aebed
-After: 33c3025a2a8bb6dbd168860b5d2f926552d2e386
+After: cb449ca3d940e7db28c89bb98f09a73eb99aac7d
 Source, credits and licenses: README.md and Development/; use only via Series.tsv.
 
 diff --git a/CMakeLists.txt b/CMakeLists.txt
@@ -2220,10 +2220,10 @@ index a7eb3f81ece4fb698d4eae49d2c7fd87852c2545..209bc379524929a12fa68a6a46ab4200
  @ stdcall FilterGetMessage(ptr ptr long ptr)
 diff --git a/dll/win32/fltlib/management.c b/dll/win32/fltlib/management.c
 new file mode 100644
-index 0000000000000000000000000000000000000000..e974e3ca6f009478f433b225864acbd5ead49025
+index 0000000000000000000000000000000000000000..25d937db9ad62735a97da9bd8e6aa1f411e0e08d
 --- /dev/null
 +++ b/dll/win32/fltlib/management.c
-@@ -0,0 +1,515 @@
+@@ -0,0 +1,522 @@
 +/*
 + * Copyright (c) 2026 Kundows contributors
 + * SPDX-License-Identifier: MIT
@@ -2365,12 +2365,16 @@ index 0000000000000000000000000000000000000000..e974e3ca6f009478f433b225864acbd5
 +    return CloseHandle(FindHandle) ? S_OK : HRESULT_FROM_WIN32(GetLastError());
 +}
 +
++/* 2026-12-15, 2026-12-21 Kundows contributors: First and Next each select their own class. */
 +HRESULT WINAPI
 +FilterVolumeFindFirst(FILTER_VOLUME_INFORMATION_CLASS Class, LPVOID Buffer, DWORD Size,
 +                       LPDWORD BytesReturned, PHANDLE FindHandle)
 +{
 +    if (Class == FilterVolumeBasicInformation)
 +        return FilterpFindFirst(FLT_CTL_VOLUME_SEARCH, FLT_CTL_QUERY_VOLUME_BASIC,
++                                Buffer, Size, BytesReturned, FindHandle);
++    if (Class == FilterVolumeStandardInformation)
++        return FilterpFindFirst(FLT_CTL_VOLUME_SEARCH, FLT_CTL_QUERY_VOLUME_STANDARD,
 +                                Buffer, Size, BytesReturned, FindHandle);
 +    if (FindHandle)
 +        *FindHandle = INVALID_HANDLE_VALUE;
@@ -2385,6 +2389,9 @@ index 0000000000000000000000000000000000000000..e974e3ca6f009478f433b225864acbd5
 +{
 +    if (Class == FilterVolumeBasicInformation)
 +        return FilterpReadRecord(FindHandle, IOCTL_FILTER_FIND_NEXT, FLT_CTL_QUERY_VOLUME_BASIC,
++                                 Buffer, Size, BytesReturned);
++    if (Class == FilterVolumeStandardInformation)
++        return FilterpReadRecord(FindHandle, IOCTL_FILTER_FIND_NEXT, FLT_CTL_QUERY_VOLUME_STANDARD,
 +                                 Buffer, Size, BytesReturned);
 +    if (BytesReturned)
 +        *BytesReturned = 0;
@@ -3764,10 +3771,16 @@ index 0000000000000000000000000000000000000000..6608d5e1b25825fbb70b1575cbce8e2c
 +    return Status;
 +}
 diff --git a/drivers/filters/fltmgr/CMakeLists.txt b/drivers/filters/fltmgr/CMakeLists.txt
-index 3a07ff28215e3f29c9439010025efe1b8558b4b7..076dcba7ba8e65a729a12f8302b2dd60850e2d81 100644
+index 3a07ff28215e3f29c9439010025efe1b8558b4b7..f94a55cfaea53ef8e271af5038ecbfbd407fb771 100644
 --- a/drivers/filters/fltmgr/CMakeLists.txt
 +++ b/drivers/filters/fltmgr/CMakeLists.txt
-@@ -6,16 +6,24 @@ include_directories(
+@@ -1,3 +1,5 @@
++# 2026-12-16 Kundows contributors: Added the FltGetRoutineAddress build rule.
++# 2026-12-21 Kundows contributors: Skip the PCH for the generated unit (__RELFILE__ differs).
+ 
+ include_directories(
+     ${REACTOS_SOURCE_DIR}/sdk/include/reactos/drivers/fltmgr
+@@ -6,20 +8,41 @@ include_directories(
  spec2def(fltmgr.sys fltmgr.spec ADD_IMPORTLIB)
  
  list(APPEND SOURCE
@@ -3791,8 +3804,25 @@ index 3a07ff28215e3f29c9439010025efe1b8558b4b7..076dcba7ba8e65a729a12f8302b2dd60
 +    VolumeName.c
      fltmgr.h)
  
++# Use the MSVC module definition after spec2def has filtered the exports.
++add_custom_command(
++    OUTPUT "${CMAKE_CURRENT_BINARY_DIR}/RoutineAddress.c"
++    COMMAND "${CMAKE_COMMAND}" -P "${CMAKE_CURRENT_SOURCE_DIR}/RoutineAddress.cmake"
++    DEPENDS "${CMAKE_CURRENT_BINARY_DIR}/fltmgr.def"
++            "${CMAKE_CURRENT_SOURCE_DIR}/RoutineAddress.cmake"
++            "${CMAKE_CURRENT_SOURCE_DIR}/RoutineAddress.c.in"
++    WORKING_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}"
++    VERBATIM)
++set_source_files_properties("${CMAKE_CURRENT_BINARY_DIR}/RoutineAddress.c"
++    PROPERTIES SKIP_PRECOMPILE_HEADERS ON)
++
  add_library(fltmgr MODULE
-@@ -27,5 +35,9 @@ set_module_type(fltmgr kernelmodedriver)
+     ${SOURCE}
++    "${CMAKE_CURRENT_BINARY_DIR}/RoutineAddress.c"
+     fltmgr.rc
+     ${CMAKE_CURRENT_BINARY_DIR}/fltmgr.def)
+ 
+@@ -27,5 +50,9 @@ set_module_type(fltmgr kernelmodedriver)
  target_link_libraries(fltmgr ${PSEH_LIB})
  add_importlibs(fltmgr ntoskrnl hal)
  target_compile_definitions(fltmgr PRIVATE NTDDI_VERSION=NTDDI_WS03SP1)
@@ -6511,18 +6541,20 @@ index 0000000000000000000000000000000000000000..22d8eeae235d0807eaf5d88e24b9f043
 +    return Forwarded;
 +}
 diff --git a/drivers/filters/fltmgr/Dispatch.c b/drivers/filters/fltmgr/Dispatch.c
-index b69bbe44b6817964816cc72bde5eeaac34d95d0d..ef33f873bb4e28a64a42219ca6c71ef8fb99e0cd 100644
+index b69bbe44b6817964816cc72bde5eeaac34d95d0d..84f8d268820f3f315264ab09aa11aec92df33da0 100644
 --- a/drivers/filters/fltmgr/Dispatch.c
 +++ b/drivers/filters/fltmgr/Dispatch.c
-@@ -4,6 +4,7 @@
+@@ -4,6 +4,9 @@
  * FILE:            drivers/filters/fltmgr/Dispatch.c
  * PURPOSE:         Contains dispatch handler routines
  * PROGRAMMERS:     Ged Murphy (gedmurphy@reactos.org)
 +* MODIFIED:        2026-12-21, Kundows contributors: versioned filter search cursor
++* MODIFIED:        2026-12-15, Kundows contributors: select the volume class per request
++* MODIFIED:        2026-12-21, Kundows contributors: integrate selection in the volume branch
  */
  
  /* INCLUDES ******************************************************************/
-@@ -24,11 +25,526 @@ HandleLoadUnloadIoctl(
+@@ -24,11 +27,528 @@ HandleLoadUnloadIoctl(
      _Inout_ PIRP Irp
  );
  
@@ -6823,17 +6855,19 @@ index b69bbe44b6817964816cc72bde5eeaac34d95d0d..ef33f873bb4e28a64a42219ca6c71ef8
 +    else
 +    {
 +        ULONG Index;
++        FILTER_VOLUME_INFORMATION_CLASS VolumeClass;
 +
 +        if (Ccb->Type != FLT_CTL_VOLUME_SEARCH)
 +            return STATUS_INVALID_HANDLE;
-+        if (Class != FLT_CTL_QUERY_VOLUME_BASIC ||
++        if ((Class != FLT_CTL_QUERY_VOLUME_BASIC && Class != FLT_CTL_QUERY_VOLUME_STANDARD) ||
 +            Stack->Parameters.DeviceIoControl.InputBufferLength != sizeof(Class))
 +            return STATUS_INVALID_PARAMETER;
 +
++        VolumeClass = Class == FLT_CTL_QUERY_VOLUME_STANDARD ?
++                      FilterVolumeStandardInformation : FilterVolumeBasicInformation;
 +        ExAcquireFastMutex(&Ccb->Search.Lock);
 +        Index = Code == IOCTL_FILTER_FIND_FIRST ? 0 : Ccb->Search.NextIndex;
-+        Status = FltpQueryVolumeIndex(FltpDiskFrame(), Index, FilterVolumeBasicInformation,
-+                                     Buffer, Size, &Returned);
++        Status = FltpQueryVolumeIndex(FltpDiskFrame(), Index, VolumeClass, Buffer, Size, &Returned);
 +        if (NT_SUCCESS(Status))
 +            Ccb->Search.NextIndex = Index + 1;
 +        ExReleaseFastMutex(&Ccb->Search.Lock);
@@ -7054,7 +7088,7 @@ index b69bbe44b6817964816cc72bde5eeaac34d95d0d..ef33f873bb4e28a64a42219ca6c71ef8
  
  
  /* sdsfds *******************************************************************/
-@@ -43,6 +559,7 @@ FltpDeviceControlHandler(_In_ PDEVICE_OBJECT DeviceObject,
+@@ -43,6 +563,7 @@ FltpDeviceControlHandler(_In_ PDEVICE_OBJECT DeviceObject,
  
      StackPtr = IoGetCurrentIrpStackLocation(Irp);
      FLT_ASSERT(StackPtr->MajorFunction == IRP_MJ_DEVICE_CONTROL);
@@ -7062,7 +7096,7 @@ index b69bbe44b6817964816cc72bde5eeaac34d95d0d..ef33f873bb4e28a64a42219ca6c71ef8
  
      ControlCode = StackPtr->Parameters.DeviceIoControl.IoControlCode;
      switch (ControlCode)
-@@ -56,15 +573,13 @@ FltpDeviceControlHandler(_In_ PDEVICE_OBJECT DeviceObject,
+@@ -56,15 +577,13 @@ FltpDeviceControlHandler(_In_ PDEVICE_OBJECT DeviceObject,
              break;
  
          case IOCTL_FILTER_CREATE:
@@ -7081,7 +7115,7 @@ index b69bbe44b6817964816cc72bde5eeaac34d95d0d..ef33f873bb4e28a64a42219ca6c71ef8
              break;
  
          case IOCTL_FILTER_SEND_MESSAGE:
-@@ -80,15 +595,10 @@ FltpDeviceControlHandler(_In_ PDEVICE_OBJECT DeviceObject,
+@@ -80,15 +599,10 @@ FltpDeviceControlHandler(_In_ PDEVICE_OBJECT DeviceObject,
              break;
  
          case IOCTL_FILTER_FIND_FIRST:
@@ -7099,7 +7133,7 @@ index b69bbe44b6817964816cc72bde5eeaac34d95d0d..ef33f873bb4e28a64a42219ca6c71ef8
              break;
  
          default:
-@@ -105,9 +615,11 @@ FltpDispatchHandler(_In_ PDEVICE_OBJECT DeviceObject,
+@@ -105,9 +619,11 @@ FltpDispatchHandler(_In_ PDEVICE_OBJECT DeviceObject,
  {
      PIO_STACK_LOCATION StackPtr;
      StackPtr = IoGetCurrentIrpStackLocation(Irp);
@@ -7114,7 +7148,7 @@ index b69bbe44b6817964816cc72bde5eeaac34d95d0d..ef33f873bb4e28a64a42219ca6c71ef8
  
      return STATUS_SUCCESS;
  }
-@@ -133,12 +645,19 @@ HandleLoadUnloadIoctl(_In_ PDEVICE_OBJECT DeviceObject,
+@@ -133,12 +649,19 @@ HandleLoadUnloadIoctl(_In_ PDEVICE_OBJECT DeviceObject,
  
      FLT_ASSERT(ControlCode == IOCTL_FILTER_LOAD || ControlCode == IOCTL_FILTER_UNLOAD);
  
@@ -8249,7 +8283,7 @@ index d71f3f6b211ffc1177e0d67ae8a4ed7fdbca7b14..b6908cf1c656f90f2e6dc6dda83720ca
 -}
 diff --git a/drivers/filters/fltmgr/InstanceContext.c b/drivers/filters/fltmgr/InstanceContext.c
 new file mode 100644
-index 0000000000000000000000000000000000000000..5aeeec9793e706fe26dba074c4f54d5b335bcf0b
+index 0000000000000000000000000000000000000000..61dda15067d6b43e561ed32ac63000c6809bb9d4
 --- /dev/null
 +++ b/drivers/filters/fltmgr/InstanceContext.c
 @@ -0,0 +1,1501 @@
@@ -8478,9 +8512,9 @@ index 0000000000000000000000000000000000000000..5aeeec9793e706fe26dba074c4f54d5b
 +                Header->Filter = Filter;
 +                Header->Cleanup = Reg->ContextCleanupCallback;
 +#ifdef FLTMGR_NATIVE_FAT_VOLUME
-+                /* 2.03 also covers Windows 11 callers, which may rely on
-+                 * zeroed variable-sized payloads. Fixed sizes have no such ABI. */
-+                if (Filter->ContextTypes203 && Reg->Size == FLT_VARIABLE_SIZED_CONTEXTS)
++                /* Kundows contributors, 2026-12-15: Windows 11+ guarantees
++                 * zeroed variable-size contexts for any registration version. */
++                if (Reg->Size == FLT_VARIABLE_SIZED_CONTEXTS)
 +                    RtlZeroMemory(Header + 1, Size);
 +#endif
 +                *ReturnedContext = Header + 1;
@@ -10951,10 +10985,18 @@ index 1eec4521b5b608b63bbd39cb244f0ad5b979baf6..53caf004a9a09289462dfb6766a80ac4
      return Status;
  }
 diff --git a/drivers/filters/fltmgr/Lib.c b/drivers/filters/fltmgr/Lib.c
-index 95ca14fa53766cc57cbd11055a5b5a8c8ae5f188..6316c35a41c87dd0c045be597b9e53641c397c81 100644
+index 95ca14fa53766cc57cbd11055a5b5a8c8ae5f188..811cde4237780fe60439e787bf41a779b3e50eba 100644
 --- a/drivers/filters/fltmgr/Lib.c
 +++ b/drivers/filters/fltmgr/Lib.c
-@@ -20,6 +20,51 @@
+@@ -4,6 +4,7 @@
+ * FILE:            drivers/filters/fltmgr/Lib.c
+ * PURPOSE:         Miscellaneous library functions
+ * PROGRAMMERS:     Ged Murphy (gedmurphy@reactos.org)
++* MODIFIED:        2026-12-21, Kundows contributors: FltParseFileName: retained the extension pointer after a trailing dot
+ */
+ 
+ /* INCLUDES ******************************************************************/
+@@ -20,6 +21,54 @@
  
  /* FUNCTIONS **********************************************/
  
@@ -10998,6 +11040,9 @@ index 95ca14fa53766cc57cbd11055a5b5a8c8ae5f188..6316c35a41c87dd0c045be597b9e5364
 +    }
 +
 +    FltpSetNamePart(Extension, Buffer, ExtStart ? ExtStart : Colon, Colon);
++    /* A trailing dot leaves an empty extension at the colon or counted end. */
++    if (Extension && ExtStart && ExtStart == Colon)
++        Extension->Buffer = Buffer + ExtStart;
 +    FltpSetNamePart(Stream, Buffer, Colon, Count);
 +    FltpSetNamePart(FinalComponent, Buffer, Start, Count);
 +    return STATUS_SUCCESS;
@@ -11197,10 +11242,18 @@ index 8b1c33eeb330e91ab24db8e591dca4f098caf01e..a580df16a24fc54b4989f64ac461e556
      FilterPortData = Irp->AssociatedIrp.SystemBuffer;
  
 diff --git a/drivers/filters/fltmgr/Misc.c b/drivers/filters/fltmgr/Misc.c
-index e5ffe127becef5a8b7bb89a4ae26004ed402d1e9..7b2082403dc3196d5e00837cb833e1b8ec486f46 100644
+index e5ffe127becef5a8b7bb89a4ae26004ed402d1e9..3041f2b3dfe5d01af542d1f4d2a1075915b13624 100644
 --- a/drivers/filters/fltmgr/Misc.c
 +++ b/drivers/filters/fltmgr/Misc.c
-@@ -17,11 +17,13 @@
+@@ -4,6 +4,7 @@
+  * FILE:            drivers/filters/fltmgr/Misc.c
+  * PURPOSE:         Uncataloged functions
+  * PROGRAMMERS:     Ged Murphy (gedmurphy@reactos.org)
++ * MODIFIED:        2026-12-21, Kundows contributors: FltGetIrpName: added eight names and capitalized "Code"
+  */
+ 
+ /* INCLUDES ******************************************************************/
+@@ -17,11 +18,13 @@
  
  /* DATA *********************************************************************/
  
@@ -11214,7 +11267,7 @@ index e5ffe127becef5a8b7bb89a4ae26004ed402d1e9..7b2082403dc3196d5e00837cb833e1b8
  NTSTATUS
  FLTAPI
  FltBuildDefaultSecurityDescriptor(
-@@ -29,18 +31,57 @@ FltBuildDefaultSecurityDescriptor(
+@@ -29,18 +32,57 @@ FltBuildDefaultSecurityDescriptor(
      _In_ ACCESS_MASK DesiredAccess
  )
  {
@@ -11275,7 +11328,7 @@ index e5ffe127becef5a8b7bb89a4ae26004ed402d1e9..7b2082403dc3196d5e00837cb833e1b8
  }
  
  NTSTATUS
-@@ -50,9 +91,14 @@ FltGetDiskDeviceObject(
+@@ -50,9 +92,14 @@ FltGetDiskDeviceObject(
      _Outptr_ PDEVICE_OBJECT *DiskDeviceObject
  )
  {
@@ -11293,7 +11346,7 @@ index e5ffe127becef5a8b7bb89a4ae26004ed402d1e9..7b2082403dc3196d5e00837cb833e1b8
  }
  
  NTSTATUS
-@@ -66,8 +112,9 @@ FltGetFileNameInformationUnsafe(
+@@ -66,8 +113,9 @@ FltGetFileNameInformationUnsafe(
      UNREFERENCED_PARAMETER(FileObject);
      UNREFERENCED_PARAMETER(Instance);
      UNREFERENCED_PARAMETER(NameOptions);
@@ -11304,7 +11357,7 @@ index e5ffe127becef5a8b7bb89a4ae26004ed402d1e9..7b2082403dc3196d5e00837cb833e1b8
  }
  
  NTSTATUS
-@@ -79,8 +126,9 @@ FltGetFileNameInformation(
+@@ -79,8 +127,9 @@ FltGetFileNameInformation(
  {
      UNREFERENCED_PARAMETER(CallbackData);
      UNREFERENCED_PARAMETER(NameOptions);
@@ -11315,7 +11368,7 @@ index e5ffe127becef5a8b7bb89a4ae26004ed402d1e9..7b2082403dc3196d5e00837cb833e1b8
  }
  
  NTSTATUS
-@@ -100,8 +148,9 @@ FltGetDestinationFileNameInformation(
+@@ -100,8 +149,9 @@ FltGetDestinationFileNameInformation(
      UNREFERENCED_PARAMETER(FileName);
      UNREFERENCED_PARAMETER(FileNameLength);
      UNREFERENCED_PARAMETER(NameOptions);
@@ -11326,7 +11379,7 @@ index e5ffe127becef5a8b7bb89a4ae26004ed402d1e9..7b2082403dc3196d5e00837cb833e1b8
  }
  
  VOID
-@@ -111,3 +160,79 @@ FltReleaseFileNameInformation(
+@@ -111,3 +161,90 @@ FltReleaseFileNameInformation(
  {
      UNREFERENCED_PARAMETER(FileNameInformation);
  }
@@ -11385,7 +11438,18 @@ index e5ffe127becef5a8b7bb89a4ae26004ed402d1e9..7b2082403dc3196d5e00837cb833e1b8
 +        IRP_NAME(IRP_MJ_VOLUME_MOUNT);
 +        IRP_NAME(IRP_MJ_VOLUME_DISMOUNT);
 +#undef IRP_NAME
-+        default: return "<Invalid IRP code>";
++
++        /* Match Windows x64 10.0.26100.9974, including "Code" rather than
++         * Learn's "code". Names do not imply registration or dispatch. */
++        case 0xEA: return "IRP_MJ_CREATE_DESTINATION_FILE_NAME_INFORMATION";
++        case 0xEB: return "IRP_MJ_CREATE_FILE_NAME_INFORMATION";
++        case 0xF4: return "IRP_MJ_RESERVED-12";
++        case 0xF5: return "IRP_MJ_RESERVED-11";
++        case 0xF6: return "IRP_MJ_RESERVED-10";
++        case 0xF7: return "IRP_MJ_RESERVED-9";
++        case 0xF8: return "IRP_MJ_RESERVED-8";
++        case 0xF9: return "IRP_MJ_QUERY_OPEN";
++        default: return "<Invalid IRP Code>";
 +    }
 +}
 +
@@ -12564,6 +12628,163 @@ index 2470d7044291d2bca6cfdfed07ef7fcdc170982b..8b044bc2896000fe7bca8e28e738a2d2
      Status = ZwQueryValueKey(KeyHandle,
                               ValueName,
                               KeyValuePartialInformation,
+diff --git a/drivers/filters/fltmgr/RoutineAddress.c.in b/drivers/filters/fltmgr/RoutineAddress.c.in
+new file mode 100644
+index 0000000000000000000000000000000000000000..27ca720cbad151905726f4c60c0886760569dad6
+--- /dev/null
++++ b/drivers/filters/fltmgr/RoutineAddress.c.in
+@@ -0,0 +1,91 @@
++/*
++ * Copyright (c) 2026 Kundows contributors
++ * SPDX-License-Identifier: MIT
++ *
++ * Permission is hereby granted, free of charge, to any person obtaining a copy
++ * of this software and associated documentation files (the "Software"), to deal
++ * in the Software without restriction, including without limitation the rights
++ * to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
++ * copies of the Software, and to permit persons to whom the Software is
++ * furnished to do so, subject to the following conditions:
++ *
++ * The above copyright notice and this permission notice shall be included in all
++ * copies or substantial portions of the Software.
++ *
++ * THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
++ * IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
++ * FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
++ * AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
++ * LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
++ * OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
++ * SOFTWARE.
++ */
++
++#include <ntifs.h>
++#include <fltkernel.h>
++
++/* 2026-12-21 Kundows contributors: The WS03 SP1 header hides these Vista
++ * declarations even when the 0x600 DEF includes the exports. */
++#if defined(FLT_MGR_LONGHORN) && !FLT_MGR_LONGHORN
++_IRQL_requires_max_(DISPATCH_LEVEL)
++NTSTATUS
++FLTAPI
++FltGetFileSystemType(
++    _In_ PVOID FltObject,
++    _Out_ PFLT_FILESYSTEM_TYPE FileSystemType);
++
++_IRQL_requires_max_(APC_LEVEL)
++NTSTATUS
++FLTAPI
++FltGetVolumeInformation(
++    _In_ PFLT_VOLUME Volume,
++    _In_ FILTER_VOLUME_INFORMATION_CLASS InformationClass,
++    _Out_writes_bytes_to_opt_(BufferSize,*BytesReturned) PVOID Buffer,
++    _In_ ULONG BufferSize,
++    _Out_ PULONG BytesReturned);
++#endif
++
++/* Keep the lookup and table resident. Exported stubs are valid entries. */
++static const struct
++{
++    PCSTR Name;
++    PVOID Address;
++} FltpRoutineTable[] =
++{
++@ROUTINES@
++};
++
++_Must_inspect_result_
++_IRQL_requires_max_(APC_LEVEL)
++PVOID
++FLTAPI
++FltGetRoutineAddress(
++    _In_ PCSTR FltMgrRoutineName)
++{
++    SIZE_T Low = 0, High = RTL_NUMBER_OF(FltpRoutineTable);
++
++    if (!FltMgrRoutineName || !*FltMgrRoutineName)
++        return NULL;
++
++    while (Low < High)
++    {
++        SIZE_T Mid = Low + (High - Low) / 2;
++        PCSTR Name = FltpRoutineTable[Mid].Name;
++        PCSTR Key = FltMgrRoutineName;
++        LONG Order;
++
++        while (*Name && *Name == *Key)
++        {
++            Name++;
++            Key++;
++        }
++        Order = (UCHAR)*Key - (UCHAR)*Name;
++        if (Order < 0)
++            High = Mid;
++        else if (Order > 0)
++            Low = Mid + 1;
++        else
++            return FltpRoutineTable[Mid].Address;
++    }
++    return NULL;
++}
+diff --git a/drivers/filters/fltmgr/RoutineAddress.cmake b/drivers/filters/fltmgr/RoutineAddress.cmake
+new file mode 100644
+index 0000000000000000000000000000000000000000..7df01dd1436be6a9806a93307370d8112b19096c
+--- /dev/null
++++ b/drivers/filters/fltmgr/RoutineAddress.cmake
+@@ -0,0 +1,54 @@
++# Copyright (c) 2026 Kundows contributors
++# SPDX-License-Identifier: MIT
++#
++# Permission is hereby granted, free of charge, to any person obtaining a copy
++# of this software and associated documentation files (the "Software"), to deal
++# in the Software without restriction, including without limitation the rights
++# to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
++# copies of the Software, and to permit persons to whom the Software is
++# furnished to do so, subject to the following conditions:
++#
++# The above copyright notice and this permission notice shall be included in all
++# copies or substantial portions of the Software.
++#
++# THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
++# IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
++# FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
++# AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
++# LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
++# OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
++# SOFTWARE.
++
++cmake_minimum_required(VERSION 3.15)
++
++# Accept only the local name/ordinal form emitted by spec2def --ms.
++file(STRINGS fltmgr.def lines REGEX "^[ \t]*[^; \t]")
++list(TRANSFORM lines STRIP)
++list(POP_FRONT lines module section)
++if(NOT module STREQUAL "NAME fltmgr.sys" OR NOT section STREQUAL "EXPORTS")
++    message(FATAL_ERROR "Unexpected MSVC fltmgr.def header")
++endif()
++
++set(names)
++foreach(line IN LISTS lines)
++    if(NOT line MATCHES "^([A-Za-z_][A-Za-z0-9_]*)[ \t]+@[0-9]+$")
++        message(FATAL_ERROR "Unsupported fltmgr.def export: ${line}")
++    endif()
++    set(name "${CMAKE_MATCH_1}")
++    if(name IN_LIST names)
++        message(FATAL_ERROR "Duplicate fltmgr.def export: ${name}")
++    endif()
++    list(APPEND names "${name}")
++endforeach()
++if(NOT "FltGetRoutineAddress" IN_LIST names)
++    message(FATAL_ERROR "Missing FltGetRoutineAddress in fltmgr.def")
++endif()
++
++# Match the case-sensitive byte order in FltGetRoutineAddress.
++list(SORT names)
++set(rows)
++foreach(name IN LISTS names)
++    list(APPEND rows "    { \"${name}\", (PVOID)&${name} },")
++endforeach()
++list(JOIN rows "\n" ROUTINES)
++configure_file("${CMAKE_CURRENT_LIST_DIR}/RoutineAddress.c.in" RoutineAddress.c @ONLY)
 diff --git a/drivers/filters/fltmgr/SetSnapshot.h b/drivers/filters/fltmgr/SetSnapshot.h
 new file mode 100644
 index 0000000000000000000000000000000000000000..171ccf35d9e598bb4d7e8aa67819920dce120173
@@ -13030,10 +13251,20 @@ index 0000000000000000000000000000000000000000..b03c3462d80fad21b8028bb5273f2ec1
 +    return Status;
 +}
 diff --git a/drivers/filters/fltmgr/Volume.c b/drivers/filters/fltmgr/Volume.c
-index 4457c59560bfa627bb50fbe918fd95dec0e04760..b39c6bd22256d8cf65da279fb8bbf317e2c13935 100644
+index 4457c59560bfa627bb50fbe918fd95dec0e04760..d9e14bf7d16e3e9caec0466308ec10f8e4a6fb92 100644
 --- a/drivers/filters/fltmgr/Volume.c
 +++ b/drivers/filters/fltmgr/Volume.c
-@@ -21,6 +21,22 @@
+@@ -4,6 +4,9 @@
+ * FILE:            drivers/filters/fltmgr/Context.c
+ * PURPOSE:         Contains routines for the volume
+ * PROGRAMMERS:     Ged Murphy (gedmurphy@reactos.org)
++* MODIFIED:        2026-12-16, Kundows contributors: FltGetFileSystemType
++* MODIFIED:        2026-12-15, Kundows contributors: counted volume queries by object and index
++* MODIFIED:        2026-12-21, Kundows contributors: preserve the DDI byte count on an index miss
+ */
+ 
+ /* INCLUDES ******************************************************************/
+@@ -21,6 +24,33 @@
  
  /* EXPORTED FUNCTIONS ******************************************************/
  
@@ -13048,15 +13279,26 @@ index 4457c59560bfa627bb50fbe918fd95dec0e04760..b39c6bd22256d8cf65da279fb8bbf317
 +    _In_ ULONG BufferSize,
 +    _Out_ PULONG BytesReturned)
 +{
++    ULONG Returned = 0;
++    NTSTATUS Status;
++
 +    PAGED_CODE();
-+    return FltpQueryVolumeIndex(Filter ? Filter->Frame : NULL, Index, InformationClass,
-+                                Buffer, BufferSize, BytesReturned);
++    if (!BytesReturned)
++        return STATUS_INVALID_PARAMETER;
++
++    /* Only the DDI leaves the byte count untouched on a miss. Management
++     * still receives zero from FltpQueryVolumeIndex. */
++    Status = FltpQueryVolumeIndex(Filter ? Filter->Frame : NULL, Index, InformationClass,
++                                  Buffer, BufferSize, &Returned);
++    if (Status != STATUS_NO_MORE_ENTRIES)
++        *BytesReturned = Returned;
++    return Status;
 +}
 +
  NTSTATUS
  FLTAPI
  FltGetVolumeProperties(
-@@ -35,6 +51,10 @@ FltGetVolumeProperties(
+@@ -35,6 +65,10 @@ FltGetVolumeProperties(
      PCHAR Ptr;
      NTSTATUS Status;
  
@@ -13067,7 +13309,7 @@ index 4457c59560bfa627bb50fbe918fd95dec0e04760..b39c6bd22256d8cf65da279fb8bbf317
      /* Calculate the required buffer size */
      BufferRequired = sizeof(FLT_VOLUME_PROPERTIES) +
                       Volume->CDODriverName.Length +
-@@ -107,99 +127,498 @@ FltGetVolumeProperties(
+@@ -107,99 +141,535 @@ FltGetVolumeProperties(
  }
  
  
@@ -13259,15 +13501,15 @@ index 4457c59560bfa627bb50fbe918fd95dec0e04760..b39c6bd22256d8cf65da279fb8bbf317
 +    PFLT_RESOURCE_LIST_HEAD Volumes = &Frame->AttachedVolumes;
 +    PFLT_VOLUME Volume;
 +    NTSTATUS Status;
-+
+ 
+-    /* Release the list */
+-    ExReleaseResourceLite(&Frame->AttachedVolumes.rLock);
 +    PAGED_CODE();
 +    *Id = 0;
 +    Status = FltpResolvePublishedVolume(Frame, Name, &Volume);
 +    if (!NT_SUCCESS(Status))
 +        return Status;
- 
--    /* Release the list */
--    ExReleaseResourceLite(&Frame->AttachedVolumes.rLock);
++
 +    KeEnterCriticalRegion();
 +    ExAcquireResourceExclusiveLite(&Volumes->rLock, TRUE);
 +    if (FlagOn(Volume->Base.Flags, FLT_OBFL_DRAINING))
@@ -13285,9 +13527,7 @@ index 4457c59560bfa627bb50fbe918fd95dec0e04760..b39c6bd22256d8cf65da279fb8bbf317
 +    FltObjectDereference(Volume);
 +    return Status;
 +}
- 
--    /* If we want to return more volumes than we can */
--    if (NumberOfVolumes > VolumeListSize)
++
 +NTSTATUS
 +FltpQueryVolumeInstanceById(ULONGLONG Id, ULONG Index, INSTANCE_INFORMATION_CLASS Class,
 +                           PVOID Buffer, ULONG Size, PULONG Bytes)
@@ -13296,7 +13536,9 @@ index 4457c59560bfa627bb50fbe918fd95dec0e04760..b39c6bd22256d8cf65da279fb8bbf317
 +    PFLT_VOLUME Volume = NULL;
 +    PLIST_ENTRY Link;
 +    NTSTATUS Status = STATUS_FLT_DELETING_OBJECT;
-+
+ 
+-    /* If we want to return more volumes than we can */
+-    if (NumberOfVolumes > VolumeListSize)
 +    PAGED_CODE();
 +    FLT_ASSERT(Id != 0);
 +    *Bytes = 0;
@@ -13316,10 +13558,7 @@ index 4457c59560bfa627bb50fbe918fd95dec0e04760..b39c6bd22256d8cf65da279fb8bbf317
 +                Volume = Match;
 +            break;
          }
--
--        /* And set failure status */
--        Status = STATUS_BUFFER_TOO_SMALL;
-     }
++    }
 +    ExReleaseResourceLite(&Volumes->rLock);
 +    KeLeaveCriticalRegion();
 +    if (Volume)
@@ -13330,8 +13569,8 @@ index 4457c59560bfa627bb50fbe918fd95dec0e04760..b39c6bd22256d8cf65da279fb8bbf317
 +    return Status;
 +}
  
--    /* Always return the max amount of volumes we want to return */
--    *NumberVolumesReturned = NumberOfVolumes;
+-        /* And set failure status */
+-        Status = STATUS_BUFFER_TOO_SMALL;
 +_IRQL_requires_max_(APC_LEVEL)
 +NTSTATUS
 +FLTAPI
@@ -13346,8 +13585,7 @@ index 4457c59560bfa627bb50fbe918fd95dec0e04760..b39c6bd22256d8cf65da279fb8bbf317
 +    PVPB Vpb;
 +    KIRQL Irql;
 +    NTSTATUS Status = STATUS_INVALID_PARAMETER;
- 
--    /* Done */
++
 +    PAGED_CODE();
 +    if (!RetVolume) return STATUS_INVALID_PARAMETER;
 +    *RetVolume = NULL;
@@ -13376,30 +13614,27 @@ index 4457c59560bfa627bb50fbe918fd95dec0e04760..b39c6bd22256d8cf65da279fb8bbf317
 +            if (NT_SUCCESS(Status)) *RetVolume = Volume;
 +            break;
 +        }
-+    }
+     }
 +    ExReleaseResourceLite(&Volumes->rLock);
 +    KeLeaveCriticalRegion();
-     return Status;
- }
++    return Status;
++}
  
+-    /* Always return the max amount of volumes we want to return */
+-    *NumberVolumesReturned = NumberOfVolumes;
 +_IRQL_requires_max_(APC_LEVEL)
- NTSTATUS
- FLTAPI
--FltDetachVolume(
--    _Inout_ PFLT_FILTER Filter,
--    _Inout_ PFLT_VOLUME Volume,
--    _In_opt_ PCUNICODE_STRING InstanceName)
++NTSTATUS
++FLTAPI
 +FltGetVolumeFromDeviceObject(
 +    _In_ PFLT_FILTER Filter,
 +    _In_ PDEVICE_OBJECT DeviceObject,
 +    _Outptr_ PFLT_VOLUME *RetVolume)
- {
--    UNIMPLEMENTED;
--    return STATUS_NOT_IMPLEMENTED;
++{
 +    PFLT_RESOURCE_LIST_HEAD Volumes;
 +    PLIST_ENTRY Link;
 +    NTSTATUS Status = STATUS_INVALID_PARAMETER;
-+
+ 
+-    /* Done */
 +    PAGED_CODE();
 +    if (!RetVolume) return STATUS_INVALID_PARAMETER;
 +    *RetVolume = NULL;
@@ -13424,21 +13659,22 @@ index 4457c59560bfa627bb50fbe918fd95dec0e04760..b39c6bd22256d8cf65da279fb8bbf317
 +    }
 +    ExReleaseResourceLite(&Volumes->rLock);
 +    KeLeaveCriticalRegion();
-+    return Status;
+     return Status;
  }
  
 +_IRQL_requires_max_(DISPATCH_LEVEL)
  NTSTATUS
  FLTAPI
--FltAttachVolume(
+-FltDetachVolume(
 -    _Inout_ PFLT_FILTER Filter,
 -    _Inout_ PFLT_VOLUME Volume,
--    _In_opt_ PCUNICODE_STRING InstanceName,
--    _Outptr_opt_result_maybenull_ PFLT_INSTANCE *RetInstance)
+-    _In_opt_ PCUNICODE_STRING InstanceName)
 +FltGetDeviceObject(
 +    _In_ PFLT_VOLUME Volume,
 +    _Outptr_ PDEVICE_OBJECT *DeviceObject)
-+{
+ {
+-    UNIMPLEMENTED;
+-    return STATUS_NOT_IMPLEMENTED;
 +    PDEVICE_OBJECT Frame;
 +    KIRQL Irql;
 +    NTSTATUS Status = STATUS_FLT_NO_DEVICE_OBJECT;
@@ -13460,6 +13696,48 @@ index 4457c59560bfa627bb50fbe918fd95dec0e04760..b39c6bd22256d8cf65da279fb8bbf317
 +    IoReleaseVpbSpinLock(Irql);
 +    if (NT_SUCCESS(Status)) *DeviceObject = Frame;
 +    return Status;
+ }
+ 
++_IRQL_requires_max_(DISPATCH_LEVEL)
+ NTSTATUS
+ FLTAPI
+-FltAttachVolume(
+-    _Inout_ PFLT_FILTER Filter,
+-    _Inout_ PFLT_VOLUME Volume,
+-    _In_opt_ PCUNICODE_STRING InstanceName,
+-    _Outptr_opt_result_maybenull_ PFLT_INSTANCE *RetInstance)
++FltGetFileSystemType(
++    _In_ PVOID FltObject,
++    _Out_ PFLT_FILESYSTEM_TYPE FileSystemType)
++{
++    PFLT_OBJECT Base = FltObject;
++    PFLT_VOLUME Volume;
++    ULONG Flags;
++
++    if (!FileSystemType) return STATUS_INVALID_PARAMETER;
++    *FileSystemType = FLT_FSTYPE_UNKNOWN;
++    if (!Base) return STATUS_INVALID_PARAMETER;
++
++    /* The caller's reference pins nonpaged storage even during draining.
++     * An instance holds its volume, whose type is fixed before publication. */
++    Flags = Base->Flags;
++    switch (Flags & (FLT_OBFL_TYPE_INSTANCE | FLT_OBFL_TYPE_FILTER | FLT_OBFL_TYPE_VOLUME))
++    {
++        case FLT_OBFL_TYPE_INSTANCE:
++            Volume = ((PFLT_INSTANCE)FltObject)->Volume;
++            if (!Volume) return STATUS_INVALID_PARAMETER;
++            break;
++
++        case FLT_OBFL_TYPE_VOLUME:
++            Volume = FltObject;
++            break;
++
++        default:
++            return STATUS_INVALID_PARAMETER;
++    }
++
++    *FileSystemType = Volume->FileSystemType;
++    return STATUS_SUCCESS;
 +}
 +
 +NTSTATUS FLTAPI
@@ -13628,7 +13906,7 @@ index 4457c59560bfa627bb50fbe918fd95dec0e04760..b39c6bd22256d8cf65da279fb8bbf317
  }
  
  NTSTATUS
-@@ -211,6 +630,9 @@ FltGetVolumeName(
+@@ -211,6 +681,9 @@ FltGetVolumeName(
  {
      NTSTATUS Status;
  
@@ -13638,14 +13916,134 @@ index 4457c59560bfa627bb50fbe918fd95dec0e04760..b39c6bd22256d8cf65da279fb8bbf317
      /* Check if caller just probes for size */
      if (VolumeName == NULL)
      {
-@@ -249,3 +671,73 @@ FltGetVolumeName(
+@@ -249,3 +722,177 @@ FltGetVolumeName(
  
  
  /* INTERNAL FUNCTIONS ******************************************************/
 +
-+/* The single 080 frame is also the management search universe. Membership
-+ * under rLock pins DeviceObject and the immutable DeviceName until the
-+ * copy is complete. The caller receives bytes, never an object reference. */
++/* WS03 SP1 exposes both classes, but not the Vista structure. */
++typedef struct _FLTP_VOLUME_STANDARD_INFORMATION
++{
++    ULONG NextEntryOffset;
++    ULONG Flags;
++    ULONG FrameID;
++    FLT_FILESYSTEM_TYPE FileSystemType;
++    FILTER_VOLUME_BASIC_INFORMATION Basic;
++} FLTP_VOLUME_STANDARD_INFORMATION;
++
++C_ASSERT(sizeof(ULONG) == 4 && sizeof(FLT_FILESYSTEM_TYPE) == 4);
++C_ASSERT(sizeof(USHORT) == 2 && sizeof(WCHAR) == 2);
++C_ASSERT(FIELD_OFFSET(FILTER_VOLUME_BASIC_INFORMATION, FilterVolumeName) == 2);
++C_ASSERT(sizeof(FLTP_VOLUME_STANDARD_INFORMATION) == 20);
++C_ASSERT(FIELD_OFFSET(FLTP_VOLUME_STANDARD_INFORMATION, NextEntryOffset) == 0);
++C_ASSERT(FIELD_OFFSET(FLTP_VOLUME_STANDARD_INFORMATION, Flags) == 4);
++C_ASSERT(FIELD_OFFSET(FLTP_VOLUME_STANDARD_INFORMATION, FrameID) == 8);
++C_ASSERT(FIELD_OFFSET(FLTP_VOLUME_STANDARD_INFORMATION, FileSystemType) == 12);
++C_ASSERT(FIELD_OFFSET(FLTP_VOLUME_STANDARD_INFORMATION, Basic.FilterVolumeNameLength) == 16);
++C_ASSERT(FIELD_OFFSET(FLTP_VOLUME_STANDARD_INFORMATION, Basic.FilterVolumeName) == 18);
++
++static BOOLEAN
++FltpValidVolumeQuery(FILTER_VOLUME_INFORMATION_CLASS Class, PVOID Buffer, ULONG Size, PULONG Bytes)
++{
++    if (!Bytes)
++        return FALSE;
++    *Bytes = 0;
++    return (Class == FilterVolumeBasicInformation || Class == FilterVolumeStandardInformation) &&
++           (Buffer || !Size);
++}
++
++/* A volume reference pins the immutable name and frame DO through the
++ * entire copy. Neither the list resource nor the VPB lock is held here. */
++static NTSTATUS
++FltpWriteVolumeInformation(PFLT_VOLUME Volume, FILTER_VOLUME_INFORMATION_CLASS Class,
++                           PVOID Buffer, ULONG Size, PULONG Bytes)
++{
++    FLTP_VOLUME_STANDARD_INFORMATION Row = {0};
++    PCUNICODE_STRING Name = &Volume->DeviceName;
++    PFLTMGR_DEVICE_EXTENSION Edge = Volume->DeviceObject->DeviceExtension;
++    const BOOLEAN Standard = (Class == FilterVolumeStandardInformation);
++    const ULONG Header = Standard ? FIELD_OFFSET(FLTP_VOLUME_STANDARD_INFORMATION, Basic.FilterVolumeName)
++                                  : FIELD_OFFSET(FILTER_VOLUME_BASIC_INFORMATION, FilterVolumeName);
++    PVOID Prefix = &Row.Basic;
++
++    /* FIXME: no detached-volume snapshot. Do not fabricate an attached
++     * record for a retiring owner, even on a size probe. */
++    if (FlagOn(Volume->Base.Flags, FLT_OBFL_DRAINING | FLT_OBFL_ZOMBIED) || ReadAcquire(&Edge->Detaching))
++        return STATUS_FLT_DELETING_OBJECT;
++    if (Name->Length % sizeof(WCHAR) || Name->Length > Name->MaximumLength || (Name->Length && !Name->Buffer))
++        return STATUS_INVALID_PARAMETER;
++
++    /* Add in ULONG: the counted USHORT name alone can occupy 0xfffe bytes. */
++    *Bytes = Header + Name->Length;
++    if (Size < *Bytes)
++        return STATUS_BUFFER_TOO_SMALL;
++
++    if (Standard)
++    {
++        /* One attached record: NextEntryOffset and Flags stay zero. */
++        Row.FrameID = Volume->Frame->FrameID;
++        Row.FileSystemType = Volume->FileSystemType;
++        Prefix = &Row;
++    }
++    Row.Basic.FilterVolumeNameLength = Name->Length;
++    RtlCopyMemory(Buffer, Prefix, Header);
++    if (Name->Length)
++        RtlCopyMemory((PUCHAR)Buffer + Header, Name->Buffer, Name->Length);
++    return STATUS_SUCCESS;
++}
++
++/* The input is already held by the caller or pinned by list membership.
++ * Only CommitDiskVolume assigns a frame DO, and retirement sets DRAINING
++ * before unlink. DiskOwner is not readable during instance setup. */
++static NTSTATUS
++FltpReferenceVolumeForQuery(PFLT_VOLUME Volume, BOOLEAN ListLocked)
++{
++    FLT_OBJECT_FLAGS Flags = Volume->Base.Flags;
++
++    if (FlagOn(Flags, FLT_OBFL_DRAINING | FLT_OBFL_ZOMBIED))
++        return STATUS_FLT_DELETING_OBJECT;
++    if (Flags != FLT_OBFL_TYPE_VOLUME)
++        return STATUS_INVALID_PARAMETER;
++    if (Volume->Frame != FltpDiskFrame() || !Volume->DeviceObject || !Volume->DeviceObject->DeviceExtension ||
++        FlagOn(Volume->Flags, VOLFL_NETWORK_FILESYSTEM | VOLFL_MOUNTING | VOLFL_PENDING_MOUNT_SETUP_NOTIFIES))
++        return STATUS_NOT_SUPPORTED;
++    if (ListLocked)
++        return FltObjectReference(Volume);
++
++    /* The direct DDI neither enumerates nor opens the volume. Validate
++     * its current mounted pair and acquire rundown in one VPB interval. */
++    if (!Volume->DiskDeviceObject || !Volume->FileSystemDeviceObject)
++        return STATUS_NOT_SUPPORTED;
++    return FltpReferenceLiveDiskVolume(Volume, NULL);
++}
++
++CODE_SEG("PAGE")
++_IRQL_requires_max_(APC_LEVEL)
++NTSTATUS
++FLTAPI
++FltGetVolumeInformation(
++    _In_ PFLT_VOLUME Volume,
++    _In_ FILTER_VOLUME_INFORMATION_CLASS InformationClass,
++    _Out_writes_bytes_to_opt_(BufferSize, *BytesReturned) PVOID Buffer,
++    _In_ ULONG BufferSize,
++    _Out_ PULONG BytesReturned)
++{
++    NTSTATUS Status;
++
++    PAGED_CODE();
++    if (!FltpValidVolumeQuery(InformationClass, Buffer, BufferSize, BytesReturned) || !Volume)
++        return STATUS_INVALID_PARAMETER;
++    Status = FltpReferenceVolumeForQuery(Volume, FALSE);
++    if (NT_SUCCESS(Status))
++    {
++        Status = FltpWriteVolumeInformation(Volume, InformationClass, Buffer, BufferSize, BytesReturned);
++        FltObjectDereference(Volume);
++    }
++    return Status;
++}
++
++/* Both the filter and management cursors select exactly one list slot.
++ * Borrow it under rLock; never call the direct DDI or skip a leaving row. */
 +CODE_SEG("PAGE")
 +NTSTATUS
 +FltpQueryVolumeIndex(
@@ -13657,14 +14055,12 @@ index 4457c59560bfa627bb50fbe918fd95dec0e04760..b39c6bd22256d8cf65da279fb8bbf317
 +    _Out_ PULONG BytesReturned)
 +{
 +    PFLT_RESOURCE_LIST_HEAD Volumes;
++    PFLT_VOLUME Volume = NULL;
 +    PLIST_ENTRY Link;
 +    NTSTATUS Status = STATUS_NO_MORE_ENTRIES;
 +
 +    PAGED_CODE();
-+    if (!BytesReturned)
-+        return STATUS_INVALID_PARAMETER;
-+    *BytesReturned = 0;
-+    if (!Frame || (BufferSize && !Buffer) || InformationClass != FilterVolumeBasicInformation)
++    if (!FltpValidVolumeQuery(InformationClass, Buffer, BufferSize, BytesReturned) || !Frame)
 +        return STATUS_INVALID_PARAMETER;
 +
 +    Volumes = &Frame->AttachedVolumes;
@@ -13674,10 +14070,7 @@ index 4457c59560bfa627bb50fbe918fd95dec0e04760..b39c6bd22256d8cf65da279fb8bbf317
 +    {
 +        for (Link = Volumes->rList.Flink; Link != &Volumes->rList; Link = Link->Flink)
 +        {
-+            PFLT_VOLUME Volume;
-+            PFLTMGR_DEVICE_EXTENSION Extension;
-+            ULONG Required;
-+            const ULONG NameOffset = FIELD_OFFSET(FILTER_VOLUME_BASIC_INFORMATION, FilterVolumeName);
++            PFLT_VOLUME Match;
 +
 +            if (Index)
 +            {
@@ -13685,31 +14078,20 @@ index 4457c59560bfa627bb50fbe918fd95dec0e04760..b39c6bd22256d8cf65da279fb8bbf317
 +                continue;
 +            }
 +
-+            Volume = CONTAINING_RECORD(Link, FLT_VOLUME, Base.PrimaryLink);
-+            Extension = Volume->DeviceObject->DeviceExtension;
-+            if (FlagOn(Volume->Base.Flags, FLT_OBFL_DRAINING) || ReadAcquire(&Extension->Detaching))
-+            {
-+                Status = STATUS_FLT_DELETING_OBJECT;
-+                break;
-+            }
-+
-+            Required = NameOffset + Volume->DeviceName.Length;
-+            *BytesReturned = Required;
-+            if (BufferSize < Required)
-+            {
-+                Status = STATUS_BUFFER_TOO_SMALL;
-+                break;
-+            }
-+
-+            ((PFILTER_VOLUME_BASIC_INFORMATION)Buffer)->FilterVolumeNameLength = Volume->DeviceName.Length;
-+            if (Volume->DeviceName.Length)
-+                RtlCopyMemory((PUCHAR)Buffer + NameOffset, Volume->DeviceName.Buffer, Volume->DeviceName.Length);
-+            Status = STATUS_SUCCESS;
++            Match = CONTAINING_RECORD(Link, FLT_VOLUME, Base.PrimaryLink);
++            Status = FltpReferenceVolumeForQuery(Match, TRUE);
++            if (NT_SUCCESS(Status))
++                Volume = Match;
 +            break;
 +        }
 +    }
 +    ExReleaseResourceLite(&Volumes->rLock);
 +    KeLeaveCriticalRegion();
++    if (Volume)
++    {
++        Status = FltpWriteVolumeInformation(Volume, InformationClass, Buffer, BufferSize, BytesReturned);
++        FltObjectDereference(Volume);
++    }
 +    return Status;
 +}
 diff --git a/drivers/filters/fltmgr/VolumeDetach.c b/drivers/filters/fltmgr/VolumeDetach.c
@@ -14627,10 +15009,12 @@ index 8f38dcbc10ddb8d37700823a40338904ad513130..cc688f5bc3c1a245349bb60465f1fc4d
  NTSTATUS
  FltpGetBaseDeviceObjectName(_In_ PDEVICE_OBJECT DeviceObject,
 diff --git a/drivers/filters/fltmgr/fltmgr.spec b/drivers/filters/fltmgr/fltmgr.spec
-index ad99c6c40d811fc44a49af3d9c65da091cfe42ad..697b4b1bd609201c4ab24c41f17864064df82e1c 100644
+index ad99c6c40d811fc44a49af3d9c65da091cfe42ad..86db6b3a600f3b97912f3ea64826e397bc52e72f 100644
 --- a/drivers/filters/fltmgr/fltmgr.spec
 +++ b/drivers/filters/fltmgr/fltmgr.spec
-@@ -1,15 +1,26 @@
+@@ -1,15 +1,28 @@
++# 2026-12-16 Kundows contributors: Added FltGetRoutineAddress at ordinal 190.
++# 2026-12-21 Kundows contributors: Integrated with the versioned FltGetFileSystemType export.
  
 - @ stdcall FltRegisterFilter(ptr ptr ptr)
 +# Keep the original ordinal base even when this addition is built by itself.
@@ -14658,7 +15042,7 @@ index ad99c6c40d811fc44a49af3d9c65da091cfe42ad..697b4b1bd609201c4ab24c41f1786406
   @ stdcall FltCloseClientPort(ptr ptr)
   @ stdcall FltClose(ptr)
   @ stdcall FltCreateFileEx(ptr ptr ptr ptr long ptr ptr ptr long long long long ptr long long)
-@@ -22,4 +33,79 @@
+@@ -22,4 +35,84 @@
   @ stdcall FltAttachVolume(ptr ptr ptr ptr)
   @ stdcall FltGetDestinationFileNameInformation(ptr ptr ptr ptr long long ptr)
   @ stdcall FltReleaseFileNameInformation(ptr)
@@ -14686,6 +15070,8 @@ index ad99c6c40d811fc44a49af3d9c65da091cfe42ad..697b4b1bd609201c4ab24c41f1786406
 +73 stdcall FltGetDeviceObject(ptr ptr)
 +
 + 136 stdcall FltEnumerateVolumeInformation(ptr long long ptr long ptr)
++# 2026-12-15, 2026-12-21 Kundows contributors: add the Vista+ volume query.
++ 187 stdcall -version=0x600+ FltGetVolumeInformation(ptr long ptr long ptr)
 + 179 stdcall FltGetVolumeGuidName(ptr ptr ptr)
 +
 + 146 stdcall FltGetFilterFromInstance(ptr ptr)
@@ -14738,6 +15124,9 @@ index ad99c6c40d811fc44a49af3d9c65da091cfe42ad..697b4b1bd609201c4ab24c41f1786406
 + 174 stdcall FltGetUpperInstance(ptr ptr)
 + 175 stdcall FltGetLowerInstance(ptr ptr)
 + 176 stdcall FltCompareInstanceAltitudes(ptr ptr)
++189 stdcall -version=0x600+ FltGetFileSystemType(ptr ptr)
++
++190 stdcall FltGetRoutineAddress(ptr)
 diff --git a/drivers/filters/fltmgr/fltmgrint.h b/drivers/filters/fltmgr/fltmgrint.h
 index f9eea36e32cf8f8fec16cdb88d412e52a1af374a..dda11676b9d126f12b843f9b9ead3d3491d0c804 100644
 --- a/drivers/filters/fltmgr/fltmgrint.h
@@ -16988,7 +17377,7 @@ index 99e0c0a8775870e288871e33e39ec70da222e96e..f25b4ee2cd17029eb1dac89dd3fb350b
 +# Same-tree FsRtl/FltMgr per-open ownership; no public context ABI change.
 +@ stdcall FsRtlRosGetFatHandleList(ptr long ptr)
 diff --git a/sdk/include/ddk/fltkernel.h b/sdk/include/ddk/fltkernel.h
-index c12cb57fcbab0513c82afb7dbf48114a50e00eac..6b42608bdd96aba7ec34ca4a311e0b2c606cf65b 100644
+index c12cb57fcbab0513c82afb7dbf48114a50e00eac..b12e543d15bbda8aab50ce2d27259e4f32b33925 100644
 --- a/sdk/include/ddk/fltkernel.h
 +++ b/sdk/include/ddk/fltkernel.h
 @@ -38,6 +38,7 @@ extern "C" {
@@ -17090,6 +17479,15 @@ index c12cb57fcbab0513c82afb7dbf48114a50e00eac..6b42608bdd96aba7ec34ca4a311e0b2c
  BOOLEAN
  FLTAPI
  FltIsOperationSynchronous(
+@@ -2399,7 +2442,7 @@ FltGetVolumeInformation(
+     _In_ ULONG BufferSize,
+     _Out_ PULONG BytesReturned);
+ 
+-_IRQL_requires_max_(APC_LEVEL)
++_IRQL_requires_max_(DISPATCH_LEVEL)
+ NTSTATUS
+ FLTAPI
+ FltGetFileSystemType(
 diff --git a/sdk/include/ddk/fltuser.h b/sdk/include/ddk/fltuser.h
 index aa776749c2b8a9b890b1b451b06987c8b49e99bd..4acb37d3679074c903f8c7fdd9ca8dc20ef4ebef 100644
 --- a/sdk/include/ddk/fltuser.h
@@ -17192,10 +17590,10 @@ index d043c0719b6476ec641166c84656380658ff16a5..677c0db3fa43bfb7b1207027c7631c16
  
  //
 diff --git a/sdk/include/reactos/drivers/fltmgr/fltmgr_shared.h b/sdk/include/reactos/drivers/fltmgr/fltmgr_shared.h
-index 99184ea24f364d9e95a00e72f4bbab5fbe243859..01d56e0f8d62108bdd0e95809c7f096fd1231dcc 100644
+index 99184ea24f364d9e95a00e72f4bbab5fbe243859..51593d58c19e2ae55f8c327d94af147c1a7255c0 100644
 --- a/sdk/include/reactos/drivers/fltmgr/fltmgr_shared.h
 +++ b/sdk/include/reactos/drivers/fltmgr/fltmgr_shared.h
-@@ -11,7 +11,80 @@
+@@ -11,7 +11,82 @@
  #define IOCTL_FILTER_FIND_FIRST     CTL_CODE(FILE_DEVICE_DISK_FILE_SYSTEM, 0x09, METHOD_BUFFERED, FILE_READ_DATA)  //84024
  #define IOCTL_FILTER_FIND_NEXT      CTL_CODE(FILE_DEVICE_DISK_FILE_SYSTEM, 0x0A, METHOD_BUFFERED, FILE_READ_DATA)  //84028
  #define IOCTL_FILTER_GET_INFO       CTL_CODE(FILE_DEVICE_DISK_FILE_SYSTEM, 0x0B, METHOD_BUFFERED, FILE_READ_DATA)  //8402C
@@ -17207,11 +17605,13 @@ index 99184ea24f364d9e95a00e72f4bbab5fbe243859..01d56e0f8d62108bdd0e95809c7f096f
 +#define FLT_CTL_NAMED_FILTER  0
 +#define FLT_CTL_FILTER_SEARCH 3
 +
++/* Modified 2026-12-15 and 2026-12-21 by Kundows contributors (GPL, see COPYING). */
 +/* ReactOS additions to the management protocol, not Windows wire values.
 + * Use the same OPEN and FIND IOCTLs. FIND uses a distinct ULONG selector
 + * so a volume search and a filter search cannot exchange record types. */
 +#define FLT_CTL_VOLUME_SEARCH      0x1000
 +#define FLT_CTL_QUERY_VOLUME_BASIC 0x1001
++#define FLT_CTL_QUERY_VOLUME_STANDARD 0x1002
 +
 +/* Instance searches use OPEN with one FLT_CTL_NAME (filter or volume).
 + * FIND takes exactly one FLT_CTL_INSTANCE_QUERY, not the old selector. */

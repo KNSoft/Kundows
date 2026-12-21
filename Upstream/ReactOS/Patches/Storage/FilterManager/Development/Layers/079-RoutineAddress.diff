@@ -1,0 +1,195 @@
+diff --git a/drivers/filters/fltmgr/CMakeLists.txt b/drivers/filters/fltmgr/CMakeLists.txt
+index 076dcba7ba8e65a729a12f8302b2dd60850e2d81..f94a55cfaea53ef8e271af5038ecbfbd407fb771 100644
+--- a/drivers/filters/fltmgr/CMakeLists.txt
++++ b/drivers/filters/fltmgr/CMakeLists.txt
+@@ -1,3 +1,5 @@
++# 2026-12-16 Kundows contributors: Added the FltGetRoutineAddress build rule.
++# 2026-12-21 Kundows contributors: Skip the PCH for the generated unit (__RELFILE__ differs).
+ 
+ include_directories(
+     ${REACTOS_SOURCE_DIR}/sdk/include/reactos/drivers/fltmgr
+@@ -26,8 +28,21 @@
+     VolumeName.c
+     fltmgr.h)
+ 
++# Use the MSVC module definition after spec2def has filtered the exports.
++add_custom_command(
++    OUTPUT "${CMAKE_CURRENT_BINARY_DIR}/RoutineAddress.c"
++    COMMAND "${CMAKE_COMMAND}" -P "${CMAKE_CURRENT_SOURCE_DIR}/RoutineAddress.cmake"
++    DEPENDS "${CMAKE_CURRENT_BINARY_DIR}/fltmgr.def"
++            "${CMAKE_CURRENT_SOURCE_DIR}/RoutineAddress.cmake"
++            "${CMAKE_CURRENT_SOURCE_DIR}/RoutineAddress.c.in"
++    WORKING_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}"
++    VERBATIM)
++set_source_files_properties("${CMAKE_CURRENT_BINARY_DIR}/RoutineAddress.c"
++    PROPERTIES SKIP_PRECOMPILE_HEADERS ON)
++
+ add_library(fltmgr MODULE
+     ${SOURCE}
++    "${CMAKE_CURRENT_BINARY_DIR}/RoutineAddress.c"
+     fltmgr.rc
+     ${CMAKE_CURRENT_BINARY_DIR}/fltmgr.def)
+ 
+diff --git a/drivers/filters/fltmgr/RoutineAddress.c.in b/drivers/filters/fltmgr/RoutineAddress.c.in
+new file mode 100644
+index 0000000000000000000000000000000000000000..407232554a9c969a7765fc4121137679b97d2981
+--- /dev/null
++++ b/drivers/filters/fltmgr/RoutineAddress.c.in
+@@ -0,0 +1,81 @@
++/*
++ * Copyright (c) 2026 Kundows contributors
++ * SPDX-License-Identifier: MIT
++ *
++ * Permission is hereby granted, free of charge, to any person obtaining a copy
++ * of this software and associated documentation files (the "Software"), to deal
++ * in the Software without restriction, including without limitation the rights
++ * to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
++ * copies of the Software, and to permit persons to whom the Software is
++ * furnished to do so, subject to the following conditions:
++ *
++ * The above copyright notice and this permission notice shall be included in all
++ * copies or substantial portions of the Software.
++ *
++ * THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
++ * IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
++ * FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
++ * AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
++ * LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
++ * OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
++ * SOFTWARE.
++ */
++
++#include <ntifs.h>
++#include <fltkernel.h>
++
++/* 2026-12-21 Kundows contributors: The WS03 SP1 header hides this Vista
++ * declaration even when the 0x600 DEF includes the export. */
++#if defined(FLT_MGR_LONGHORN) && !FLT_MGR_LONGHORN
++_IRQL_requires_max_(DISPATCH_LEVEL)
++NTSTATUS
++FLTAPI
++FltGetFileSystemType(
++    _In_ PVOID FltObject,
++    _Out_ PFLT_FILESYSTEM_TYPE FileSystemType);
++#endif
++
++/* Keep the lookup and table resident. Exported stubs are valid entries. */
++static const struct
++{
++    PCSTR Name;
++    PVOID Address;
++} FltpRoutineTable[] =
++{
++@ROUTINES@
++};
++
++_Must_inspect_result_
++_IRQL_requires_max_(APC_LEVEL)
++PVOID
++FLTAPI
++FltGetRoutineAddress(
++    _In_ PCSTR FltMgrRoutineName)
++{
++    SIZE_T Low = 0, High = RTL_NUMBER_OF(FltpRoutineTable);
++
++    if (!FltMgrRoutineName || !*FltMgrRoutineName)
++        return NULL;
++
++    while (Low < High)
++    {
++        SIZE_T Mid = Low + (High - Low) / 2;
++        PCSTR Name = FltpRoutineTable[Mid].Name;
++        PCSTR Key = FltMgrRoutineName;
++        LONG Order;
++
++        while (*Name && *Name == *Key)
++        {
++            Name++;
++            Key++;
++        }
++        Order = (UCHAR)*Key - (UCHAR)*Name;
++        if (Order < 0)
++            High = Mid;
++        else if (Order > 0)
++            Low = Mid + 1;
++        else
++            return FltpRoutineTable[Mid].Address;
++    }
++    return NULL;
++}
+diff --git a/drivers/filters/fltmgr/RoutineAddress.cmake b/drivers/filters/fltmgr/RoutineAddress.cmake
+new file mode 100644
+index 0000000000000000000000000000000000000000..7df01dd1436be6a9806a93307370d8112b19096c
+--- /dev/null
++++ b/drivers/filters/fltmgr/RoutineAddress.cmake
+@@ -0,0 +1,54 @@
++# Copyright (c) 2026 Kundows contributors
++# SPDX-License-Identifier: MIT
++#
++# Permission is hereby granted, free of charge, to any person obtaining a copy
++# of this software and associated documentation files (the "Software"), to deal
++# in the Software without restriction, including without limitation the rights
++# to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
++# copies of the Software, and to permit persons to whom the Software is
++# furnished to do so, subject to the following conditions:
++#
++# The above copyright notice and this permission notice shall be included in all
++# copies or substantial portions of the Software.
++#
++# THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
++# IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
++# FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
++# AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
++# LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
++# OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
++# SOFTWARE.
++
++cmake_minimum_required(VERSION 3.15)
++
++# Accept only the local name/ordinal form emitted by spec2def --ms.
++file(STRINGS fltmgr.def lines REGEX "^[ \t]*[^; \t]")
++list(TRANSFORM lines STRIP)
++list(POP_FRONT lines module section)
++if(NOT module STREQUAL "NAME fltmgr.sys" OR NOT section STREQUAL "EXPORTS")
++    message(FATAL_ERROR "Unexpected MSVC fltmgr.def header")
++endif()
++
++set(names)
++foreach(line IN LISTS lines)
++    if(NOT line MATCHES "^([A-Za-z_][A-Za-z0-9_]*)[ \t]+@[0-9]+$")
++        message(FATAL_ERROR "Unsupported fltmgr.def export: ${line}")
++    endif()
++    set(name "${CMAKE_MATCH_1}")
++    if(name IN_LIST names)
++        message(FATAL_ERROR "Duplicate fltmgr.def export: ${name}")
++    endif()
++    list(APPEND names "${name}")
++endforeach()
++if(NOT "FltGetRoutineAddress" IN_LIST names)
++    message(FATAL_ERROR "Missing FltGetRoutineAddress in fltmgr.def")
++endif()
++
++# Match the case-sensitive byte order in FltGetRoutineAddress.
++list(SORT names)
++set(rows)
++foreach(name IN LISTS names)
++    list(APPEND rows "    { \"${name}\", (PVOID)&${name} },")
++endforeach()
++list(JOIN rows "\n" ROUTINES)
++configure_file("${CMAKE_CURRENT_LIST_DIR}/RoutineAddress.c.in" RoutineAddress.c @ONLY)
+diff --git a/drivers/filters/fltmgr/fltmgr.spec b/drivers/filters/fltmgr/fltmgr.spec
+index cf71687f091f4e0c56915907dbab23a67e3fbf88..bc3731e861d5743ba6706d33747696275d2328a1 100644
+--- a/drivers/filters/fltmgr/fltmgr.spec
++++ b/drivers/filters/fltmgr/fltmgr.spec
+@@ -1,3 +1,5 @@
++# 2026-12-16 Kundows contributors: Added FltGetRoutineAddress at ordinal 190.
++# 2026-12-21 Kundows contributors: Integrated with the versioned FltGetFileSystemType export.
+ 
+ # Keep the original ordinal base even when this addition is built by itself.
+ 1 stdcall FltRegisterFilter(ptr ptr ptr)
+@@ -110,3 +112,5 @@
+  175 stdcall FltGetLowerInstance(ptr ptr)
+  176 stdcall FltCompareInstanceAltitudes(ptr ptr)
+ 189 stdcall -version=0x600+ FltGetFileSystemType(ptr ptr)
++
++190 stdcall FltGetRoutineAddress(ptr)

@@ -1,0 +1,32 @@
+diff --git a/drivers/filters/fltmgr/Misc.c b/drivers/filters/fltmgr/Misc.c
+index 7b2082403dc3196d5e00837cb833e1b8ec486f46..3041f2b3dfe5d01af542d1f4d2a1075915b13624 100644
+--- a/drivers/filters/fltmgr/Misc.c
++++ b/drivers/filters/fltmgr/Misc.c
+@@ -4,6 +4,7 @@
+  * FILE:            drivers/filters/fltmgr/Misc.c
+  * PURPOSE:         Uncataloged functions
+  * PROGRAMMERS:     Ged Murphy (gedmurphy@reactos.org)
++ * MODIFIED:        2026-12-21, Kundows contributors: FltGetIrpName: added eight names and capitalized "Code"
+  */
+ 
+ /* INCLUDES ******************************************************************/
+@@ -215,7 +216,18 @@ FltGetIrpName(_In_ UCHAR IrpMajorCode)
+         IRP_NAME(IRP_MJ_VOLUME_MOUNT);
+         IRP_NAME(IRP_MJ_VOLUME_DISMOUNT);
+ #undef IRP_NAME
+-        default: return "<Invalid IRP code>";
++
++        /* Match Windows x64 10.0.26100.9974, including "Code" rather than
++         * Learn's "code". Names do not imply registration or dispatch. */
++        case 0xEA: return "IRP_MJ_CREATE_DESTINATION_FILE_NAME_INFORMATION";
++        case 0xEB: return "IRP_MJ_CREATE_FILE_NAME_INFORMATION";
++        case 0xF4: return "IRP_MJ_RESERVED-12";
++        case 0xF5: return "IRP_MJ_RESERVED-11";
++        case 0xF6: return "IRP_MJ_RESERVED-10";
++        case 0xF7: return "IRP_MJ_RESERVED-9";
++        case 0xF8: return "IRP_MJ_RESERVED-8";
++        case 0xF9: return "IRP_MJ_QUERY_OPEN";
++        default: return "<Invalid IRP Code>";
+     }
+ }
+ 

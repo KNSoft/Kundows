@@ -1,6 +1,6 @@
 # Filter Manager — NT 5.2 development
 
-**77 source layers.** `fltmgr.sys` and `fltlib.dll` target `NTDDI_WS03SP1`.
+**83 source layers.** `fltmgr.sys` and `fltlib.dll` target `NTDDI_WS03SP1`.
 `DLL_EXPORT_VERSION=0x600` sets the export level, not the target OS.
 
 **Layer 71 — `fltmc filters` (default).** `fltmgr.sys` and `fltmc.exe` **must come from the same build**.
@@ -34,6 +34,25 @@ Layer 70 tests and ISOs do not cover later layers. See the [layer reviews](Devel
   `INSTANCE_AGGREGATE_STANDARD_INFORMATION` at byte offsets +36 (minifilter) and +24 (legacy).
   This is a header-only change. Runtime instance queries still support only classes 0–2,
   not `InstanceAggregateStandardInformation`.
+- **Layer 78.** `FltGetFileSystemType` (Vista+ headers, `@189` at `0x600+`) reads the cached type
+  at or below `DISPATCH_LEVEL`, even while draining. Hold an instance or volume reference throughout.
+  Use resident output at high IRQL. Success does not imply the volume is still mounted.
+- **Layer 79.** On MSVC x86/x64, `FltGetRoutineAddress` (project `@190`) looks up FltMgr exports
+  at or below `APC_LEVEL`. It compares NUL-terminated narrow names case-sensitively and returns
+  `NULL` on a miss. Both the routine itself and exported stubs can match.
+- **Layer 80.** `FltGetIrpName` (`@144`) adds eight diagnostic names (`0xEA–0xEB`, `0xF4–0xF9`).
+  Codes `0x1C–0xE9` return `<Invalid IRP Code>`. The ANSI strings are borrowed and read-only.
+  The new names do not enable operation registration or dispatch.
+- **Layer 81.** `FltParseFileName` (`@180`, at or below `APC_LEVEL`) keeps `Extension.Buffer` just
+  past a trailing dot in the final component: at the first stream colon or the counted end.
+  Both lengths are zero. With no dot before the stream, the extension remains `NULL/0/0`.
+- **Layer 82.** With Native FAT ON, `FltAllocateContext` (`@96`) zeroes the requested 1–65,535 bytes
+  of variable-size volume, instance, stream and stream handle contexts. This extends the 2.02/2.03
+  behavior to passive 2.00. Fixed-size allocations and Native FAT OFF are unchanged.
+- **Layer 83.** For published Native FAT volumes, the five-argument `FltGetVolumeInformation`
+  (`@187`, `0x600+` only) and six-argument `FltEnumerateVolumeInformation` (`@136`) support both
+  Basic and Standard. `FilterVolumeFindFirst` and `FilterVolumeFindNext` accept either class per call.
+  On an index miss, `@136` preserves `BytesReturned`. Management reports zero bytes at end of list.
 
 **Layer 70 (source).** Both modes manage passive minifilters. Native **OFF** (default) publishes
 no volumes. **ON** adds instances and four context types on eligible, already mounted FastFAT volumes.
@@ -130,7 +149,7 @@ or in a separate layer 70 checkout. Never stack options.
 
 ## Source identity
 
-ReactOS tree **`33c3025a2a8bb6dbd168860b5d2f926552d2e386`**.
+ReactOS tree **`cb449ca3d940e7db28c89bb98f09a73eb99aac7d`**.
 Kundows S `bcfeceb2b8d2def8737bce9ffb3c7e93756b2589`, ReactOS pin `4fbbefd614b218afd3f0cbf09aa32998ea3ad7a6`.
 For i386/amd64 the [single Series](../../Series.tsv) selects 18 rows through 005 and
 [one aggregate from 010](010-NativeDevelopment.patch). Never apply the archived diffs separately.
@@ -139,8 +158,8 @@ The [source ledger](Development/layers.json) records layer order, hashes and tre
 | Input | SHA-256 |
 | --- | --- |
 | Series | `c251607c93de00606a1771d4957b011525743f4302c40de21fa28b59bb5182ba` |
-| Aggregate | `7e52ff190ea97ebfeb12e1a0710f66cf31db22c98151b7587c375307578ae7b3` |
-| Layer lock | `072f74f0cc9b8045e36e183aeac08522060b97fbac76aa9286930951979539ad` |
+| Aggregate | `35f44e1d5b3a36d3845479a90fd769352ce887ebe0841c0245a4ed23e33cc4f1` |
+| Layer lock | `cf275eef5a7d3799d73de5027a8a5d7f4ed1b1721e366946550dd9753876ca6a` |
 
 [Scope, attribution, verification and updates](Development/STATUS.md) ·
 [Kundows MIT](Development/licenses/Kundows-MIT.txt) · [ReactOS COPYING](Development/licenses/ReactOS-COPYING).

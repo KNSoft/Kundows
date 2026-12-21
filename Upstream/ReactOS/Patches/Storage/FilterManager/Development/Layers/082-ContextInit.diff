@@ -1,0 +1,17 @@
+diff --git a/drivers/filters/fltmgr/InstanceContext.c b/drivers/filters/fltmgr/InstanceContext.c
+index 5aeeec9793e706fe26dba074c4f54d5b335bcf0b..61dda15067d6b43e561ed32ac63000c6809bb9d4 100644
+--- a/drivers/filters/fltmgr/InstanceContext.c
++++ b/drivers/filters/fltmgr/InstanceContext.c
+@@ -223,9 +223,9 @@ FltAllocateContext(_In_ PFLT_FILTER Filter,
+                 Header->Filter = Filter;
+                 Header->Cleanup = Reg->ContextCleanupCallback;
+ #ifdef FLTMGR_NATIVE_FAT_VOLUME
+-                /* 2.03 also covers Windows 11 callers, which may rely on
+-                 * zeroed variable-sized payloads. Fixed sizes have no such ABI. */
+-                if (Filter->ContextTypes203 && Reg->Size == FLT_VARIABLE_SIZED_CONTEXTS)
++                /* Kundows contributors, 2026-12-15: Windows 11+ guarantees
++                 * zeroed variable-size contexts for any registration version. */
++                if (Reg->Size == FLT_VARIABLE_SIZED_CONTEXTS)
+                     RtlZeroMemory(Header + 1, Size);
+ #endif
+                 *ReturnedContext = Header + 1;

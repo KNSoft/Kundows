@@ -22,6 +22,26 @@ echo %ERRORLEVEL%
 Both Windows runs met the pass criteria: exit code `0` and, for each class (`0`, `1`, `2`), `hr=0x801F0013`, `bytes=0xDEADBEEF`, `INVALID_HANDLE_VALUE` (`0xFFFFFFFF` on x86, `0xFFFFFFFFFFFFFFFF` on x64), `unchanged=1` (all 4096 bytes still `0xA5`) and `rc=0`.
 This public API check covers only the missing-name case for layer 076. Neither run used a Kundows guest.
 
+## 083: `FilterVolumeFindNext` retry and end of enumeration
+
+Use the system FltLib. For each target (x86 and x64), copy both sources to a fresh directory and run these commands there in the matching MSVC 14.52.37025 Native Tools prompt with WDK 10.0.22621.0 headers and user-mode libraries:
+
+```cmd
+cl /nologo /TC /W4 /WX /O1 /Oi /GS- /Zl /D_WIN32_WINNT=0x0601 /DNTDDI_VERSION=0x06010000 /FoVolume.obj /FeVolume.exe Volume.c ^
+  /link /nodefaultlib /entry:entry /subsystem:console,5.02 /incremental:no /Brepro kernel32.lib fltLib.lib
+Volume.exe
+echo %ERRORLEVEL%
+cl /nologo /TC /W4 /WX /O1 /Oi /GS- /Zl /D_WIN32_WINNT=0x0601 /DNTDDI_VERSION=0x06010000 /FoEnd.obj /FeEnd.exe End.c ^
+  /link /nodefaultlib /entry:entry /subsystem:console,5.02 /incremental:no /Brepro kernel32.lib fltLib.lib
+End.exe
+echo %ERRORLEVEL%
+```
+
+All four Windows runs exited `0`. They tested only the public FltLib API. None ran in a Kundows guest. See each C source for the exact exit criteria. Treat measured sizes and counts as specific to these runs.
+
+- [Volume.c](Volume.c) requires the first two rows to remain stable in both Basic and Standard and to have distinct, nonempty names. Exit `0` means the reference and retry checks passed in both directions: a one-byte-short `Next` reported `0x8007007A` and the required size, then an exact-size retry in the other class on the same handle matched the second reference row.
+- [End.c](End.c) needs a successful `First` and EOF within 4096 `Next` calls per class. Exit `0` means both classes reached `Next=0x80070103` with intact guards and successful closes. **Check the EOF byte count and buffer separately in stdout.** Neither determines the exit code. Both runs showed `bytesIn=0xDEADBEEF bytes=0x00000000 changed=1 bufferUnchanged=1` for each class.
+
 ## `FilterFindNext`: short-buffer retry on the same handle
 
 The short-buffer test covers Full and AggregateBasic. Only Full has an independent control cursor. The original five results stand: the `MANUAL` probe exited 2. Standard enumeration and named query remain `LIMIT`s.

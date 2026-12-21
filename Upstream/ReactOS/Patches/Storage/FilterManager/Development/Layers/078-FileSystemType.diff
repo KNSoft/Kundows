@@ -1,0 +1,78 @@
+diff --git a/drivers/filters/fltmgr/Volume.c b/drivers/filters/fltmgr/Volume.c
+index b39c6bd22256d8cf65da279fb8bbf317e2c13935..e2338ed127094b43da690b19b784dee4db5c979f 100644
+--- a/drivers/filters/fltmgr/Volume.c
++++ b/drivers/filters/fltmgr/Volume.c
+@@ -4,6 +4,7 @@
+ * FILE:            drivers/filters/fltmgr/Context.c
+ * PURPOSE:         Contains routines for the volume
+ * PROGRAMMERS:     Ged Murphy (gedmurphy@reactos.org)
++* MODIFIED:        2026-12-16, Kundows contributors: FltGetFileSystemType
+ */
+ 
+ /* INCLUDES ******************************************************************/
+@@ -458,6 +459,43 @@ FltGetDeviceObject(
+     return Status;
+ }
+ 
++_IRQL_requires_max_(DISPATCH_LEVEL)
++NTSTATUS
++FLTAPI
++FltGetFileSystemType(
++    _In_ PVOID FltObject,
++    _Out_ PFLT_FILESYSTEM_TYPE FileSystemType)
++{
++    PFLT_OBJECT Base = FltObject;
++    PFLT_VOLUME Volume;
++    ULONG Flags;
++
++    if (!FileSystemType) return STATUS_INVALID_PARAMETER;
++    *FileSystemType = FLT_FSTYPE_UNKNOWN;
++    if (!Base) return STATUS_INVALID_PARAMETER;
++
++    /* The caller's reference pins nonpaged storage even during draining.
++     * An instance holds its volume, whose type is fixed before publication. */
++    Flags = Base->Flags;
++    switch (Flags & (FLT_OBFL_TYPE_INSTANCE | FLT_OBFL_TYPE_FILTER | FLT_OBFL_TYPE_VOLUME))
++    {
++        case FLT_OBFL_TYPE_INSTANCE:
++            Volume = ((PFLT_INSTANCE)FltObject)->Volume;
++            if (!Volume) return STATUS_INVALID_PARAMETER;
++            break;
++
++        case FLT_OBFL_TYPE_VOLUME:
++            Volume = FltObject;
++            break;
++
++        default:
++            return STATUS_INVALID_PARAMETER;
++    }
++
++    *FileSystemType = Volume->FileSystemType;
++    return STATUS_SUCCESS;
++}
++
+ NTSTATUS FLTAPI
+ FltGetVolumeFromInstance(PFLT_INSTANCE Instance, PFLT_VOLUME *Result)
+ {
+diff --git a/drivers/filters/fltmgr/fltmgr.spec b/drivers/filters/fltmgr/fltmgr.spec
+index 697b4b1bd609201c4ab24c41f17864064df82e1c..cf71687f091f4e0c56915907dbab23a67e3fbf88 100644
+--- a/drivers/filters/fltmgr/fltmgr.spec
++++ b/drivers/filters/fltmgr/fltmgr.spec
+@@ -109,3 +109,4 @@
+  174 stdcall FltGetUpperInstance(ptr ptr)
+  175 stdcall FltGetLowerInstance(ptr ptr)
+  176 stdcall FltCompareInstanceAltitudes(ptr ptr)
++189 stdcall -version=0x600+ FltGetFileSystemType(ptr ptr)
+diff --git a/sdk/include/ddk/fltkernel.h b/sdk/include/ddk/fltkernel.h
+index 6b42608bdd96aba7ec34ca4a311e0b2c606cf65b..b12e543d15bbda8aab50ce2d27259e4f32b33925 100644
+--- a/sdk/include/ddk/fltkernel.h
++++ b/sdk/include/ddk/fltkernel.h
+@@ -2442,7 +2442,7 @@ FltGetVolumeInformation(
+     _In_ ULONG BufferSize,
+     _Out_ PULONG BytesReturned);
+ 
+-_IRQL_requires_max_(APC_LEVEL)
++_IRQL_requires_max_(DISPATCH_LEVEL)
+ NTSTATUS
+ FLTAPI
+ FltGetFileSystemType(
