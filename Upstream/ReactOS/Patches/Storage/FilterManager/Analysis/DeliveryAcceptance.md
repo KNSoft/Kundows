@@ -44,7 +44,7 @@ Microsoft's unmodified `nullFilter.c` (AMD64/Win10, COFF only) compiled with `/e
   It also accepts a positional instance name and rejects empty or unterminated attach results. Windows accepts a terminated empty name.
 - **RELOAD (Windows, static only).** For a duplicate load, the predicted path is `ntoskrnl` NTSTATUS `STATUS_IMAGE_ALREADY_LOADED` (`0xC000010E`) via FltMgr
   → Win32 1056 (`ERROR_SERVICE_ALREADY_RUNNING`) → FltLib `FilterLoad` HRESULT `0x80070420` → `fltMC` exit 1.
-  A Windows handle should stay bound to the original filter object. After unregistration and a same-name reload, `FilterGetInformation` on that handle should return `0x801F000B` (`ERROR_FLT_DELETING_OBJECT`).
+  After normal unregistration, synchronous `FilterGetInformation` (Full) on the old handle should return `0x801F000B` (`ERROR_FLT_DELETING_OBJECT`) and 0 B. A same-name reload does not rebind the handle.
   Kundows uses `QueryId`. Only its host model tested an old handle: `0x801F000B` and 0 B for both Full and AggregateBasic.
 - **`FltStartFiltering` (existing volumes).** Windows enumerates all instance subkeys for each eligible volume in the filter's frame.
   It checks name and altitude conflicts per volume. Instance `Flags` bit `0x1` blocks automatic attachment even with a NULL `InstanceSetupCallback`.
@@ -151,6 +151,32 @@ Wait for 18514 from the same PID before capturing the boot menu.
 - **Shutdown.** `shutdown.exe -s -t 0` from Run shut down the guest cleanly (Worker 18508, `Off`).
   At each offline check, 9/9 files matched the media by SHA-256: after text Setup, before the desktop boot and after shutdown.
   The fully decompressed `desktop-off.vhd.gz` matched the cold disk in size (4,294,967,808 bytes) and SHA-256; after VM removal (VMMS 13003), no VM references to the disk remained.
+
+- **R4B plain-boot recheck.** Attach only a fresh copy of the cold disk archived at the boot menu after GUI Setup, without adding test tools or minifilters.
+  Verify offline that `C:\Q01` is absent. Select `Kundows` (`Home`, then `Enter`; `/FASTDETECT` only). At the first desktop, use `Win+R` to open `cmd.exe` (80×25).
+  At `C:\Users\Administrator>`, run `cd /d C:\` and verify `C:\>`. Immediately after this and each of the next five commands, run `echo %ERRORLEVEL%` on a separate line and require `0`.
+  `sc.exe qc FltMgr`: require `FILE_SYSTEM_DRIVER`, `DEMAND_START`, `CRITICAL`, group `FSFilter Infrastructure` and configured path `system32\drivers\fltmgr.sys`.
+  `sc.exe query FltMgr`: require `STOPPED`, `WIN32_EXIT_CODE=1077` (service status, not process exit) and `SERVICE_EXIT_CODE=0`.
+  `sc.exe start FltMgr`, then `sc.exe query FltMgr`: require `RUNNING` and both service exit fields zero in each, with `PID=0` and `FLAGS=0` on `start` only.
+  `C:\Kundows\System32\fltmc.exe filters`: require `No filters found`. Verify the full `shutdown.exe -s -t 0` line, then press `Enter` separately (no further `echo`). Confirm clean shutdown (Worker 18508, `Off`).
+  Before boot and after shutdown, verify all nine installed files offline against the pinned Setup-media SHA-256 records (`ntkrnlmp.exe` → `ntoskrnl.exe`, `halmp.dll` → `hal.dll`).
+
+**VMs 1–3 (STOP).** On VM 1, Worker event 18500 was not yet visible when the check ran after `Live`. On VM 2, the checker mistakenly rejected an unrelated event in the same channel (SynthStor 12148).
+On VM 3, `Home` then `Enter` selected the plain `Kundows` entry. The first `Look` check exited 1 (`ambiguous video head`); no desktop frame was captured and no SCM commands ran.
+A later query scoped to VM 3 reproduced the ambiguity (one enabled head at 800×600×32, one disabled at 0×0×0) but cannot establish which rows `Look` saw.
+The host preserved the evidence before unregistering all three VMs. VM 3's VHD and VMRS copies matched the originals byte for byte at export and on recheck; no VM references to its disk remained.
+
+**VM 4 (R7, STOP).** The checker excluded only disabled secondary heads reporting 0×0×0 and required the sole enabled head to match the same VM and device across captures.
+`Home` then `Enter` selected the plain `Kundows` entry. Two frames 6.9434352 s apart showed the first desktop with the New Hardware Wizard for `Other ACPI device`. After `Win+R` → `cmd.exe`, a screenshot showed `C:\Users\Administrator>`.
+In slot 10, the first external scoring run exited 1 (`step 3: desktop/initial: row 0`). The text origin was `(50,69)`, previously `(6,25)`. No SCM commands ran. VM 4 was returned with eight files retained. The VHD and VMRS copies matched byte for byte at both Export and Recheck. The differing VMCX and VMGS versions were preserved separately. No references remained after unregistration. The result remains STOP.
+
+**VM 5 (R8, permanent STOP).** The host completed 51 slots, including 24 console actions and 21 external scoring runs (text origin `(50,69)`).
+`cd /d C:\` and the four `sc.exe` commands for FltMgr (`qc`, `query`, `start`, `query`) each returned 0. FltMgr went from `STOPPED` (Win32 exit code 1077) to `RUNNING` (both exit codes 0).
+The host typed `C:\Kundows\System32\fltmc.exe filters` but never sent `Enter`. Slot 52 never started.
+The original Worker logged event 18510. After the host reboot, an external check reported VM 5 as `Saved`. The guest did not shut down cleanly.
+
+The host preserved eight files. At both `Export` and `Recheck`, the VHD and VMRS copies matched their originals byte for byte. For both VMCX and VMGS, the original and exported files were sealed separately. VM recovery remains unverified.
+`Retire` stopped on a sharing violation when it tried to open the registered VMCX for reading with `FileShare.Read`. It never called `Remove-VM`. VM 5 was neither unregistered nor returned. No `Confirm` was recorded.
 
 ## Layer 70 — two-volume checks
 
