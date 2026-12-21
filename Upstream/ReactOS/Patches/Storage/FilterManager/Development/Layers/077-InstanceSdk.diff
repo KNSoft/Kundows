@@ -1,0 +1,61 @@
+diff --git a/sdk/include/ddk/fltuser.h b/sdk/include/ddk/fltuser.h
+index aa776749c2b8a9b890b1b451b06987c8b49e99bd..4acb37d3679074c903f8c7fdd9ca8dc20ef4ebef 100644
+--- a/sdk/include/ddk/fltuser.h
++++ b/sdk/include/ddk/fltuser.h
+@@ -34,6 +34,7 @@
+ 
+ #define FLT_MGR_LONGHORN (NTDDI_VERSION >= NTDDI_VISTA)
+ #define FLT_MGR_WIN7 (NTDDI_VERSION >= NTDDI_WIN7)
++#define FLT_MGR_WIN8 (NTDDI_VERSION >= NTDDI_WIN8)
+ 
+ #include <fltuserstructures.h>
+ 
+diff --git a/sdk/include/ddk/fltuserstructures.h b/sdk/include/ddk/fltuserstructures.h
+index b9942d03571cd7b875cac4fe9a25a538d1feaa6d..9ebde203dfb1505402723206952f9bb5af6c315a 100644
+--- a/sdk/include/ddk/fltuserstructures.h
++++ b/sdk/include/ddk/fltuserstructures.h
+@@ -178,6 +178,9 @@ typedef struct _INSTANCE_AGGREGATE_STANDARD_INFORMATION {
+       USHORT VolumeNameBufferOffset;
+       USHORT FilterNameLength;
+       USHORT FilterNameBufferOffset;
++#if FLT_MGR_WIN8
++      ULONG SupportedFeatures;
++#endif /* FLT_MGR_WIN8 */
+     } MiniFilter;
+     struct {
+       ULONG Flags;
+@@ -187,6 +190,9 @@ typedef struct _INSTANCE_AGGREGATE_STANDARD_INFORMATION {
+       USHORT VolumeNameBufferOffset;
+       USHORT FilterNameLength;
+       USHORT FilterNameBufferOffset;
++#if FLT_MGR_WIN8
++      ULONG SupportedFeatures;
++#endif /* FLT_MGR_WIN8 */
+     } LegacyFilter;
+   } Type;
+ } INSTANCE_AGGREGATE_STANDARD_INFORMATION, *PINSTANCE_AGGREGATE_STANDARD_INFORMATION;
+diff --git a/sdk/include/xdk/winnt_old.h b/sdk/include/xdk/winnt_old.h
+index e17c3bfbbaa8bbdb0c9135e2f85d0003a2e93cbf..ab26e852b35edc91c3508a43042f3ac95c7f7c25 100644
+--- a/sdk/include/xdk/winnt_old.h
++++ b/sdk/include/xdk/winnt_old.h
+@@ -4486,11 +4486,20 @@ typedef struct _COMPATIBILITY_CONTEXT_ELEMENT {
+ #endif
+ } COMPATIBILITY_CONTEXT_ELEMENT, *PCOMPATIBILITY_CONTEXT_ELEMENT;
+ 
++/* Modified by Kundows contributors on 2026-12-15: suppress C4200 only for Elements[]. */
++#if defined(_MSC_VER) && defined(__cplusplus)
++#pragma warning(push)
++#pragma warning(disable:4200)
++#endif
++
+ typedef struct _ACTIVATION_CONTEXT_COMPATIBILITY_INFORMATION {
+   DWORD ElementCount;
+   COMPATIBILITY_CONTEXT_ELEMENT Elements[];
+ } ACTIVATION_CONTEXT_COMPATIBILITY_INFORMATION, *PACTIVATION_CONTEXT_COMPATIBILITY_INFORMATION;
+ 
++#if defined(_MSC_VER) && defined(__cplusplus)
++#pragma warning(pop)
++#endif
+ 
+ #define ACTIVATION_CONTEXT_PATH_TYPE_NONE         1
+ #define ACTIVATION_CONTEXT_PATH_TYPE_WIN32_FILE   2

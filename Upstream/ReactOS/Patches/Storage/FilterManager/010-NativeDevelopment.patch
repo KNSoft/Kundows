@@ -1,6 +1,6 @@
-Kundows Filter Manager development: original layers 19-74 (from 010).
+Kundows Filter Manager development: original layers 19-77 (from 010).
 Before: 337c3ec5e0cd84ebd1a6f1e437c6ecb4ba5aebed
-After: 1ded5d67ebde3f4add4d6be4155d0849d8d15a55
+After: 33c3025a2a8bb6dbd168860b5d2f926552d2e386
 Source, credits and licenses: README.md and Development/; use only via Series.tsv.
 
 diff --git a/CMakeLists.txt b/CMakeLists.txt
@@ -2220,10 +2220,10 @@ index a7eb3f81ece4fb698d4eae49d2c7fd87852c2545..209bc379524929a12fa68a6a46ab4200
  @ stdcall FilterGetMessage(ptr ptr long ptr)
 diff --git a/dll/win32/fltlib/management.c b/dll/win32/fltlib/management.c
 new file mode 100644
-index 0000000000000000000000000000000000000000..2b62f7fc4268a24fb36603abb0da438545e6e958
+index 0000000000000000000000000000000000000000..e974e3ca6f009478f433b225864acbd5ead49025
 --- /dev/null
 +++ b/dll/win32/fltlib/management.c
-@@ -0,0 +1,496 @@
+@@ -0,0 +1,515 @@
 +/*
 + * Copyright (c) 2026 Kundows contributors
 + * SPDX-License-Identifier: MIT
@@ -2652,14 +2652,19 @@ index 0000000000000000000000000000000000000000..2b62f7fc4268a24fb36603abb0da4385
 +    const BOOL Volume = Type == FLT_CTL_VOLUME_INSTANCE_SEARCH;
 +    const SIZE_T Max = Volume ? FLT_CTL_VOLUME_NAME_MAX_CHARS : FILTER_NAME_MAX_CHARS;
 +    SIZE_T Chars;
++    DWORD Transferred;
 +    HANDLE File;
 +    HRESULT hr;
 +
 +    if (Find) *Find = INVALID_HANDLE_VALUE;
-+    if (Bytes) *Bytes = 0;
 +    if (!Find || !Bytes || !Name || (Size && !Buffer) || (ULONG)Class > InstanceFullInformation)
++    {
++        if (Bytes) *Bytes = 0;
 +        return E_INVALIDARG;
++    }
 +    Chars = FilterpBoundName(Name, Max);
++    if (Volume || !Chars || Chars > Max)
++        *Bytes = 0;
 +    if (!Chars) return E_INVALIDARG;
 +    if (Chars > Max)
 +        return Volume ? HRESULT_FROM_WIN32(ERROR_NOT_SUPPORTED) : E_INVALIDARG;
@@ -2669,7 +2674,8 @@ index 0000000000000000000000000000000000000000..2b62f7fc4268a24fb36603abb0da4385
 +    Bind.Data.Offset = sizeof(Bind.Data);
 +    Bind.Data.Length = (USHORT)(Chars * sizeof(WCHAR));
 +    CopyMemory(Bind.Name, Name, Bind.Data.Length);
-+    hr = FilterpOpenManagement(&Bind.Open, sizeof(Bind.Open) + sizeof(Bind.Data) + Bind.Data.Length, Bytes, &File);
++    hr = FilterpOpenManagement(&Bind.Open, sizeof(Bind.Open) + sizeof(Bind.Data) + Bind.Data.Length,
++                                Volume ? Bytes : &Transferred, &File);
 +    if (SUCCEEDED(hr))
 +    {
 +        hr = FilterpReadInstance(Type, File, IOCTL_FILTER_FIND_FIRST, Class, Buffer, Size, Bytes);
@@ -2677,6 +2683,19 @@ index 0000000000000000000000000000000000000000..2b62f7fc4268a24fb36603abb0da4385
 +            CloseHandle(File);
 +        else
 +            *Find = File;
++    }
++    else if (!Volume)
++    {
++        /* A path still reports zero, but must not mask an earlier manager error. */
++        SIZE_T i;
++        for (i = 0; i < Chars; ++i)
++        {
++            if (Bind.Name[i] == L'\\')
++            {
++                *Bytes = 0;
++                break;
++            }
++        }
 +    }
 +    return hr;
 +}
@@ -7116,19 +7135,20 @@ index b69bbe44b6817964816cc72bde5eeaac34d95d0d..ef33f873bb4e28a64a42219ca6c71ef8
      Name.MaximumLength = FilterName->Length;
      Name.Buffer = (PWCH)((PCHAR)FilterName + FIELD_OFFSET(FILTER_NAME, FilterName[0]));
 diff --git a/drivers/filters/fltmgr/Filter.c b/drivers/filters/fltmgr/Filter.c
-index d71f3f6b211ffc1177e0d67ae8a4ed7fdbca7b14..d09a9d0ce005a2125ec335bd4abda497bfb4775e 100644
+index d71f3f6b211ffc1177e0d67ae8a4ed7fdbca7b14..b6908cf1c656f90f2e6dc6dda83720ca43ac4136 100644
 --- a/drivers/filters/fltmgr/Filter.c
 +++ b/drivers/filters/fltmgr/Filter.c
-@@ -4,6 +4,8 @@
+@@ -4,6 +4,9 @@
  * FILE:            drivers/filters/fltmgr/Filter.c
  * PURPOSE:         Handles registration of mini filters
  * PROGRAMMERS:     Ged Murphy (gedmurphy@reactos.org)
 +* MODIFIED:        2026-12-15, Kundows contributors: passive 2.03 context registration
++* MODIFIED:        2026-12-15, Kundows contributors: passive Vista 2.02 registration
 +* MODIFIED:        2026-12-21, Kundows contributors: resident filter and instance name comparison
  */
  
  /* INCLUDES ******************************************************************/
-@@ -18,93 +20,283 @@
+@@ -18,93 +21,296 @@
  
  /* DATA *********************************************************************/
  
@@ -7140,9 +7160,8 @@ index d71f3f6b211ffc1177e0d67ae8a4ed7fdbca7b14..d09a9d0ce005a2125ec335bd4abda497
 +static FLTP_FRAME FrameZero;
 +static LONG RegistrationReady;
 +
-+/* Public 2.03 appends three native-width callback slots to the 2.00
-+ * prefix. The WS03 SP1 header does not expose these fields. No address
-+ * from this tail is stored or called by this implementation. */
++/* Vista 2.02 appends two native-width callbacks to the WS03 SP1 prefix.
++ * Only 2.03 has the section slot. No tail address is retained or called. */
 +typedef struct _FLTP_REGISTRATION_0203_TAIL
 +{
 +    ULONG_PTR TransactionNotificationCallback;
@@ -7150,11 +7169,14 @@ index d71f3f6b211ffc1177e0d67ae8a4ed7fdbca7b14..d09a9d0ce005a2125ec335bd4abda497
 +    ULONG_PTR SectionNotificationCallback;
 +} FLTP_REGISTRATION_0203_TAIL;
 +
++#define FLTP_0202_TAIL_SIZE FIELD_OFFSET(FLTP_REGISTRATION_0203_TAIL, SectionNotificationCallback)
++
 +C_ASSERT(FLT_REGISTRATION_VERSION == FLT_REGISTRATION_VERSION_0200);
 +C_ASSERT(FLT_MAJOR_VERSION == FLT_REGISTRATION_VERSION_0200);
 +C_ASSERT(sizeof(FLT_REGISTRATION) == 8 + 10 * sizeof(PVOID));
 +C_ASSERT(FIELD_OFFSET(FLT_REGISTRATION, NormalizeContextCleanupCallback) + sizeof(PVOID) ==
 +         sizeof(FLT_REGISTRATION));
++C_ASSERT(FLTP_0202_TAIL_SIZE == 2 * sizeof(PVOID));
 +C_ASSERT(sizeof(FLTP_REGISTRATION_0203_TAIL) == 3 * sizeof(PVOID));
 +
 +typedef struct _FLTP_REGISTRATION_CAPTURE
@@ -7199,6 +7221,10 @@ index d71f3f6b211ffc1177e0d67ae8a4ed7fdbca7b14..d09a9d0ce005a2125ec335bd4abda497
 +                return STATUS_NOT_SUPPORTED;
 +            break;
 +#if defined(_AMD64_) || defined(_X86_)
++        case FLT_REGISTRATION_VERSION_0202:
++            if (Size != sizeof(FLT_REGISTRATION) + FLTP_0202_TAIL_SIZE)
++                return STATUS_NOT_SUPPORTED;
++            break;
 +        case FLT_REGISTRATION_VERSION_0203:
 +            if (Size != sizeof(FLT_REGISTRATION) + sizeof(Tail))
 +                return STATUS_NOT_SUPPORTED;
@@ -7225,7 +7251,7 @@ index d71f3f6b211ffc1177e0d67ae8a4ed7fdbca7b14..d09a9d0ce005a2125ec335bd4abda497
 +    Capture->Contexts.Count = 0;
 +    Capture->Contexts.Types = 0;
 +#endif
-+    if (Version == FLT_REGISTRATION_VERSION_0203)
++    if (Version == FLT_REGISTRATION_VERSION_0202 || Version == FLT_REGISTRATION_VERSION_0203)
 +    {
 +        /* Reject even END-only operation tables before reading any rows. */
 +        if (Operations || GenerateName || NormalizeName || NormalizeCleanup)
@@ -7233,7 +7259,13 @@ index d71f3f6b211ffc1177e0d67ae8a4ed7fdbca7b14..d09a9d0ce005a2125ec335bd4abda497
 +#ifndef FLTMGR_NATIVE_FAT_VOLUME
 +        if (Context) return STATUS_NOT_SUPPORTED;
 +#endif
-+        RtlCopyMemory(&Tail, Bytes + sizeof(FLT_REGISTRATION), sizeof(Tail));
++        if (Version == FLT_REGISTRATION_VERSION_0202)
++        {
++            RtlCopyMemory(&Tail, Bytes + sizeof(FLT_REGISTRATION), FLTP_0202_TAIL_SIZE);
++            Tail.SectionNotificationCallback = 0;
++        }
++        else
++            RtlCopyMemory(&Tail, Bytes + sizeof(FLT_REGISTRATION), sizeof(Tail));
 +        if (Tail.TransactionNotificationCallback ||
 +            Tail.NormalizeNameComponentExCallback ||
 +            Tail.SectionNotificationCallback)
@@ -7241,6 +7273,7 @@ index d71f3f6b211ffc1177e0d67ae8a4ed7fdbca7b14..d09a9d0ce005a2125ec335bd4abda497
 +#ifdef FLTMGR_NATIVE_FAT_VOLUME
 +        if (Context)
 +        {
++            /* Both versions use the same bounded rows and 2.03 allocation policy. */
 +            NTSTATUS Status = FltpCaptureDiskContexts(Context, &Capture->Contexts);
 +            if (!NT_SUCCESS(Status)) return Status;
 +            Context = Capture->Contexts.Count ? Capture->Contexts.Rows : NULL;
@@ -7475,7 +7508,7 @@ index d71f3f6b211ffc1177e0d67ae8a4ed7fdbca7b14..d09a9d0ce005a2125ec335bd4abda497
  }
  
  NTSTATUS
-@@ -113,22 +305,22 @@ FltRegisterFilter(_In_ PDRIVER_OBJECT DriverObject,
+@@ -113,22 +319,22 @@ FltRegisterFilter(_In_ PDRIVER_OBJECT DriverObject,
                    _In_ const FLT_REGISTRATION *Registration,
                    _Out_ PFLT_FILTER *RetFilter)
  {
@@ -7507,7 +7540,7 @@ index d71f3f6b211ffc1177e0d67ae8a4ed7fdbca7b14..d09a9d0ce005a2125ec335bd4abda497
  
      /* Make sure our namespace callbacks are valid */
      if ((!Registration->GenerateFileNameCallback && Registration->NormalizeNameComponentCallback) ||
-@@ -137,25 +329,8 @@ FltRegisterFilter(_In_ PDRIVER_OBJECT DriverObject,
+@@ -137,25 +343,8 @@ FltRegisterFilter(_In_ PDRIVER_OBJECT DriverObject,
          return STATUS_INVALID_PARAMETER;
      }
  
@@ -7534,7 +7567,7 @@ index d71f3f6b211ffc1177e0d67ae8a4ed7fdbca7b14..d09a9d0ce005a2125ec335bd4abda497
  
      /* Allocate a buffer to hold our filter data */
      Filter = ExAllocatePoolWithTag(NonPagedPool,
-@@ -167,14 +342,14 @@ FltRegisterFilter(_In_ PDRIVER_OBJECT DriverObject,
+@@ -167,14 +356,14 @@ FltRegisterFilter(_In_ PDRIVER_OBJECT DriverObject,
      /* Find the end of the fixed struct */
      Ptr = (PCHAR)(Filter + 1);
  
@@ -7551,7 +7584,7 @@ index d71f3f6b211ffc1177e0d67ae8a4ed7fdbca7b14..d09a9d0ce005a2125ec335bd4abda497
  
      /* Set the callback addresses */
      Filter->FilterUnload = Registration->FilterUnloadCallback;
-@@ -187,9 +362,16 @@ FltRegisterFilter(_In_ PDRIVER_OBJECT DriverObject,
+@@ -187,9 +376,16 @@ FltRegisterFilter(_In_ PDRIVER_OBJECT DriverObject,
      Filter->NormalizeContextCleanup = Registration->NormalizeContextCleanupCallback;
  
      /* Initialize the instance list */
@@ -7569,7 +7602,7 @@ index d71f3f6b211ffc1177e0d67ae8a4ed7fdbca7b14..d09a9d0ce005a2125ec335bd4abda497
  
      ExInitializeFastMutex(&Filter->ActiveOpens.mLock);
      InitializeListHead(&Filter->ActiveOpens.mList);
-@@ -207,106 +389,88 @@ FltRegisterFilter(_In_ PDRIVER_OBJECT DriverObject,
+@@ -207,106 +403,88 @@ FltRegisterFilter(_In_ PDRIVER_OBJECT DriverObject,
      /* We got this far, assume success from here */
      Status = STATUS_SUCCESS;
  
@@ -7724,7 +7757,7 @@ index d71f3f6b211ffc1177e0d67ae8a4ed7fdbca7b14..d09a9d0ce005a2125ec335bd4abda497
          ExDeleteResourceLite(&Filter->InstanceList.rLock);
          ExFreePoolWithTag(Filter, FM_TAG_FILTER);
      }
-@@ -318,58 +482,36 @@ VOID
+@@ -318,58 +496,36 @@ VOID
  FLTAPI
  FltUnregisterFilter(_In_ PFLT_FILTER Filter)
  {
@@ -7810,7 +7843,7 @@ index d71f3f6b211ffc1177e0d67ae8a4ed7fdbca7b14..d09a9d0ce005a2125ec335bd4abda497
  }
  
  NTSTATUS
-@@ -382,218 +524,239 @@ FltStartFiltering(_In_ PFLT_FILTER Filter)
+@@ -382,218 +538,239 @@ FltStartFiltering(_In_ PFLT_FILTER Filter)
      Status = FltObjectReference(&Filter->Base);
      if (NT_SUCCESS(Status))
      {
@@ -14706,7 +14739,7 @@ index ad99c6c40d811fc44a49af3d9c65da091cfe42ad..697b4b1bd609201c4ab24c41f1786406
 + 175 stdcall FltGetLowerInstance(ptr ptr)
 + 176 stdcall FltCompareInstanceAltitudes(ptr ptr)
 diff --git a/drivers/filters/fltmgr/fltmgrint.h b/drivers/filters/fltmgr/fltmgrint.h
-index f9eea36e32cf8f8fec16cdb88d412e52a1af374a..6ecb7d9645ccfb27c660d1b0d7c5eb0534375453 100644
+index f9eea36e32cf8f8fec16cdb88d412e52a1af374a..dda11676b9d126f12b843f9b9ead3d3491d0c804 100644
 --- a/drivers/filters/fltmgr/fltmgrint.h
 +++ b/drivers/filters/fltmgr/fltmgrint.h
 @@ -34,14 +34,26 @@ typedef struct _FLT_OBJECT   // size = 0x14
@@ -14745,7 +14778,7 @@ index f9eea36e32cf8f8fec16cdb88d412e52a1af374a..6ecb7d9645ccfb27c660d1b0d7c5eb05
      UNICODE_STRING DefaultAltitude;
      FLT_FILTER_FLAGS Flags;
 +#ifdef FLTMGR_NATIVE_FAT_VOLUME
-+    /* Nonzero only for an immutable, prevalidated passive 2.03 table. */
++    /* Nonzero only for an immutable, prevalidated passive 2.02/2.03 table. */
 +    USHORT ContextCount203;
 +    FLT_CONTEXT_TYPE ContextTypes203;
 +#endif
@@ -16955,10 +16988,62 @@ index 99e0c0a8775870e288871e33e39ec70da222e96e..f25b4ee2cd17029eb1dac89dd3fb350b
 +# Same-tree FsRtl/FltMgr per-open ownership; no public context ABI change.
 +@ stdcall FsRtlRosGetFatHandleList(ptr long ptr)
 diff --git a/sdk/include/ddk/fltkernel.h b/sdk/include/ddk/fltkernel.h
-index c12cb57fcbab0513c82afb7dbf48114a50e00eac..8bc797fcf15a426047fd055c587bc1a6a47e117f 100644
+index c12cb57fcbab0513c82afb7dbf48114a50e00eac..6b42608bdd96aba7ec34ca4a311e0b2c606cf65b 100644
 --- a/sdk/include/ddk/fltkernel.h
 +++ b/sdk/include/ddk/fltkernel.h
-@@ -1164,7 +1164,7 @@ FltAttachVolume(
+@@ -38,6 +38,7 @@ extern "C" {
+ 
+ #define FLT_MGR_LONGHORN (NTDDI_VERSION >= NTDDI_VISTA)
+ #define FLT_MGR_WIN7 (NTDDI_VERSION >= NTDDI_WIN7)
++#define FLT_MGR_WIN8 (NTDDI_VERSION >= NTDDI_WIN8)
+ 
+ #include <ntifs.h>
+ #include <fltuserstructures.h>
+@@ -88,9 +89,7 @@ typedef struct _FLT_PORT *PFLT_PORT;
+ 
+ typedef PVOID PFLT_CONTEXT;
+ 
+-#if !FLT_MGR_LONGHORN
+ typedef struct _KTRANSACTION *PKTRANSACTION;
+-#endif
+ 
+ #if !defined(_AMD64_) && !defined(_IA64_) && !defined(_ARM_)
+ #include "pshpack4.h"
+@@ -709,12 +708,22 @@ typedef NTSTATUS
+     _In_ ULONG NotificationMask);
+ #endif /* FLT_MGR_LONGHORN */
+ 
++#if FLT_MGR_WIN8
++typedef NTSTATUS
++(FLTAPI *PFLT_SECTION_CONFLICT_NOTIFICATION_CALLBACK)(
++    _In_ PFLT_INSTANCE Instance,
++    _In_ PFLT_CONTEXT SectionContext,
++    _In_ PFLT_CALLBACK_DATA Data);
++#endif /* FLT_MGR_WIN8 */
++
+ #define FLT_REGISTRATION_VERSION_0200  0x0200
+ #define FLT_REGISTRATION_VERSION_0201  0x0201
+ #define FLT_REGISTRATION_VERSION_0202  0x0202
+ #define FLT_REGISTRATION_VERSION_0203  0x0203
+ 
+-#if FLT_MGR_LONGHORN
++#if FLT_MGR_WIN8
++#define FLT_REGISTRATION_VERSION FLT_REGISTRATION_VERSION_0203
++#elif FLT_MGR_LONGHORN
+ #define FLT_REGISTRATION_VERSION FLT_REGISTRATION_VERSION_0202
+ #else
+ #define FLT_REGISTRATION_VERSION FLT_REGISTRATION_VERSION_0200
+@@ -743,6 +752,9 @@ typedef struct _FLT_REGISTRATION {
+   PFLT_TRANSACTION_NOTIFICATION_CALLBACK TransactionNotificationCallback;
+   PFLT_NORMALIZE_NAME_COMPONENT_EX NormalizeNameComponentExCallback;
+ #endif /* FLT_MGR_LONGHORN */
++#if FLT_MGR_WIN8
++  PFLT_SECTION_CONFLICT_NOTIFICATION_CALLBACK SectionNotificationCallback;
++#endif /* FLT_MGR_WIN8 */
+ } FLT_REGISTRATION, *PFLT_REGISTRATION;
+ 
+ typedef VOID
+@@ -1164,7 +1176,7 @@ FltAttachVolume(
      _Outptr_opt_result_maybenull_ PFLT_INSTANCE *RetInstance);
  
  _Must_inspect_result_
@@ -16967,7 +17052,7 @@ index c12cb57fcbab0513c82afb7dbf48114a50e00eac..8bc797fcf15a426047fd055c587bc1a6
  NTSTATUS
  FLTAPI
  FltAttachVolumeAtAltitude(
-@@ -2207,6 +2207,37 @@ FLTAPI
+@@ -2207,6 +2219,37 @@ FLTAPI
  FltReleasePushLock(
      _Inout_ _Requires_lock_held_(*_Curr_) _Releases_lock_(*_Curr_) PEX_PUSH_LOCK PushLock);
  
@@ -17005,8 +17090,20 @@ index c12cb57fcbab0513c82afb7dbf48114a50e00eac..8bc797fcf15a426047fd055c587bc1a6
  BOOLEAN
  FLTAPI
  FltIsOperationSynchronous(
+diff --git a/sdk/include/ddk/fltuser.h b/sdk/include/ddk/fltuser.h
+index aa776749c2b8a9b890b1b451b06987c8b49e99bd..4acb37d3679074c903f8c7fdd9ca8dc20ef4ebef 100644
+--- a/sdk/include/ddk/fltuser.h
++++ b/sdk/include/ddk/fltuser.h
+@@ -34,6 +34,7 @@
+ 
+ #define FLT_MGR_LONGHORN (NTDDI_VERSION >= NTDDI_VISTA)
+ #define FLT_MGR_WIN7 (NTDDI_VERSION >= NTDDI_WIN7)
++#define FLT_MGR_WIN8 (NTDDI_VERSION >= NTDDI_WIN8)
+ 
+ #include <fltuserstructures.h>
+ 
 diff --git a/sdk/include/ddk/fltuserstructures.h b/sdk/include/ddk/fltuserstructures.h
-index 031ef0bc451d2f343c270b31b36e3487a43cff4e..b9942d03571cd7b875cac4fe9a25a538d1feaa6d 100644
+index 031ef0bc451d2f343c270b31b36e3487a43cff4e..9ebde203dfb1505402723206952f9bb5af6c315a 100644
 --- a/sdk/include/ddk/fltuserstructures.h
 +++ b/sdk/include/ddk/fltuserstructures.h
 @@ -117,10 +117,11 @@ typedef struct _FILTER_AGGREGATE_BASIC_INFORMATION {
@@ -17023,6 +17120,26 @@ index 031ef0bc451d2f343c270b31b36e3487a43cff4e..b9942d03571cd7b875cac4fe9a25a538
  #define FLTFL_ASI_IS_MINIFILTER              0x00000001
  #define FLTFL_ASI_IS_LEGACYFILTER            0x00000002
  #define FLTFL_VSI_DETACHED_VOLUME            0x00000001
+@@ -177,6 +178,9 @@ typedef struct _INSTANCE_AGGREGATE_STANDARD_INFORMATION {
+       USHORT VolumeNameBufferOffset;
+       USHORT FilterNameLength;
+       USHORT FilterNameBufferOffset;
++#if FLT_MGR_WIN8
++      ULONG SupportedFeatures;
++#endif /* FLT_MGR_WIN8 */
+     } MiniFilter;
+     struct {
+       ULONG Flags;
+@@ -186,6 +190,9 @@ typedef struct _INSTANCE_AGGREGATE_STANDARD_INFORMATION {
+       USHORT VolumeNameBufferOffset;
+       USHORT FilterNameLength;
+       USHORT FilterNameBufferOffset;
++#if FLT_MGR_WIN8
++      ULONG SupportedFeatures;
++#endif /* FLT_MGR_WIN8 */
+     } LegacyFilter;
+   } Type;
+ } INSTANCE_AGGREGATE_STANDARD_INFORMATION, *PINSTANCE_AGGREGATE_STANDARD_INFORMATION;
 diff --git a/sdk/include/ndk/iotypes.h b/sdk/include/ndk/iotypes.h
 index d043c0719b6476ec641166c84656380658ff16a5..677c0db3fa43bfb7b1207027c7631c160507b58c 100644
 --- a/sdk/include/ndk/iotypes.h
@@ -17289,3 +17406,55 @@ index 0000000000000000000000000000000000000000..4dddad17d8569bad91d5013cebe43975
 +    PDRIVER_DISPATCH Ordinary;
 +    PROS_NATIVE_READ_SET_DISPATCH FromProducer;
 +} ROS_NATIVE_READ_SET_ROUTE;
+diff --git a/sdk/include/xdk/iotypes.h b/sdk/include/xdk/iotypes.h
+index 585e9bdfd75a8e94be1d7d74355eb1781b0800d8..bd02840063f729839eb4578b5774c88856f2463c 100644
+--- a/sdk/include/xdk/iotypes.h
++++ b/sdk/include/xdk/iotypes.h
+@@ -7047,6 +7047,11 @@ typedef struct _STORAGE_QUERY_DEPENDENT_VOLUME_LEV2_ENTRY {
+   ULONG DependentDeviceNameSize;
+ } STORAGE_QUERY_DEPENDENT_VOLUME_LEV2_ENTRY, *PSTORAGE_QUERY_DEPENDENT_VOLUME_LEV2_ENTRY;
+ 
++#if defined(_MSC_VER) && (_MSC_VER >= 1200) && defined(__cplusplus)
++#pragma warning(push)
++#pragma warning(disable:4200)
++#endif
++
+ typedef struct _STORAGE_QUERY_DEPENDENT_VOLUME_RESPONSE {
+   ULONG ResponseLevel;
+   ULONG NumberEntries;
+@@ -7056,6 +7061,10 @@ typedef struct _STORAGE_QUERY_DEPENDENT_VOLUME_RESPONSE {
+   } DUMMYUNIONNAME;
+ } STORAGE_QUERY_DEPENDENT_VOLUME_RESPONSE, *PSTORAGE_QUERY_DEPENDENT_VOLUME_RESPONSE;
+ 
++#if defined(_MSC_VER) && (_MSC_VER >= 1200) && defined(__cplusplus)
++#pragma warning(pop)
++#endif
++
+ #endif /* (_WIN32_WINNT >= 0x0601) */
+ 
+ typedef struct _FILESYSTEM_STATISTICS {
+diff --git a/sdk/include/xdk/winnt_old.h b/sdk/include/xdk/winnt_old.h
+index e17c3bfbbaa8bbdb0c9135e2f85d0003a2e93cbf..ab26e852b35edc91c3508a43042f3ac95c7f7c25 100644
+--- a/sdk/include/xdk/winnt_old.h
++++ b/sdk/include/xdk/winnt_old.h
+@@ -4486,11 +4486,20 @@ typedef struct _COMPATIBILITY_CONTEXT_ELEMENT {
+ #endif
+ } COMPATIBILITY_CONTEXT_ELEMENT, *PCOMPATIBILITY_CONTEXT_ELEMENT;
+ 
++/* Modified by Kundows contributors on 2026-12-15: suppress C4200 only for Elements[]. */
++#if defined(_MSC_VER) && defined(__cplusplus)
++#pragma warning(push)
++#pragma warning(disable:4200)
++#endif
++
+ typedef struct _ACTIVATION_CONTEXT_COMPATIBILITY_INFORMATION {
+   DWORD ElementCount;
+   COMPATIBILITY_CONTEXT_ELEMENT Elements[];
+ } ACTIVATION_CONTEXT_COMPATIBILITY_INFORMATION, *PACTIVATION_CONTEXT_COMPATIBILITY_INFORMATION;
+ 
++#if defined(_MSC_VER) && defined(__cplusplus)
++#pragma warning(pop)
++#endif
+ 
+ #define ACTIVATION_CONTEXT_PATH_TYPE_NONE         1
+ #define ACTIVATION_CONTEXT_PATH_TYPE_WIN32_FILE   2

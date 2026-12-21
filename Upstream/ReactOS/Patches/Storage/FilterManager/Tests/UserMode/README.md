@@ -8,6 +8,20 @@ From a matching x64 or x86 Native Tools prompt, `Build.cmd <new-output-directory
 
 The [045-only regression](../../Analysis/FltLibStatus.md) tested the client with simulated I/O before 050. In this checkpoint the [status fixture](StatusHost.c) tests the combined client: its last two cases go through the public functions from 050. See the [RC2 runner instructions](../RC2/README.md). The installed-image five-group test and the separate failing full-scope run are recorded in [RC2Guest.md](../../Analysis/RC2Guest.md).
 
+## 076: `FilterInstanceFindFirst` with a missing filter name
+
+Use the system FltLib and confirm that `KundowsMissing76a343` is not loaded. For each target (x86 and x64), copy [Missing.c](Missing.c) to a separate empty directory and run these commands there in the matching MSVC 14.52.37025 Native Tools prompt with Windows SDK 10.0.22621.0:
+
+```cmd
+cl /nologo /TC /W4 /WX /O1 /Oi /GS- /Zl /D_WIN32_WINNT=0x0601 /DNTDDI_VERSION=0x06010000 /FoMissing.obj /FeMissing.exe Missing.c ^
+  /link /nodefaultlib /entry:entry /subsystem:console,5.02 /incremental:no /Brepro kernel32.lib fltLib.lib
+Missing.exe
+echo %ERRORLEVEL%
+```
+
+Both Windows runs met the pass criteria: exit code `0` and, for each class (`0`, `1`, `2`), `hr=0x801F0013`, `bytes=0xDEADBEEF`, `INVALID_HANDLE_VALUE` (`0xFFFFFFFF` on x86, `0xFFFFFFFFFFFFFFFF` on x64), `unchanged=1` (all 4096 bytes still `0xA5`) and `rc=0`.
+This public API check covers only the missing-name case for layer 076. Neither run used a Kundows guest.
+
 ## `FilterFindNext`: short-buffer retry on the same handle
 
 The short-buffer test covers Full and AggregateBasic. Only Full has an independent control cursor. The original five results stand: the `MANUAL` probe exited 2. Standard enumeration and named query remain `LIMIT`s.

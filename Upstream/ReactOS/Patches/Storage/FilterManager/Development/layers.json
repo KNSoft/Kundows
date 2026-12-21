@@ -826,6 +826,48 @@
       "file": "Layers/074-ResidentNameComparison.diff",
       "review_file": "Reviews/074-ResidentNameComparison.md",
       "bytes": 9972
+    },
+    {
+      "origin": "PassiveRegistration.patch",
+      "before_tree": "1ded5d67ebde3f4add4d6be4155d0849d8d15a55",
+      "after_tree": "9c76a2987b352193120e2349a167b9f6406b5159",
+      "sha256": "f5bc42427e346d446e0d17dd19ce88cf78d445a75980124a4e639d64527618f7",
+      "review": "PassiveRegistration.md",
+      "review_sha256": "42a90969dee422ea8373d7a75a05c6c7e03b858bb18f72b36dfcda95f7aeabaf",
+      "credit": "ReactOS FltMgr Filter.c: Ged Murphy, GPL per ReactOS COPYING; Passive202R4 by Kundows contributors, 2026-12-15. ReactOS DDK fltkernel.h: Amine Khaldi, public domain; XDK iotypes.h response: Amine Khaldi and Timo Kreuzer, public domain per ntifs.template.h. RegistrationSdkR4 (including HeaderStrictR4 fixes), packaging and fixtures: Kundows contributors, 2026 (MIT). ReactOS FltMgr fltmgrint.h: GPL per ReactOS COPYING; integration with layer 074 and fltmgrint.h comment update by Kundows contributors, 2026-12-21",
+      "scope": "仅 NT 5.2 SP1 开发源码独立静审。项目头按 WS03 SP1、Vista 至 Win7、Win8 起选择 2.00、2.02、2.03；保留不透明 PKTRANSACTION 及 MSVC C++ 局部 C4200 修复。i386/AMD64 被动注册精确尺寸依次为 48/88、56/104、60/112 字节。标志限 0/1，拒绝活动操作，仅 2.00 可将仅 END 的操作表归空。2.02/2.03 要求操作表指针、三个名称回调、两或三个尾槽全空；Native FAT 关闭时上下文表须空，开启时沿用卷、实例、流、流句柄各至多一项的有界捕获及变长载荷清零",
+      "order": 75,
+      "file": "Layers/075-PassiveRegistration.diff",
+      "review_file": "Reviews/075-PassiveRegistration.md",
+      "bytes": 7767
+    },
+    {
+      "origin": "InstanceFirstOrder.patch",
+      "before_tree": "9c76a2987b352193120e2349a167b9f6406b5159",
+      "after_tree": "04a96fd4d9b205e8686b50def27a81dc17993dc8",
+      "sha256": "648b7b301fa58985edd671d5f6b191a145f487b03ece168caba2527669a2a10f",
+      "review": "InstanceFirstOrder.md",
+      "review_sha256": "339f6d1dcc288822790657cd5ee3531713eef40ab55b9956b1f0f89be6050913",
+      "credit": "Copyright (c) 2026 Kundows contributors, MIT (dll/win32/fltlib/management.c).",
+      "scope": "仅 NT 5.2 SP1 用户态开发源码独立静审。FilterInstanceFindFirst 类 0–2：有效过滤器名在打开或绑定失败时保留调用方字节计数；含反斜杠的名称失败时计数归零并保留管理器错误优先级。参数校验失败、卷查询及首条读取沿用原约定。Windows x64 实录仅覆盖一个不存在的过滤器名，未运行 076 候选",
+      "order": 76,
+      "file": "Layers/076-InstanceFirstOrder.diff",
+      "review_file": "Reviews/076-InstanceFirstOrder.md",
+      "bytes": 2242
+    },
+    {
+      "origin": "InstanceSdk.patch",
+      "before_tree": "04a96fd4d9b205e8686b50def27a81dc17993dc8",
+      "after_tree": "33c3025a2a8bb6dbd168860b5d2f926552d2e386",
+      "sha256": "d6108cf0d99397a1e04c613128c56b8507013f1f3c3adb935fdb4ba0a33ad15e",
+      "review": "InstanceSdk.md",
+      "review_sha256": "abb0aa076d073c2d1356faf731f8745fc9bd310a0fc8ce0ec9497741490e224c",
+      "credit": "InstanceSdkStrictR4 by Kundows contributors, 2026-12-15; integration 2026-12-21 (MIT for independent additions only). ReactOS DDK: Amine Khaldi; XDK iotypes.h response (075): Amine Khaldi and Timo Kreuzer. Public-domain and warranty notices retained. XDK winnt_old.h: Mark Jansen, ReactOS ee7f479c57623dffcf92507380a16d7b0a51dbb5 (Wine actctx 3.2-37c98396 sync); winnt.template.h public-domain notice does not relicense upstream material",
+      "scope": "仅 NT 5.2 SP1 开发源码及 SDK 声明独立静审。剔除 075 已纳入的两头，余三头正逆吻合。共用实例聚合标准结构在 WS03 SP1 不可见，Vista/7 为 36 字节，Win8 起为 40 字节，SupportedFeatures 偏移为 MiniFilter +36、LegacyFilter +24。生成的 winnt.h 仅对 MSVC C++ 局部抑制 Elements[] 所在结构的 C4200。旧 F2 不计作 077 实编，未实现实例信息类 3，未签运行时",
+      "order": 77,
+      "file": "Layers/077-InstanceSdk.diff",
+      "review_file": "Reviews/077-InstanceSdk.md",
+      "bytes": 2411
     }
   ]
 }

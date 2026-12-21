@@ -1,6 +1,6 @@
 # Filter Manager — NT 5.2 development
 
-**74 source layers.** `fltmgr.sys` and `fltlib.dll` target `NTDDI_WS03SP1`.
+**77 source layers.** `fltmgr.sys` and `fltlib.dll` target `NTDDI_WS03SP1`.
 `DLL_EXPORT_VERSION=0x600` sets the export level, not the target OS.
 
 **Layer 71 — `fltmc filters` (default).** `fltmgr.sys` and `fltmc.exe` **must come from the same build**.
@@ -20,6 +20,20 @@ Layer 70 tests and ISOs do not cover later layers. See the [layer reviews](Devel
 - **Layer 74.** `FltGetFilterFromName` and `FltGetVolumeInstanceFromName` compare names at or below
   `APC_LEVEL` using a resident uppercase map built at `PASSIVE_LEVEL`. Both reject odd `Length` or
   `MaximumLength`, `Length > MaximumLength` and a missing buffer with nonzero capacity.
+- **Layer 75.** FltMgr still targets `NTDDI_WS03SP1`. Client headers select `FLT_REGISTRATION`
+  2.00 for WS03 SP1, 2.02 for Vista through Windows 7 and 2.03 for Windows 8+. `FltRegisterFilter`
+  accepts only passive registrations of the exact size with flags 0 or 1. Only 2.00 permits an
+  END-only operation table. For 2.02/2.03, the operation table pointer, three name callbacks and
+  version-specific tail slots must be NULL. For these two versions (not 2.00), Native FAT OFF requires
+  a NULL context table; ON allows at most one entry each for volume, instance, stream and stream handle.
+- **Layer 76.** On open or bind failure, FltLib's `FilterInstanceFindFirst` (classes 0–2) preserves
+  the caller's byte count for valid filter names and zeroes it for names containing a backslash.
+  The manager's error still takes precedence. Native Windows API tests on x86 and x64 covered only
+  the same missing filter name (`0x801F0013`, count unchanged in all three classes).
+- **Layer 77.** For Windows 8+ targets, SDK headers add `SupportedFeatures` to both arms of
+  `INSTANCE_AGGREGATE_STANDARD_INFORMATION` at byte offsets +36 (minifilter) and +24 (legacy).
+  This is a header-only change. Runtime instance queries still support only classes 0–2,
+  not `InstanceAggregateStandardInformation`.
 
 **Layer 70 (source).** Both modes manage passive minifilters. Native **OFF** (default) publishes
 no volumes. **ON** adds instances and four context types on eligible, already mounted FastFAT volumes.
@@ -116,7 +130,7 @@ or in a separate layer 70 checkout. Never stack options.
 
 ## Source identity
 
-ReactOS tree **`1ded5d67ebde3f4add4d6be4155d0849d8d15a55`**.
+ReactOS tree **`33c3025a2a8bb6dbd168860b5d2f926552d2e386`**.
 Kundows S `bcfeceb2b8d2def8737bce9ffb3c7e93756b2589`, ReactOS pin `4fbbefd614b218afd3f0cbf09aa32998ea3ad7a6`.
 For i386/amd64 the [single Series](../../Series.tsv) selects 18 rows through 005 and
 [one aggregate from 010](010-NativeDevelopment.patch). Never apply the archived diffs separately.
@@ -125,8 +139,8 @@ The [source ledger](Development/layers.json) records layer order, hashes and tre
 | Input | SHA-256 |
 | --- | --- |
 | Series | `c251607c93de00606a1771d4957b011525743f4302c40de21fa28b59bb5182ba` |
-| Aggregate | `b2b4432037b745dc78828b4364304fe6bb509c6be55b284eab42e487e94bd524` |
-| Layer lock | `b062d3d9020c0aaa668c6b8913f679e8970ca9e180141c6588322f80db276d7a` |
+| Aggregate | `7e52ff190ea97ebfeb12e1a0710f66cf31db22c98151b7587c375307578ae7b3` |
+| Layer lock | `072f74f0cc9b8045e36e183aeac08522060b97fbac76aa9286930951979539ad` |
 
 [Scope, attribution, verification and updates](Development/STATUS.md) ·
 [Kundows MIT](Development/licenses/Kundows-MIT.txt) · [ReactOS COPYING](Development/licenses/ReactOS-COPYING).

@@ -1,0 +1,178 @@
+diff --git a/drivers/filters/fltmgr/Filter.c b/drivers/filters/fltmgr/Filter.c
+index d09a9d0ce005a2125ec335bd4abda497bfb4775e..b6908cf1c656f90f2e6dc6dda83720ca43ac4136 100644
+--- a/drivers/filters/fltmgr/Filter.c
++++ b/drivers/filters/fltmgr/Filter.c
+@@ -5,6 +5,7 @@
+ * PURPOSE:         Handles registration of mini filters
+ * PROGRAMMERS:     Ged Murphy (gedmurphy@reactos.org)
+ * MODIFIED:        2026-12-15, Kundows contributors: passive 2.03 context registration
++* MODIFIED:        2026-12-15, Kundows contributors: passive Vista 2.02 registration
+ * MODIFIED:        2026-12-21, Kundows contributors: resident filter and instance name comparison
+ */
+ 
+@@ -25,9 +26,8 @@ ERESOURCE FilterListLock;
+ static FLTP_FRAME FrameZero;
+ static LONG RegistrationReady;
+ 
+-/* Public 2.03 appends three native-width callback slots to the 2.00
+- * prefix. The WS03 SP1 header does not expose these fields. No address
+- * from this tail is stored or called by this implementation. */
++/* Vista 2.02 appends two native-width callbacks to the WS03 SP1 prefix.
++ * Only 2.03 has the section slot. No tail address is retained or called. */
+ typedef struct _FLTP_REGISTRATION_0203_TAIL
+ {
+     ULONG_PTR TransactionNotificationCallback;
+@@ -35,11 +35,14 @@ typedef struct _FLTP_REGISTRATION_0203_TAIL
+     ULONG_PTR SectionNotificationCallback;
+ } FLTP_REGISTRATION_0203_TAIL;
+ 
++#define FLTP_0202_TAIL_SIZE FIELD_OFFSET(FLTP_REGISTRATION_0203_TAIL, SectionNotificationCallback)
++
+ C_ASSERT(FLT_REGISTRATION_VERSION == FLT_REGISTRATION_VERSION_0200);
+ C_ASSERT(FLT_MAJOR_VERSION == FLT_REGISTRATION_VERSION_0200);
+ C_ASSERT(sizeof(FLT_REGISTRATION) == 8 + 10 * sizeof(PVOID));
+ C_ASSERT(FIELD_OFFSET(FLT_REGISTRATION, NormalizeContextCleanupCallback) + sizeof(PVOID) ==
+          sizeof(FLT_REGISTRATION));
++C_ASSERT(FLTP_0202_TAIL_SIZE == 2 * sizeof(PVOID));
+ C_ASSERT(sizeof(FLTP_REGISTRATION_0203_TAIL) == 3 * sizeof(PVOID));
+ 
+ typedef struct _FLTP_REGISTRATION_CAPTURE
+@@ -81,6 +84,10 @@ FltpCaptureRegistration(_In_ const FLT_REGISTRATION *Input,
+                 return STATUS_NOT_SUPPORTED;
+             break;
+ #if defined(_AMD64_) || defined(_X86_)
++        case FLT_REGISTRATION_VERSION_0202:
++            if (Size != sizeof(FLT_REGISTRATION) + FLTP_0202_TAIL_SIZE)
++                return STATUS_NOT_SUPPORTED;
++            break;
+         case FLT_REGISTRATION_VERSION_0203:
+             if (Size != sizeof(FLT_REGISTRATION) + sizeof(Tail))
+                 return STATUS_NOT_SUPPORTED;
+@@ -104,7 +111,7 @@ FltpCaptureRegistration(_In_ const FLT_REGISTRATION *Input,
+     Capture->Contexts.Count = 0;
+     Capture->Contexts.Types = 0;
+ #endif
+-    if (Version == FLT_REGISTRATION_VERSION_0203)
++    if (Version == FLT_REGISTRATION_VERSION_0202 || Version == FLT_REGISTRATION_VERSION_0203)
+     {
+         /* Reject even END-only operation tables before reading any rows. */
+         if (Operations || GenerateName || NormalizeName || NormalizeCleanup)
+@@ -112,7 +119,13 @@ FltpCaptureRegistration(_In_ const FLT_REGISTRATION *Input,
+ #ifndef FLTMGR_NATIVE_FAT_VOLUME
+         if (Context) return STATUS_NOT_SUPPORTED;
+ #endif
+-        RtlCopyMemory(&Tail, Bytes + sizeof(FLT_REGISTRATION), sizeof(Tail));
++        if (Version == FLT_REGISTRATION_VERSION_0202)
++        {
++            RtlCopyMemory(&Tail, Bytes + sizeof(FLT_REGISTRATION), FLTP_0202_TAIL_SIZE);
++            Tail.SectionNotificationCallback = 0;
++        }
++        else
++            RtlCopyMemory(&Tail, Bytes + sizeof(FLT_REGISTRATION), sizeof(Tail));
+         if (Tail.TransactionNotificationCallback ||
+             Tail.NormalizeNameComponentExCallback ||
+             Tail.SectionNotificationCallback)
+@@ -120,6 +133,7 @@ FltpCaptureRegistration(_In_ const FLT_REGISTRATION *Input,
+ #ifdef FLTMGR_NATIVE_FAT_VOLUME
+         if (Context)
+         {
++            /* Both versions use the same bounded rows and 2.03 allocation policy. */
+             NTSTATUS Status = FltpCaptureDiskContexts(Context, &Capture->Contexts);
+             if (!NT_SUCCESS(Status)) return Status;
+             Context = Capture->Contexts.Count ? Capture->Contexts.Rows : NULL;
+diff --git a/drivers/filters/fltmgr/fltmgrint.h b/drivers/filters/fltmgr/fltmgrint.h
+index 6ecb7d9645ccfb27c660d1b0d7c5eb0534375453..dda11676b9d126f12b843f9b9ead3d3491d0c804 100644
+--- a/drivers/filters/fltmgr/fltmgrint.h
++++ b/drivers/filters/fltmgr/fltmgrint.h
+@@ -113,7 +113,7 @@ typedef struct _FLT_FILTER   // size = 0x120
+     UNICODE_STRING DefaultAltitude;
+     FLT_FILTER_FLAGS Flags;
+ #ifdef FLTMGR_NATIVE_FAT_VOLUME
+-    /* Nonzero only for an immutable, prevalidated passive 2.03 table. */
++    /* Nonzero only for an immutable, prevalidated passive 2.02/2.03 table. */
+     USHORT ContextCount203;
+     FLT_CONTEXT_TYPE ContextTypes203;
+ #endif
+diff --git a/sdk/include/ddk/fltkernel.h b/sdk/include/ddk/fltkernel.h
+index 8bc797fcf15a426047fd055c587bc1a6a47e117f..6b42608bdd96aba7ec34ca4a311e0b2c606cf65b 100644
+--- a/sdk/include/ddk/fltkernel.h
++++ b/sdk/include/ddk/fltkernel.h
+@@ -38,6 +38,7 @@ extern "C" {
+ 
+ #define FLT_MGR_LONGHORN (NTDDI_VERSION >= NTDDI_VISTA)
+ #define FLT_MGR_WIN7 (NTDDI_VERSION >= NTDDI_WIN7)
++#define FLT_MGR_WIN8 (NTDDI_VERSION >= NTDDI_WIN8)
+ 
+ #include <ntifs.h>
+ #include <fltuserstructures.h>
+@@ -88,9 +89,7 @@ typedef struct _FLT_PORT *PFLT_PORT;
+ 
+ typedef PVOID PFLT_CONTEXT;
+ 
+-#if !FLT_MGR_LONGHORN
+ typedef struct _KTRANSACTION *PKTRANSACTION;
+-#endif
+ 
+ #if !defined(_AMD64_) && !defined(_IA64_) && !defined(_ARM_)
+ #include "pshpack4.h"
+@@ -709,12 +708,22 @@ typedef NTSTATUS
+     _In_ ULONG NotificationMask);
+ #endif /* FLT_MGR_LONGHORN */
+ 
++#if FLT_MGR_WIN8
++typedef NTSTATUS
++(FLTAPI *PFLT_SECTION_CONFLICT_NOTIFICATION_CALLBACK)(
++    _In_ PFLT_INSTANCE Instance,
++    _In_ PFLT_CONTEXT SectionContext,
++    _In_ PFLT_CALLBACK_DATA Data);
++#endif /* FLT_MGR_WIN8 */
++
+ #define FLT_REGISTRATION_VERSION_0200  0x0200
+ #define FLT_REGISTRATION_VERSION_0201  0x0201
+ #define FLT_REGISTRATION_VERSION_0202  0x0202
+ #define FLT_REGISTRATION_VERSION_0203  0x0203
+ 
+-#if FLT_MGR_LONGHORN
++#if FLT_MGR_WIN8
++#define FLT_REGISTRATION_VERSION FLT_REGISTRATION_VERSION_0203
++#elif FLT_MGR_LONGHORN
+ #define FLT_REGISTRATION_VERSION FLT_REGISTRATION_VERSION_0202
+ #else
+ #define FLT_REGISTRATION_VERSION FLT_REGISTRATION_VERSION_0200
+@@ -743,6 +752,9 @@ typedef struct _FLT_REGISTRATION {
+   PFLT_TRANSACTION_NOTIFICATION_CALLBACK TransactionNotificationCallback;
+   PFLT_NORMALIZE_NAME_COMPONENT_EX NormalizeNameComponentExCallback;
+ #endif /* FLT_MGR_LONGHORN */
++#if FLT_MGR_WIN8
++  PFLT_SECTION_CONFLICT_NOTIFICATION_CALLBACK SectionNotificationCallback;
++#endif /* FLT_MGR_WIN8 */
+ } FLT_REGISTRATION, *PFLT_REGISTRATION;
+ 
+ typedef VOID
+diff --git a/sdk/include/xdk/iotypes.h b/sdk/include/xdk/iotypes.h
+index 585e9bdfd75a8e94be1d7d74355eb1781b0800d8..bd02840063f729839eb4578b5774c88856f2463c 100644
+--- a/sdk/include/xdk/iotypes.h
++++ b/sdk/include/xdk/iotypes.h
+@@ -7047,6 +7047,11 @@ typedef struct _STORAGE_QUERY_DEPENDENT_VOLUME_LEV2_ENTRY {
+   ULONG DependentDeviceNameSize;
+ } STORAGE_QUERY_DEPENDENT_VOLUME_LEV2_ENTRY, *PSTORAGE_QUERY_DEPENDENT_VOLUME_LEV2_ENTRY;
+ 
++#if defined(_MSC_VER) && (_MSC_VER >= 1200) && defined(__cplusplus)
++#pragma warning(push)
++#pragma warning(disable:4200)
++#endif
++
+ typedef struct _STORAGE_QUERY_DEPENDENT_VOLUME_RESPONSE {
+   ULONG ResponseLevel;
+   ULONG NumberEntries;
+@@ -7056,6 +7061,10 @@ typedef struct _STORAGE_QUERY_DEPENDENT_VOLUME_RESPONSE {
+   } DUMMYUNIONNAME;
+ } STORAGE_QUERY_DEPENDENT_VOLUME_RESPONSE, *PSTORAGE_QUERY_DEPENDENT_VOLUME_RESPONSE;
+ 
++#if defined(_MSC_VER) && (_MSC_VER >= 1200) && defined(__cplusplus)
++#pragma warning(pop)
++#endif
++
+ #endif /* (_WIN32_WINNT >= 0x0601) */
+ 
+ typedef struct _FILESYSTEM_STATISTICS {

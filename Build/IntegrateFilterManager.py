@@ -429,6 +429,9 @@ def query_layer(rows):
         ("LegacyGroupAltitude.patch", "9db3ff9a9d61e1e9bc623805fd5bd31c485d1976"),
         ("FltmcFilterErrors.patch", "d7edad5bf2ca3978d95028102574256fc1ea5306"),
         ("ResidentNameComparison.patch", "1ded5d67ebde3f4add4d6be4155d0849d8d15a55"),
+        ("PassiveRegistration.patch", "9c76a2987b352193120e2349a167b9f6406b5159"),
+        ("InstanceFirstOrder.patch", "04a96fd4d9b205e8686b50def27a81dc17993dc8"),
+        ("InstanceSdk.patch", "33c3025a2a8bb6dbd168860b5d2f926552d2e386"),
     )
     layer, before = 70, "a625574ba4f6af25b437f12b0eedde3b9d7286fa"
     for row, (origin, after) in zip(rows[70:], series):
@@ -485,6 +488,26 @@ Layer 70 tests and ISOs do not cover later layers. See the [layer reviews](Devel
             query += """- **Layer 74.** `FltGetFilterFromName` and `FltGetVolumeInstanceFromName` compare names at or below
   `APC_LEVEL` using a resident uppercase map built at `PASSIVE_LEVEL`. Both reject odd `Length` or
   `MaximumLength`, `Length > MaximumLength` and a missing buffer with nonzero capacity.
+"""
+        if layer >= 75:
+            query += """- **Layer 75.** FltMgr still targets `NTDDI_WS03SP1`. Client headers select `FLT_REGISTRATION`
+  2.00 for WS03 SP1, 2.02 for Vista through Windows 7 and 2.03 for Windows 8+. `FltRegisterFilter`
+  accepts only passive registrations of the exact size with flags 0 or 1. Only 2.00 permits an
+  END-only operation table. For 2.02/2.03, the operation table pointer, three name callbacks and
+  version-specific tail slots must be NULL. For these two versions (not 2.00), Native FAT OFF requires
+  a NULL context table; ON allows at most one entry each for volume, instance, stream and stream handle.
+"""
+        if layer >= 76:
+            query += """- **Layer 76.** On open or bind failure, FltLib's `FilterInstanceFindFirst` (classes 0–2) preserves
+  the caller's byte count for valid filter names and zeroes it for names containing a backslash.
+  The manager's error still takes precedence. Native Windows API tests on x86 and x64 covered only
+  the same missing filter name (`0x801F0013`, count unchanged in all three classes).
+"""
+        if layer >= 77:
+            query += """- **Layer 77.** For Windows 8+ targets, SDK headers add `SupportedFeatures` to both arms of
+  `INSTANCE_AGGREGATE_STANDARD_INFORMATION` at byte offsets +36 (minifilter) and +24 (legacy).
+  This is a header-only change. Runtime instance queries still support only classes 0–2,
+  not `InstanceAggregateStandardInformation`.
 """
         option = """
 Use the retained `Development/Options/` only at commit `0b25b85248cc54431ac0466afb6404ee942bad89`
