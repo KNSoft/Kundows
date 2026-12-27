@@ -1,0 +1,76 @@
+diff --git a/drivers/filters/fltmgr/Lib.c b/drivers/filters/fltmgr/Lib.c
+index bc7891308daa59ab6fed95e257d21c433889709d..42b205d37763ce9d2c792ca7482e60c10b327bf6 100644
+--- a/drivers/filters/fltmgr/Lib.c
++++ b/drivers/filters/fltmgr/Lib.c
+@@ -8,6 +8,7 @@
+ * MODIFIED:        2026-12-22, Kundows contributors: parse existing file name information
+ * MODIFIED:        2026-12-22, Kundows contributors: FltParseFileName: retained the final component buffer for empty names
+ * MODIFIED:        2026-12-22, Kundows contributors: delegate caller-owned file lock setup and teardown to FsRtl
++* MODIFIED:        2026-12-22, Kundows contributors: delegate oplock setup, teardown and queries to FsRtl
+ */
+ 
+ /* INCLUDES ******************************************************************/
+@@ -170,6 +171,49 @@ FltUninitializeFileLock(
+     FsRtlUninitializeFileLock(FileLock);
+ }
+ 
++_IRQL_requires_max_(APC_LEVEL)
++VOID
++FLTAPI
++FltInitializeOplock(
++    _Out_ POPLOCK Oplock)
++{
++    PAGED_CODE();
++    /* The caller must zero the slot; FsRtl may leave it untouched. */
++    FsRtlInitializeOplock(Oplock);
++}
++
++_IRQL_requires_max_(APC_LEVEL)
++VOID
++FLTAPI
++FltUninitializeOplock(
++    _In_ POPLOCK Oplock)
++{
++    PAGED_CODE();
++    KeEnterCriticalRegion();
++    FsRtlUninitializeOplock(Oplock);
++    KeLeaveCriticalRegion();
++}
++
++_IRQL_requires_max_(APC_LEVEL)
++BOOLEAN
++FLTAPI
++FltCurrentBatchOplock(
++    _In_ POPLOCK Oplock)
++{
++    PAGED_CODE();
++    return FsRtlCurrentBatchOplock(Oplock);
++}
++
++_IRQL_requires_max_(APC_LEVEL)
++BOOLEAN
++FLTAPI
++FltOplockIsFastIoPossible(
++    _In_ POPLOCK Oplock)
++{
++    PAGED_CODE();
++    return FsRtlOplockIsFastIoPossible(Oplock);
++}
++
+ VOID
+ FltpFreeUnicodeString(_In_ PUNICODE_STRING String)
+ {
+diff --git a/drivers/filters/fltmgr/fltmgr.spec b/drivers/filters/fltmgr/fltmgr.spec
+index 84ead8c720932afcd646bfeae8a760d9af952d73..15d5b4fc86365b02075b7067732f5708035ea56f 100644
+--- a/drivers/filters/fltmgr/fltmgr.spec
++++ b/drivers/filters/fltmgr/fltmgr.spec
+@@ -145,3 +145,9 @@
+ # 2026-12-22 Kundows contributors: export the caller-owned file lock pair.
+ 203 stdcall FltInitializeFileLock(ptr)
+ 204 stdcall FltUninitializeFileLock(ptr)
++
++# 2026-12-22 Kundows contributors: export oplock setup, teardown and queries.
++205 stdcall FltInitializeOplock(ptr)
++206 stdcall FltUninitializeOplock(ptr)
++207 stdcall FltCurrentBatchOplock(ptr)
++208 stdcall FltOplockIsFastIoPossible(ptr)

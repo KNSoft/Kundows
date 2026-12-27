@@ -1,6 +1,6 @@
-Kundows Filter Manager development: original layers 19-96 (from 010).
+Kundows Filter Manager development: original layers 19-102 (from 010).
 Before: 337c3ec5e0cd84ebd1a6f1e437c6ecb4ba5aebed
-After: 73b78575bfbde63a2fc2c5025f3d4bc768230992
+After: 25d28e86889c35445bc0ffa7825ca71fd9e6a9f7
 Source, credits and licenses: README.md and Development/; use only via Series.tsv.
 
 diff --git a/CMakeLists.txt b/CMakeLists.txt
@@ -2288,10 +2288,10 @@ index a7eb3f81ece4fb698d4eae49d2c7fd87852c2545..209bc379524929a12fa68a6a46ab4200
  @ stdcall FilterGetMessage(ptr ptr long ptr)
 diff --git a/dll/win32/fltlib/management.c b/dll/win32/fltlib/management.c
 new file mode 100644
-index 0000000000000000000000000000000000000000..a70e3e293ac83af8c0227d30a66beef3ac82d3ee
+index 0000000000000000000000000000000000000000..13eb5d802d5c5ba248e334d53f45874c1c469493
 --- /dev/null
 +++ b/dll/win32/fltlib/management.c
-@@ -0,0 +1,530 @@
+@@ -0,0 +1,581 @@
 +/*
 + * Copyright (c) 2026 Kundows contributors
 + * SPDX-License-Identifier: MIT
@@ -2720,20 +2720,58 @@ index 0000000000000000000000000000000000000000..a70e3e293ac83af8c0227d30a66beef3
 +    return CloseHandle(Instance) ? S_OK : HRESULT_FROM_WIN32(GetLastError());
 +}
 +
++/* Modified 2026-12-22 by Kundows contributors: instance search access and I/O modes. */
 +static HRESULT
-+FilterpInstanceFindFirst(BOOL Volume, LPCWSTR Name, INSTANCE_INFORMATION_CLASS Class,
-+                        LPVOID Buffer, DWORD Size, LPDWORD Bytes, LPHANDLE Find)
++FilterpOpenInstanceManager(BOOL Volume, PHANDLE File)
++{
++    UNICODE_STRING Name = RTL_CONSTANT_STRING(L"\\FileSystem\\Filters\\FltMgr");
++    OBJECT_ATTRIBUTES Attributes;
++    IO_STATUS_BLOCK IoStatus;
++    NTSTATUS Status;
++
++    /* Match CreateFileW on the fixed manager path. Only the filter parent
++     * uses FILE_FLAG_OVERLAPPED; both parents require read/write access. */
++    InitializeObjectAttributes(&Attributes, &Name, OBJ_CASE_INSENSITIVE, NULL, NULL);
++    Status = NtCreateFile(File, GENERIC_READ | GENERIC_WRITE | SYNCHRONIZE | FILE_READ_ATTRIBUTES,
++                          &Attributes, &IoStatus, NULL, FILE_ATTRIBUTE_NORMAL,
++                          FILE_SHARE_READ | FILE_SHARE_WRITE, FILE_OPEN,
++                          FILE_NON_DIRECTORY_FILE | (Volume ? FILE_SYNCHRONOUS_IO_NONALERT : 0),
++                          NULL, 0);
++    return NT_SUCCESS(Status) ? S_OK : NtStatusToHResult(Status);
++}
++
++static HRESULT
++FilterVolumeCreate(LPCWSTR Name, SIZE_T Chars, PHANDLE Result)
 +{
 +    struct
 +    {
 +        FLT_CTL_OPEN Open;
 +        FLT_CTL_NAME Data;
-+        WCHAR Name[FILTER_NAME_MAX_CHARS];
++        WCHAR Name[FLT_CTL_VOLUME_NAME_MAX_CHARS];
 +    } Bind;
-+    const SIZE_T Max = Volume ? FLT_CTL_VOLUME_NAME_MAX_CHARS : FILTER_NAME_MAX_CHARS;
-+    BOOL FilterPath = FALSE;
-+    SIZE_T Chars;
 +    DWORD BindSize, Transferred;
++    HANDLE File;
++    HRESULT hr;
++
++    BindSize = FilterpPackNamedOpen(&Bind.Open, FLT_CTL_NAMED_VOLUME, Name, Chars);
++    hr = FilterpOpenInstanceManager(TRUE, &File);
++    if (FAILED(hr))
++        return hr;
++
++    hr = FilterpDeviceIoControl(File, IOCTL_FILTER_CREATE, &Bind.Open, BindSize, NULL, 0, &Transferred);
++    if (FAILED(hr))
++        CloseHandle(File);
++    else
++        *Result = File;
++    return hr;
++}
++
++static HRESULT
++FilterpInstanceFindFirst(BOOL Volume, LPCWSTR Name, INSTANCE_INFORMATION_CLASS Class,
++                        LPVOID Buffer, DWORD Size, LPDWORD Bytes, LPHANDLE Find)
++{
++    const SIZE_T Max = Volume ? FLT_CTL_VOLUME_NAME_MAX_CHARS : FILTER_NAME_MAX_CHARS;
++    SIZE_T Chars;
 +    HANDLE File;
 +    HRESULT hr;
 +
@@ -2750,13 +2788,28 @@ index 0000000000000000000000000000000000000000..a70e3e293ac83af8c0227d30a66beef3
 +    if (Chars > Max)
 +        return Volume ? HRESULT_FROM_WIN32(ERROR_NOT_SUPPORTED) : E_INVALIDARG;
 +
-+    BindSize = FilterpPackNamedOpen(&Bind.Open, Volume ? FLT_CTL_NAMED_VOLUME : FLT_CTL_NAMED_FILTER,
-+                                    Name, Chars);
-+    /* Even a filter search uses the fixed, synchronous, read-only manager. */
-+    hr = FilterpOpenFixedManager(FILE_READ_DATA, &File);
-+    if (!Volume)
++    /* OPEN owns its count. Only FIND writes the caller's count for a valid
++     * name: a missing filter fails OPEN, a missing volume fails FIND. */
++    if (Volume)
 +    {
++        hr = FilterVolumeCreate(Name, Chars, &File);
++        if (FAILED(hr))
++            return hr;
++    }
++    else
++    {
++        struct
++        {
++            FLT_CTL_OPEN Open;
++            FLT_CTL_NAME Data;
++            WCHAR Name[FILTER_NAME_MAX_CHARS];
++        } Bind;
++        BOOL FilterPath = FALSE;
++        DWORD BindSize, Transferred;
 +        SIZE_T i;
++
++        BindSize = FilterpPackNamedOpen(&Bind.Open, FLT_CTL_NAMED_FILTER, Name, Chars);
++        hr = FilterpOpenInstanceManager(FALSE, &File);
 +        for (i = 0; i < Chars; ++i)
 +        {
 +            if (Bind.Name[i] == L'\\')
@@ -2766,16 +2819,14 @@ index 0000000000000000000000000000000000000000..a70e3e293ac83af8c0227d30a66beef3
 +                break;
 +            }
 +        }
-+    }
-+    if (FAILED(hr))
-+        return hr;
++        if (FAILED(hr))
++            return hr;
 +
-+    /* OPEN owns its count. Only FIND writes the caller's count for a valid
-+     * name: a missing filter fails OPEN, a missing volume fails FIND. */
-+    hr = FilterpDeviceIoControl(File, IOCTL_FILTER_CREATE, &Bind.Open, BindSize, NULL, 0, &Transferred);
-+    /* Keep earlier manager errors ahead of the filter path error. */
-+    if (FilterPath && (SUCCEEDED(hr) || hr == ERROR_FLT_FILTER_NOT_FOUND))
-+        hr = E_INVALIDARG;
++        hr = FilterpDeviceIoControl(File, IOCTL_FILTER_CREATE, &Bind.Open, BindSize, NULL, 0, &Transferred);
++        /* Keep earlier manager errors ahead of the filter path error. */
++        if (FilterPath && (SUCCEEDED(hr) || hr == ERROR_FLT_FILTER_NOT_FOUND))
++            hr = E_INVALIDARG;
++    }
 +    if (SUCCEEDED(hr))
 +        hr = FilterpReadInstance(File, IOCTL_FILTER_FIND_FIRST, Class, Buffer, Size, Bytes);
 +    if (FAILED(hr))
@@ -3847,16 +3898,17 @@ index 0000000000000000000000000000000000000000..6608d5e1b25825fbb70b1575cbce8e2c
 +    return Status;
 +}
 diff --git a/drivers/filters/fltmgr/CMakeLists.txt b/drivers/filters/fltmgr/CMakeLists.txt
-index 3a07ff28215e3f29c9439010025efe1b8558b4b7..f94a55cfaea53ef8e271af5038ecbfbd407fb771 100644
+index 3a07ff28215e3f29c9439010025efe1b8558b4b7..cf306a0be9354e7053abf913648fa63869f8aadf 100644
 --- a/drivers/filters/fltmgr/CMakeLists.txt
 +++ b/drivers/filters/fltmgr/CMakeLists.txt
-@@ -1,3 +1,5 @@
+@@ -1,3 +1,6 @@
 +# 2026-12-16 Kundows contributors: Added the FltGetRoutineAddress build rule.
 +# 2026-12-21 Kundows contributors: Skip the PCH for the generated unit (__RELFILE__ differs).
++# 2026-12-22 Kundows contributors: Build generic work items in both configurations.
  
  include_directories(
      ${REACTOS_SOURCE_DIR}/sdk/include/reactos/drivers/fltmgr
-@@ -6,20 +8,41 @@ include_directories(
+@@ -6,20 +9,42 @@ include_directories(
  spec2def(fltmgr.sys fltmgr.spec ADD_IMPORTLIB)
  
  list(APPEND SOURCE
@@ -3865,6 +3917,7 @@ index 3a07ff28215e3f29c9439010025efe1b8558b4b7..f94a55cfaea53ef8e271af5038ecbfbd
 +    CreateOwner.c
      Dispatch.c
      Filter.c
++    GenericWorkItem.c
 +    InstanceContext.c
      Interface.c
      Lib.c
@@ -3898,7 +3951,7 @@ index 3a07ff28215e3f29c9439010025efe1b8558b4b7..f94a55cfaea53ef8e271af5038ecbfbd
      fltmgr.rc
      ${CMAKE_CURRENT_BINARY_DIR}/fltmgr.def)
  
-@@ -27,5 +50,9 @@ set_module_type(fltmgr kernelmodedriver)
+@@ -27,5 +52,9 @@ set_module_type(fltmgr kernelmodedriver)
  target_link_libraries(fltmgr ${PSEH_LIB})
  add_importlibs(fltmgr ntoskrnl hal)
  target_compile_definitions(fltmgr PRIVATE NTDDI_VERSION=NTDDI_WS03SP1)
@@ -4865,13 +4918,14 @@ index 0000000000000000000000000000000000000000..bcf6db367e5c09860f7877a17d5d2472
 +FltpDispatchOwnedCreate(PDEVICE_OBJECT Frame, PIRP Irp, PNTSTATUS Result);
 diff --git a/drivers/filters/fltmgr/DiskLifecycle.c b/drivers/filters/fltmgr/DiskLifecycle.c
 new file mode 100644
-index 0000000000000000000000000000000000000000..bd89ea933f4cebbca989581568193b3614f1f480
+index 0000000000000000000000000000000000000000..d30e1f22cea6fc15eee1ca839081c479b5490a40
 --- /dev/null
 +++ b/drivers/filters/fltmgr/DiskLifecycle.c
-@@ -0,0 +1,1715 @@
+@@ -0,0 +1,1730 @@
 +/*
 + * One-frame FAT disk instance lifecycle (single configured definition).
 + * Modified 2026-12-21 by Kundows contributors: use resident instance name comparison at APC_LEVEL.
++ * Modified 2026-12-22 by Kundows contributors: drain generic work at owner release.
 + * Copyright (c) 2026 Kundows contributors
 + * SPDX-License-Identifier: MIT
 + *
@@ -5010,6 +5064,19 @@ index 0000000000000000000000000000000000000000..bd89ea933f4cebbca989581568193b36
 +    }
 +}
 +
++/* Only the failed setup or completed teardown owner waits, outside the
++ * list locks and still holding the instance and both parents. The last
++ * storage reference can be returned later, even at DISPATCH_LEVEL. */
++_IRQL_requires_(PASSIVE_LEVEL)
++static VOID
++ReleaseInstanceOwner(PFLT_INSTANCE I)
++{
++    ExWaitForRundownProtectionRelease(&I->GenericWorkItems);
++    /* Replace the wait block with EX_RUNDOWN_ACTIVE; never reopen admission. */
++    ExRundownCompleted(&I->GenericWorkItems);
++    FltpReleaseDiskInstance(I);
++}
++
 +static NTSTATUS
 +NotifySetup(PFLT_INSTANCE I, FLT_INSTANCE_SETUP_FLAGS Flags)
 +{
@@ -5085,7 +5152,7 @@ index 0000000000000000000000000000000000000000..bd89ea933f4cebbca989581568193b36
 +    LockLifecycle();
 +    RemoveDiskSlot(I);
 +    UnlockLifecycle();
-+    FltpReleaseDiskInstance(I);
++    ReleaseInstanceOwner(I);
 +}
 +
 +static VOID
@@ -5326,6 +5393,7 @@ index 0000000000000000000000000000000000000000..bd89ea933f4cebbca989581568193b36
 +                I->Base.Flags = FLT_OBFL_TYPE_INSTANCE;
 +                I->Base.PointerCount = 1;
 +                ExInitializeRundownProtection(&I->Base.RundownRef);
++                ExInitializeRundownProtection(&I->GenericWorkItems);
 +                ExInitializeRundownProtection(&I->CreateCalls);
 +                ExInitializeRundownProtection(&I->CreateOwners);
 +                KeInitializeEvent(&I->CreateStartDone, NotificationEvent, FALSE);
@@ -5408,7 +5476,7 @@ index 0000000000000000000000000000000000000000..bd89ea933f4cebbca989581568193b36
 +        RemoveDiskSlot(I);
 +    UnlockLifecycle();
 +    if (Reason) FinishTeardown(I, Reason);
-+    else FltpReleaseDiskInstance(I);
++    else ReleaseInstanceOwner(I);
 +    return Status;
 +}
 +
@@ -7469,10 +7537,10 @@ index b69bbe44b6817964816cc72bde5eeaac34d95d0d..b195144d18db6da5e4a1a30eb1306556
      Name.MaximumLength = FilterName->Length;
      Name.Buffer = (PWCH)((PCHAR)FilterName + FIELD_OFFSET(FILTER_NAME, FilterName[0]));
 diff --git a/drivers/filters/fltmgr/Filter.c b/drivers/filters/fltmgr/Filter.c
-index d71f3f6b211ffc1177e0d67ae8a4ed7fdbca7b14..743fece489ef732c752334e353d516bc118aa74a 100644
+index d71f3f6b211ffc1177e0d67ae8a4ed7fdbca7b14..b90e19d9a358f659eddd584bbecbdff443a696e0 100644
 --- a/drivers/filters/fltmgr/Filter.c
 +++ b/drivers/filters/fltmgr/Filter.c
-@@ -4,6 +4,10 @@
+@@ -4,6 +4,11 @@
  * FILE:            drivers/filters/fltmgr/Filter.c
  * PURPOSE:         Handles registration of mini filters
  * PROGRAMMERS:     Ged Murphy (gedmurphy@reactos.org)
@@ -7480,10 +7548,11 @@ index d71f3f6b211ffc1177e0d67ae8a4ed7fdbca7b14..743fece489ef732c752334e353d516bc
 +* MODIFIED:        2026-12-15, Kundows contributors: passive Vista 2.02 registration
 +* MODIFIED:        2026-12-21, Kundows contributors: resident filter and instance name comparison
 +* MODIFIED:        2026-12-21, Kundows contributors: passive 2.02/2.03 END-only registration
++* MODIFIED:        2026-12-22, Kundows contributors: start and unwind delayed generic workers
  */
  
  /* INCLUDES ******************************************************************/
-@@ -18,93 +22,289 @@
+@@ -18,93 +23,289 @@
  
  /* DATA *********************************************************************/
  
@@ -7836,7 +7905,7 @@ index d71f3f6b211ffc1177e0d67ae8a4ed7fdbca7b14..743fece489ef732c752334e353d516bc
  }
  
  NTSTATUS
-@@ -113,22 +313,22 @@ FltRegisterFilter(_In_ PDRIVER_OBJECT DriverObject,
+@@ -113,22 +314,22 @@ FltRegisterFilter(_In_ PDRIVER_OBJECT DriverObject,
                    _In_ const FLT_REGISTRATION *Registration,
                    _Out_ PFLT_FILTER *RetFilter)
  {
@@ -7868,7 +7937,7 @@ index d71f3f6b211ffc1177e0d67ae8a4ed7fdbca7b14..743fece489ef732c752334e353d516bc
  
      /* Make sure our namespace callbacks are valid */
      if ((!Registration->GenerateFileNameCallback && Registration->NormalizeNameComponentCallback) ||
-@@ -137,25 +337,8 @@ FltRegisterFilter(_In_ PDRIVER_OBJECT DriverObject,
+@@ -137,25 +338,8 @@ FltRegisterFilter(_In_ PDRIVER_OBJECT DriverObject,
          return STATUS_INVALID_PARAMETER;
      }
  
@@ -7895,7 +7964,7 @@ index d71f3f6b211ffc1177e0d67ae8a4ed7fdbca7b14..743fece489ef732c752334e353d516bc
  
      /* Allocate a buffer to hold our filter data */
      Filter = ExAllocatePoolWithTag(NonPagedPool,
-@@ -167,14 +350,14 @@ FltRegisterFilter(_In_ PDRIVER_OBJECT DriverObject,
+@@ -167,14 +351,14 @@ FltRegisterFilter(_In_ PDRIVER_OBJECT DriverObject,
      /* Find the end of the fixed struct */
      Ptr = (PCHAR)(Filter + 1);
  
@@ -7912,7 +7981,7 @@ index d71f3f6b211ffc1177e0d67ae8a4ed7fdbca7b14..743fece489ef732c752334e353d516bc
  
      /* Set the callback addresses */
      Filter->FilterUnload = Registration->FilterUnloadCallback;
-@@ -187,9 +370,16 @@ FltRegisterFilter(_In_ PDRIVER_OBJECT DriverObject,
+@@ -187,9 +371,16 @@ FltRegisterFilter(_In_ PDRIVER_OBJECT DriverObject,
      Filter->NormalizeContextCleanup = Registration->NormalizeContextCleanupCallback;
  
      /* Initialize the instance list */
@@ -7930,7 +7999,7 @@ index d71f3f6b211ffc1177e0d67ae8a4ed7fdbca7b14..743fece489ef732c752334e353d516bc
  
      ExInitializeFastMutex(&Filter->ActiveOpens.mLock);
      InitializeListHead(&Filter->ActiveOpens.mList);
-@@ -207,106 +397,88 @@ FltRegisterFilter(_In_ PDRIVER_OBJECT DriverObject,
+@@ -207,106 +398,88 @@ FltRegisterFilter(_In_ PDRIVER_OBJECT DriverObject,
      /* We got this far, assume success from here */
      Status = STATUS_SUCCESS;
  
@@ -8085,22 +8154,12 @@ index d71f3f6b211ffc1177e0d67ae8a4ed7fdbca7b14..743fece489ef732c752334e353d516bc
          ExDeleteResourceLite(&Filter->InstanceList.rLock);
          ExFreePoolWithTag(Filter, FM_TAG_FILTER);
      }
-@@ -318,58 +490,36 @@ VOID
+@@ -318,282 +491,287 @@ VOID
  FLTAPI
  FltUnregisterFilter(_In_ PFLT_FILTER Filter)
  {
 -    PFLT_INSTANCE Instance;
 -    PLIST_ENTRY CurrentEntry;
--    NTSTATUS Status;
--
--    /* Set the draining flag */
--    Status = FltpStartingToDrainObject(&Filter->Base);
--    if (!NT_SUCCESS(Status))
--    {
--        /* Someone already unregistered us, just remove our ref and bail */
--        FltObjectDereference(&Filter->Base);
--        return;
--    }
 +    LIST_ENTRY RetiredContexts;
 +
 +    InitializeListHead(&RetiredContexts);
@@ -8123,108 +8182,77 @@ index d71f3f6b211ffc1177e0d67ae8a4ed7fdbca7b14..743fece489ef732c752334e353d516bc
 +    FltpFreeUnicodeString(&Filter->DiskInstanceName);
 +    if (Filter->SupportedContextsListHead)
 +        ExFreePoolWithTag(Filter->SupportedContextsListHead, FM_TAG_CONTEXT_REGISTA);
- 
--    /* Lock the instance list */
-     KeEnterCriticalRegion();
--    ExAcquireResourceSharedLite(&Filter->InstanceList.rLock, TRUE);
--
--    /* Set the first entry in the list */
--    CurrentEntry = Filter->InstanceList.rList.Flink;
--
--    /* Free all instances referenced by the filter */
--    while (CurrentEntry != &Filter->InstanceList.rList)
--    {
--        /* Get the record pointer */
--        Instance = CONTAINING_RECORD(CurrentEntry, FLT_INSTANCE, FilterLink);
--
--        // FIXME: implement
--        (void)Instance;
--
--        /* Reset the pointer and move to next entry */
--        Instance = NULL;
--        CurrentEntry = CurrentEntry->Flink;
--    }
--
--    /* We're done with instances now */
--    ExReleaseResourceLite(&Filter->InstanceList.rLock);
++
++    KeEnterCriticalRegion();
 +    ExAcquireResourceExclusiveLite(&FilterListLock, TRUE);
 +    FltpRestoreUnload(Filter);
 +    KeSetEvent(&Filter->Unregistered, IO_NO_INCREMENT, FALSE);
 +    ExReleaseResourceLite(&FilterListLock);
-     KeLeaveCriticalRegion();
--
--    /* Remove the reference from the base object */
--    FltObjectDereference(&Filter->Base);
--
--    /* Wait until we're sure nothing is using the filter */
--    FltpObjectRundownWait(&Filter->Base.RundownRef);
--
--    /* Delete the instance list lock */
--    ExDeleteResourceLite(&Filter->InstanceList.rLock);
--
--    /* We're finished cleaning up now */
--    FltpExRundownCompleted(&Filter->Base.RundownRef);
--
--    /* Hand the memory back */
--    ExFreePoolWithTag(Filter, FM_TAG_FILTER);
++    KeLeaveCriticalRegion();
 +    FltpObjectPointerDereference(&Filter->Base);
- }
++}
++
++NTSTATUS
++NTAPI
++FltStartFiltering(_In_ PFLT_FILTER Filter)
++{
+     NTSTATUS Status;
  
- NTSTATUS
-@@ -382,218 +532,239 @@ FltStartFiltering(_In_ PFLT_FILTER Filter)
-     Status = FltObjectReference(&Filter->Base);
-     if (NT_SUCCESS(Status))
+-    /* Set the draining flag */
+-    Status = FltpStartingToDrainObject(&Filter->Base);
+-    if (!NT_SUCCESS(Status))
++    /* Grab a ref to the filter */
++    Status = FltObjectReference(&Filter->Base);
++    if (NT_SUCCESS(Status))
      {
--        /* Make sure we aren't already starting up */
--        if (!(Filter->Flags & FLTFL_FILTERING_INITIATED))
--        {
--            // Startup
--        }
--        else
--        {
--            Status = STATUS_INVALID_PARAMETER;
--        }
--
+-        /* Someone already unregistered us, just remove our ref and bail */
 +        Status = FltpStartDiskInstances(Filter);
          FltObjectDereference(&Filter->Base);
+-        return;
      }
  
-     return Status;
- }
- 
--NTSTATUS
--NTAPI
--FltGetFilterFromName(_In_ PCUNICODE_STRING FilterName,
--                     _Out_ PFLT_FILTER *RetFilter)
-+/* INTERNAL FUNCTIONS ******************************************************/
+-    /* Lock the instance list */
+-    KeEnterCriticalRegion();
+-    ExAcquireResourceSharedLite(&Filter->InstanceList.rLock, TRUE);
++    return Status;
++}
 +
++/* INTERNAL FUNCTIONS ******************************************************/
+ 
+-    /* Set the first entry in the list */
+-    CurrentEntry = Filter->InstanceList.rList.Flink;
 +/* Snapshot the same NLS mapping as ReadRegistrationConfig, before starting
 + * the reader. A missing high byte denotes an identity page. Registration
 + * publishes the completed table; it then lives read-only with the manager. */
 +#define FLTP_UPCASE_TAG 'cuMF'
 +static const WCHAR *NameUpcase[MAXUCHAR + 1];
-+
+ 
+-    /* Free all instances referenced by the filter */
+-    while (CurrentEntry != &Filter->InstanceList.rList)
 +_IRQL_requires_(PASSIVE_LEVEL)
 +CODE_SEG("INIT")
 +static NTSTATUS
 +BuildNameUpcaseTable(VOID)
- {
--   UNIMPLEMENTED;
--    UNREFERENCED_PARAMETER(FilterName);
--    *RetFilter = NULL;
--    return STATUS_NOT_IMPLEMENTED;
++{
 +    ULONG High, Low;
 +
 +    for (High = 0; High < RTL_NUMBER_OF(NameUpcase); ++High)
-+    {
+     {
+-        /* Get the record pointer */
+-        Instance = CONTAINING_RECORD(CurrentEntry, FLT_INSTANCE, FilterLink);
 +        ULONG Base = High << 8;
 +        PWCHAR Page = NULL;
-+
+ 
+-        // FIXME: implement
+-        (void)Instance;
 +        for (Low = 0; Low <= MAXUCHAR; ++Low)
 +        {
 +            WCHAR Code = (WCHAR)(Base + Low);
 +            WCHAR Upper = RtlUpcaseUnicodeChar(Code);
-+
+ 
+-        /* Reset the pointer and move to next entry */
+-        Instance = NULL;
+-        CurrentEntry = CurrentEntry->Flink;
 +            if (!Page)
 +            {
 +                ULONG i;
@@ -8240,10 +8268,16 @@ index d71f3f6b211ffc1177e0d67ae8a4ed7fdbca7b14..743fece489ef732c752334e353d516bc
 +            Page[Low] = Upper;
 +        }
 +        NameUpcase[High] = Page;
-+    }
+     }
 +    return STATUS_SUCCESS;
- }
++}
  
+-    /* We're done with instances now */
+-    ExReleaseResourceLite(&Filter->InstanceList.rLock);
+-    KeLeaveCriticalRegion();
+-
+-    /* Remove the reference from the base object */
+-    FltObjectDereference(&Filter->Base);
 +_IRQL_requires_(PASSIVE_LEVEL)
 +CODE_SEG("INIT")
 +static VOID
@@ -8251,7 +8285,8 @@ index d71f3f6b211ffc1177e0d67ae8a4ed7fdbca7b14..743fece489ef732c752334e353d516bc
 +{
 +    ULONG High;
  
--/* INTERNAL FUNCTIONS ******************************************************/
+-    /* Wait until we're sure nothing is using the filter */
+-    FltpObjectRundownWait(&Filter->Base.RundownRef);
 +    for (High = 0; High < RTL_NUMBER_OF(NameUpcase); ++High)
 +    {
 +        if (!NameUpcase[High]) continue;
@@ -8260,90 +8295,132 @@ index d71f3f6b211ffc1177e0d67ae8a4ed7fdbca7b14..743fece489ef732c752334e353d516bc
 +    }
 +}
  
--NTSTATUS
--FltpStartingToDrainObject(_Inout_ PFLT_OBJECT Object)
+-    /* Delete the instance list lock */
+-    ExDeleteResourceLite(&Filter->InstanceList.rLock);
 +static __inline WCHAR
 +UpcaseNameChar(WCHAR Code)
 +{
 +    const WCHAR *Page = NameUpcase[Code >> 8];
 +    return Page ? Page[Code & MAXUCHAR] : Code;
 +}
-+
+ 
+-    /* We're finished cleaning up now */
+-    FltpExRundownCompleted(&Filter->Base.RundownRef);
 +/* FilterListLock held. Compare counted WCHARs, including embedded NULs,
 + * without calling the PASSIVE_LEVEL NLS routines. */
 +_IRQL_requires_max_(APC_LEVEL)
 +BOOLEAN
 +FltpEqualFilterNames(_In_ PCUNICODE_STRING First,
 +                     _In_ PCUNICODE_STRING Second)
- {
--    /*
--     * Set the draining flag for the filter. This let's us force
--     * a post op callback for minifilters currently awaiting one.
--     */
--    if (InterlockedOr((PLONG)&Object->Flags, FLT_OBFL_DRAINING) & 1)
++{
 +    ULONG i;
-+
+ 
+-    /* Hand the memory back */
+-    ExFreePoolWithTag(Filter, FM_TAG_FILTER);
 +    if (First->Length != Second->Length) return FALSE;
 +    for (i = 0; i < First->Length / sizeof(WCHAR); ++i)
-     {
--        /* We've been called once, we're already being deleted */
--        return STATUS_FLT_DELETING_OBJECT;
++    {
 +        WCHAR Left = First->Buffer[i], Right = Second->Buffer[i];
 +        if (Left != Right && UpcaseNameChar(Left) != UpcaseNameChar(Right))
 +            return FALSE;
-     }
++    }
 +    return TRUE;
-+}
+ }
  
--    return STATUS_SUCCESS;
 +_IRQL_requires_(PASSIVE_LEVEL)
 +CODE_SEG("INIT")
-+NTSTATUS
+ NTSTATUS
+-NTAPI
+-FltStartFiltering(_In_ PFLT_FILTER Filter)
 +FltpInitializeFilterList(VOID)
-+{
-+    NTSTATUS Status;
-+
+ {
+     NTSTATUS Status;
+ 
+-    /* Grab a ref to the filter */
+-    Status = FltObjectReference(&Filter->Base);
 +    FLT_ASSERT(KeGetCurrentIrql() == PASSIVE_LEVEL);
 +    InitializeListHead(&FilterList);
 +    InitializeListHead(&FrameZero.AttachedVolumes.rList);
 +    Status = ExInitializeResourceLite(&FilterListLock);
 +    if (!NT_SUCCESS(Status)) return Status;
 +    Status = ExInitializeResourceLite(&FrameZero.AttachedVolumes.rLock);
-+    if (NT_SUCCESS(Status))
-+    {
+     if (NT_SUCCESS(Status))
+     {
+-        /* Make sure we aren't already starting up */
+-        if (!(Filter->Flags & FLTFL_FILTERING_INITIATED))
+-        {
+-            // Startup
+-        }
+-        else
 +        Status = BuildNameUpcaseTable();
 +        if (NT_SUCCESS(Status))
 +            Status = StartConfigReader();
-+        if (NT_SUCCESS(Status)) return Status;
-+
++        if (NT_SUCCESS(Status))
+         {
+-            Status = STATUS_INVALID_PARAMETER;
++            Status = FltpStartGenericWorkers();
++            if (!NT_SUCCESS(Status)) FltpDeleteFilterList();
++            return Status;
+         }
+ 
+-        FltObjectDereference(&Filter->Base);
 +        FreeNameUpcaseTable();
 +        ExDeleteResourceLite(&FrameZero.AttachedVolumes.rLock);
-+    }
+     }
+-
 +    ExDeleteResourceLite(&FilterListLock);
-+    return Status;
+     return Status;
  }
  
- VOID
--FltpMiniFilterDriverUnload()
+-NTSTATUS
+-NTAPI
+-FltGetFilterFromName(_In_ PCUNICODE_STRING FilterName,
+-                     _Out_ PFLT_FILTER *RetFilter)
++VOID
 +FltpEnableRegistration(VOID)
  {
--    __debugbreak();
+-   UNIMPLEMENTED;
+-    UNREFERENCED_PARAMETER(FilterName);
+-    *RetFilter = NULL;
+-    return STATUS_NOT_IMPLEMENTED;
 +    InterlockedExchange(&RegistrationReady, TRUE);
  }
  
+-
+-/* INTERNAL FUNCTIONS ******************************************************/
+-
+-NTSTATUS
+-FltpStartingToDrainObject(_Inout_ PFLT_OBJECT Object)
 +BOOLEAN
 +FltpRegistrationReady(VOID)
-+{
+ {
+-    /*
+-     * Set the draining flag for the filter. This let's us force
+-     * a post op callback for minifilters currently awaiting one.
+-     */
+-    if (InterlockedOr((PLONG)&Object->Flags, FLT_OBFL_DRAINING) & 1)
+-    {
+-        /* We've been called once, we're already being deleted */
+-        return STATUS_FLT_DELETING_OBJECT;
+-    }
+-
+-    return STATUS_SUCCESS;
 +    return (BOOLEAN)InterlockedCompareExchange(&RegistrationReady, 0, 0);
-+}
+ }
  
++_IRQL_requires_(PASSIVE_LEVEL)
++CODE_SEG("INIT")
+ VOID
+-FltpMiniFilterDriverUnload()
+-{
+-    __debugbreak();
+-}
+-
+-
 -NTSTATUS
 -FltpAttachFrame(
 -    _In_ PUNICODE_STRING Altitude,
 -    _Inout_ PFLTP_FRAME *Frame)
-+_IRQL_requires_(PASSIVE_LEVEL)
-+CODE_SEG("INIT")
-+VOID
 +FltpDeleteFilterList(VOID)
  {
 -    UNIMPLEMENTED;
@@ -8351,6 +8428,7 @@ index d71f3f6b211ffc1177e0d67ae8a4ed7fdbca7b14..743fece489ef732c752334e353d516bc
 -    *Frame = NULL;
 -    return STATUS_SUCCESS;
 +    /* DriverEntry failure before publication; no filter has been admitted. */
++    FltpStopGenericWorkers();
 +    StopConfigReader();
 +    FreeNameUpcaseTable();
 +    ExDeleteResourceLite(&FrameZero.AttachedVolumes.rLock);
@@ -8575,12 +8653,237 @@ index d71f3f6b211ffc1177e0d67ae8a4ed7fdbca7b14..743fece489ef732c752334e353d516bc
 -    *Frame = NULL;
 -    return STATUS_SUCCESS;
 -}
+diff --git a/drivers/filters/fltmgr/GenericWorkItem.c b/drivers/filters/fltmgr/GenericWorkItem.c
+new file mode 100644
+index 0000000000000000000000000000000000000000..a2cf31b5fee52f41714f018c2e5403ef98b7205c
+--- /dev/null
++++ b/drivers/filters/fltmgr/GenericWorkItem.c
+@@ -0,0 +1,219 @@
++/*
++ * Caller-owned generic minifilter work items.
++ * Copyright (c) 2026 Kundows contributors
++ * SPDX-License-Identifier: MIT
++ *
++ * Permission is hereby granted, free of charge, to any person obtaining a copy
++ * of this software and associated documentation files (the "Software"), to deal
++ * in the Software without restriction, including without limitation the rights
++ * to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
++ * copies of the Software, and to permit persons to whom the Software is
++ * furnished to do so, subject to the following conditions:
++ *
++ * The above copyright notice and this permission notice shall be included in all
++ * copies or substantial portions of the Software.
++ *
++ * THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
++ * IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
++ * FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
++ * AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
++ * LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
++ * OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
++ * SOFTWARE.
++ */
++#include "fltmgr.h"
++#include "fltmgrint.h"
++
++#define FM_TAG_WORK_ITEM 'iwMF'
++#define FM_TAG_DELAYED_QUEUE 'qwMF'
++#define FLTP_DELAYED_THREADS 2
++
++/* DiskWorker, RetireFrame and driver unload can all wait for rundown on
++ * the executive DelayedWorkQueue. Delivery must have its own threads. */
++typedef struct _FLTP_DELAYED_QUEUE
++{
++    KQUEUE Queue;
++    LIST_ENTRY Stop[FLTP_DELAYED_THREADS];
++    HANDLE Threads[FLTP_DELAYED_THREADS];
++    ULONG Created; /* Only the DriverEntry path reads or writes this count. */
++} FLTP_DELAYED_QUEUE;
++
++static FLTP_DELAYED_QUEUE *Delayed;
++
++struct _FLT_GENERIC_WORKITEM
++{
++    WORK_QUEUE_ITEM Work;
++    PVOID volatile Object; /* NULL when idle; also the interlocked queue claim. */
++    PFLT_GENERIC_WORKITEM_ROUTINE Routine;
++    PVOID Context;
++    PEX_RUNDOWN_REF Rundown;
++};
++
++_Must_inspect_result_
++_IRQL_requires_max_(DISPATCH_LEVEL)
++PFLT_GENERIC_WORKITEM FLTAPI
++FltAllocateGenericWorkItem(VOID)
++{
++    PFLT_GENERIC_WORKITEM Item = ExAllocatePoolWithTag(NonPagedPool, sizeof(*Item), FM_TAG_WORK_ITEM);
++
++    if (Item) Item->Object = NULL;
++    return Item;
++}
++
++_IRQL_requires_max_(DISPATCH_LEVEL)
++VOID FLTAPI
++FltFreeGenericWorkItem(_In_ PFLT_GENERIC_WORKITEM FltWorkItem)
++{
++    /* Claim an idle item for destruction. The caller owns its lifetime. */
++    if (!FltWorkItem || InterlockedCompareExchangePointer(&FltWorkItem->Object, FltWorkItem, NULL))
++        return;
++    ExFreePoolWithTag(FltWorkItem, FM_TAG_WORK_ITEM);
++}
++
++_IRQL_requires_(PASSIVE_LEVEL)
++static VOID NTAPI
++FltpProcessGenericWorkItem(_In_ PVOID Parameter)
++{
++    PFLT_GENERIC_WORKITEM Item = Parameter;
++    PFLT_GENERIC_WORKITEM_ROUTINE Routine = Item->Routine;
++    PVOID Context = Item->Context;
++    PEX_RUNDOWN_REF Rundown = Item->Rundown;
++    PVOID Object;
++
++    FLT_ASSERT(KeGetCurrentIrql() == PASSIVE_LEVEL);
++    /* Last access: the callback can free the item or queue it on a different
++     * object whose worker may even finish before this callback returns. */
++    Object = InterlockedExchangePointer(&Item->Object, NULL);
++    Routine(Item, Object, Context);
++    FLT_ASSERT(KeGetCurrentIrql() == PASSIVE_LEVEL);
++    FLT_ASSERT(!KeAreApcsDisabled());
++    ExReleaseRundownProtection(Rundown);
++}
++
++_IRQL_requires_(PASSIVE_LEVEL)
++static VOID NTAPI
++FltpDelayedGenericWorker(_In_ PVOID Context)
++{
++    FLTP_DELAYED_QUEUE *Self = Context;
++
++    /* Match the pin's delayed base increment, not an absolute priority. */
++    KeSetBasePriorityThread(KeGetCurrentThread(), 4);
++    for (;;)
++    {
++        PLIST_ENTRY Link = KeRemoveQueue(&Self->Queue, KernelMode, NULL);
++        PWORK_QUEUE_ITEM Work;
++
++        /* Kernel APCs restart inside KeRemoveQueue. Neither of these wait
++         * statuses is expected; never truncate an entry pointer to NTSTATUS. */
++        if ((ULONG_PTR)Link == STATUS_TIMEOUT || (ULONG_PTR)Link == STATUS_USER_APC)
++            continue;
++        if (Link == &Self->Stop[0] || Link == &Self->Stop[1]) break;
++        Work = CONTAINING_RECORD(Link, WORK_QUEUE_ITEM, List);
++        FltpProcessGenericWorkItem(Work->Parameter);
++    }
++    PsTerminateSystemThread(STATUS_SUCCESS);
++}
++
++/* Registration is still closed. FltpDeleteFilterList owns rollback even
++ * if only the queue or the first thread could be created. */
++_IRQL_requires_(PASSIVE_LEVEL)
++CODE_SEG("INIT")
++NTSTATUS
++FltpStartGenericWorkers(VOID)
++{
++    OBJECT_ATTRIBUTES Attributes;
++    HANDLE Thread;
++    NTSTATUS Status;
++
++    Delayed = ExAllocatePoolWithTag(NonPagedPool, sizeof(*Delayed), FM_TAG_DELAYED_QUEUE);
++    if (!Delayed) return STATUS_INSUFFICIENT_RESOURCES;
++    KeInitializeQueue(&Delayed->Queue, FLTP_DELAYED_THREADS);
++    Delayed->Created = 0;
++    InitializeObjectAttributes(&Attributes, NULL, OBJ_KERNEL_HANDLE, NULL, NULL);
++    while (Delayed->Created < FLTP_DELAYED_THREADS)
++    {
++        Status = PsCreateSystemThread(&Thread, SYNCHRONIZE, &Attributes,
++                                      NULL, NULL, FltpDelayedGenericWorker, Delayed);
++        if (!NT_SUCCESS(Status)) return Status;
++        Delayed->Threads[Delayed->Created++] = Thread;
++    }
++    return STATUS_SUCCESS;
++}
++
++_IRQL_requires_(PASSIVE_LEVEL)
++CODE_SEG("INIT")
++VOID
++FltpStopGenericWorkers(VOID)
++{
++    ULONG i;
++
++    if (!Delayed) return;
++    /* Either consumer can take either stop. Post all distinct entries
++     * before waiting on a particular handle, even for late starters. */
++    for (i = 0; i < Delayed->Created; ++i)
++        KeInsertQueue(&Delayed->Queue, &Delayed->Stop[i]);
++    for (i = 0; i < Delayed->Created; ++i)
++    {
++        NT_VERIFY(ZwWaitForSingleObject(Delayed->Threads[i], FALSE, NULL) == STATUS_SUCCESS);
++        NT_VERIFY(ZwClose(Delayed->Threads[i]) == STATUS_SUCCESS);
++    }
++    /* On this pin KeTerminateThread unlinks before signaling the thread.
++     * KeRundownQueue requires no waiters; it cannot be used to wake them. */
++    NT_VERIFY(KeRundownQueue(&Delayed->Queue) == NULL);
++    ExFreePoolWithTag(Delayed, FM_TAG_DELAYED_QUEUE);
++    Delayed = NULL;
++}
++
++_Must_inspect_result_
++_IRQL_requires_max_(DISPATCH_LEVEL)
++NTSTATUS FLTAPI
++FltQueueGenericWorkItem(_In_ PFLT_GENERIC_WORKITEM FltWorkItem,
++                        _In_ PVOID FltObject,
++                        _In_ PFLT_GENERIC_WORKITEM_ROUTINE WorkerRoutine,
++                        _In_ WORK_QUEUE_TYPE QueueType,
++                        _In_opt_ PVOID Context)
++{
++    PFLT_OBJECT Base = FltObject;
++    PEX_RUNDOWN_REF Rundown;
++
++    if (!FltWorkItem) return STATUS_INVALID_PARAMETER_1;
++    if (!Base) return STATUS_INVALID_PARAMETER_2;
++
++    /* The caller supplies a live pointer. DRAINING closes public lookup,
++     * not work admission. The instance owner already pins both parents. */
++    switch (Base->Flags & (FLT_OBFL_TYPE_INSTANCE | FLT_OBFL_TYPE_FILTER | FLT_OBFL_TYPE_VOLUME))
++    {
++        case FLT_OBFL_TYPE_FILTER:
++            Rundown = &Base->RundownRef;
++            break;
++        case FLT_OBFL_TYPE_INSTANCE:
++            Rundown = &((PFLT_INSTANCE)FltObject)->GenericWorkItems;
++            break;
++        default:
++            return STATUS_INVALID_PARAMETER_2;
++    }
++    if (!WorkerRoutine) return STATUS_INVALID_PARAMETER_3;
++    if (QueueType != CriticalWorkQueue && QueueType != DelayedWorkQueue &&
++        QueueType != HyperCriticalWorkQueue)
++        return STATUS_INVALID_PARAMETER_4;
++
++    if (InterlockedCompareExchangePointer(&FltWorkItem->Object, FltObject, NULL))
++        return STATUS_DEVICE_BUSY;
++    if (!ExAcquireRundownProtection(Rundown))
++    {
++        InterlockedExchangePointer(&FltWorkItem->Object, NULL);
++        return STATUS_FLT_DELETING_OBJECT;
++    }
++
++    FltWorkItem->Routine = WorkerRoutine;
++    FltWorkItem->Context = Context;
++    FltWorkItem->Rundown = Rundown;
++    ExInitializeWorkItem(&FltWorkItem->Work, FltpProcessGenericWorkItem, FltWorkItem);
++    /* No submitter I/O priority or ActivityId propagation on this pin.
++     * Either queue can run the callback and free the item before return. */
++    if (QueueType == DelayedWorkQueue)
++        KeInsertQueue(&Delayed->Queue, &FltWorkItem->Work.List);
++    else
++        ExQueueWorkItem(&FltWorkItem->Work, QueueType);
++    return STATUS_SUCCESS;
++}
 diff --git a/drivers/filters/fltmgr/InstanceContext.c b/drivers/filters/fltmgr/InstanceContext.c
 new file mode 100644
-index 0000000000000000000000000000000000000000..88bff8368dabb1c7116f33de9b02b72f221f3422
+index 0000000000000000000000000000000000000000..1a527c4458ac3f5aef1624399dd9a4b78cf35da5
 --- /dev/null
 +++ b/drivers/filters/fltmgr/InstanceContext.c
-@@ -0,0 +1,1502 @@
+@@ -0,0 +1,1542 @@
 +/*
 + * Nonpaged instance, volume, stream and stream-handle contexts.
 + * Copyright (c) 2026 Kundows contributors
@@ -9014,6 +9317,46 @@ index 0000000000000000000000000000000000000000..88bff8368dabb1c7116f33de9b02b72f
 +    else if (Previous)
 +        FltReleaseContext(Previous);
 +    return Status;
++}
++
++/* 2026-12-22 Kundows contributors: query native file context support.
++ * WS03 SP1 omits the V1 tail of FSRTL_ADVANCED_FCB_HEADER. Repeat the
++ * public fields: on x86 PushLock occupies the tail padding of V0. */
++typedef struct _FLTP_FCB_HEADER_V1
++{
++    FSRTL_COMMON_FCB_HEADER_LAYOUT
++    PFAST_MUTEX FastMutex;
++    LIST_ENTRY FilterContexts;
++    EX_PUSH_LOCK PushLock;
++    PVOID *FileContextSupportPointer;
++} FLTP_FCB_HEADER_V1;
++
++C_ASSERT(FIELD_OFFSET(FLTP_FCB_HEADER_V1, FastMutex) ==
++         FIELD_OFFSET(FSRTL_ADVANCED_FCB_HEADER, FastMutex));
++C_ASSERT(FIELD_OFFSET(FLTP_FCB_HEADER_V1, FilterContexts) ==
++         FIELD_OFFSET(FSRTL_ADVANCED_FCB_HEADER, FilterContexts));
++C_ASSERT(FIELD_OFFSET(FLTP_FCB_HEADER_V1, PushLock) ==
++         RTL_SIZEOF_THROUGH_FIELD(FSRTL_ADVANCED_FCB_HEADER, FilterContexts));
++C_ASSERT(sizeof(EX_PUSH_LOCK) == sizeof(PVOID));
++#ifdef _WIN64
++C_ASSERT(FIELD_OFFSET(FLTP_FCB_HEADER_V1, FileContextSupportPointer) == 0x50);
++#else
++C_ASSERT(FIELD_OFFSET(FLTP_FCB_HEADER_V1, FileContextSupportPointer) == 0x38);
++#endif
++
++_IRQL_requires_max_(APC_LEVEL)
++BOOLEAN FLTAPI
++FltSupportsFileContexts(_In_ PFILE_OBJECT FileObject)
++{
++    const FSRTL_ADVANCED_FCB_HEADER *Header;
++
++    PAGED_CODE();
++    Header = FileObject->FsContext;
++    if (!Header || Header->Version < FSRTL_FCB_HEADER_V1)
++        return FALSE;
++
++    /* FsRtlSupportsPerFileContexts tests the slot address, not its value. */
++    return ((const FLTP_FCB_HEADER_V1 *)Header)->FileContextSupportPointer != NULL;
 +}
 +
 +/* The FSD's public FSRTL list is the only stream lookup table. InstanceLink
@@ -11280,20 +11623,22 @@ index 1eec4521b5b608b63bbd39cb244f0ad5b979baf6..53caf004a9a09289462dfb6766a80ac4
      return Status;
  }
 diff --git a/drivers/filters/fltmgr/Lib.c b/drivers/filters/fltmgr/Lib.c
-index 95ca14fa53766cc57cbd11055a5b5a8c8ae5f188..80f76c6939b85cf0248577a25e2a53f49a092614 100644
+index 95ca14fa53766cc57cbd11055a5b5a8c8ae5f188..42b205d37763ce9d2c792ca7482e60c10b327bf6 100644
 --- a/drivers/filters/fltmgr/Lib.c
 +++ b/drivers/filters/fltmgr/Lib.c
-@@ -4,6 +4,9 @@
+@@ -4,6 +4,11 @@
  * FILE:            drivers/filters/fltmgr/Lib.c
  * PURPOSE:         Miscellaneous library functions
  * PROGRAMMERS:     Ged Murphy (gedmurphy@reactos.org)
 +* MODIFIED:        2026-12-21, Kundows contributors: FltParseFileName: retained the extension pointer after a trailing dot
 +* MODIFIED:        2026-12-22, Kundows contributors: parse existing file name information
 +* MODIFIED:        2026-12-22, Kundows contributors: FltParseFileName: retained the final component buffer for empty names
++* MODIFIED:        2026-12-22, Kundows contributors: delegate caller-owned file lock setup and teardown to FsRtl
++* MODIFIED:        2026-12-22, Kundows contributors: delegate oplock setup, teardown and queries to FsRtl
  */
  
  /* INCLUDES ******************************************************************/
-@@ -20,6 +23,132 @@
+@@ -20,6 +25,195 @@
  
  /* FUNCTIONS **********************************************/
  
@@ -11421,6 +11766,69 @@ index 95ca14fa53766cc57cbd11055a5b5a8c8ae5f188..80f76c6939b85cf0248577a25e2a53f4
 +    KeMemoryBarrier();
 +    FileNameInformation->NamesParsed |= AllFlags;
 +    return STATUS_SUCCESS;
++}
++
++_IRQL_requires_max_(APC_LEVEL)
++VOID
++FLTAPI
++FltInitializeFileLock(
++    _Out_ PFILE_LOCK FileLock)
++{
++    PAGED_CODE();
++    FsRtlInitializeFileLock(FileLock, NULL, NULL);
++}
++
++_IRQL_requires_max_(APC_LEVEL)
++VOID
++FLTAPI
++FltUninitializeFileLock(
++    _In_ PFILE_LOCK FileLock)
++{
++    PAGED_CODE();
++    FsRtlUninitializeFileLock(FileLock);
++}
++
++_IRQL_requires_max_(APC_LEVEL)
++VOID
++FLTAPI
++FltInitializeOplock(
++    _Out_ POPLOCK Oplock)
++{
++    PAGED_CODE();
++    /* The caller must zero the slot; FsRtl may leave it untouched. */
++    FsRtlInitializeOplock(Oplock);
++}
++
++_IRQL_requires_max_(APC_LEVEL)
++VOID
++FLTAPI
++FltUninitializeOplock(
++    _In_ POPLOCK Oplock)
++{
++    PAGED_CODE();
++    KeEnterCriticalRegion();
++    FsRtlUninitializeOplock(Oplock);
++    KeLeaveCriticalRegion();
++}
++
++_IRQL_requires_max_(APC_LEVEL)
++BOOLEAN
++FLTAPI
++FltCurrentBatchOplock(
++    _In_ POPLOCK Oplock)
++{
++    PAGED_CODE();
++    return FsRtlCurrentBatchOplock(Oplock);
++}
++
++_IRQL_requires_max_(APC_LEVEL)
++BOOLEAN
++FLTAPI
++FltOplockIsFastIoPossible(
++    _In_ POPLOCK Oplock)
++{
++    PAGED_CODE();
++    return FsRtlOplockIsFastIoPossible(Oplock);
 +}
 +
  VOID
@@ -11617,19 +12025,20 @@ index 8b1c33eeb330e91ab24db8e591dca4f098caf01e..a580df16a24fc54b4989f64ac461e556
      FilterPortData = Irp->AssociatedIrp.SystemBuffer;
  
 diff --git a/drivers/filters/fltmgr/Misc.c b/drivers/filters/fltmgr/Misc.c
-index e5ffe127becef5a8b7bb89a4ae26004ed402d1e9..050256328797aae61e606787d8be8297b14aa89b 100644
+index e5ffe127becef5a8b7bb89a4ae26004ed402d1e9..68d36dbe6562d398f304cc93f85fc23b76df7526 100644
 --- a/drivers/filters/fltmgr/Misc.c
 +++ b/drivers/filters/fltmgr/Misc.c
-@@ -4,6 +4,8 @@
+@@ -4,6 +4,9 @@
   * FILE:            drivers/filters/fltmgr/Misc.c
   * PURPOSE:         Uncataloged functions
   * PROGRAMMERS:     Ged Murphy (gedmurphy@reactos.org)
 + * MODIFIED:        2026-12-21, Kundows contributors: FltGetIrpName: added eight names and capitalized "Code"
 + * MODIFIED:        2026-12-22, Kundows contributors: use the IrpNames table in FltGetIrpName
++ * MODIFIED:        2026-12-22, Kundows contributors: implement FltDecodeParameters
   */
  
  /* INCLUDES ******************************************************************/
-@@ -17,11 +19,72 @@
+@@ -17,11 +20,72 @@
  
  /* DATA *********************************************************************/
  
@@ -11702,7 +12111,7 @@ index e5ffe127becef5a8b7bb89a4ae26004ed402d1e9..050256328797aae61e606787d8be8297
  NTSTATUS
  FLTAPI
  FltBuildDefaultSecurityDescriptor(
-@@ -29,18 +92,57 @@ FltBuildDefaultSecurityDescriptor(
+@@ -29,18 +93,57 @@ FltBuildDefaultSecurityDescriptor(
      _In_ ACCESS_MASK DesiredAccess
  )
  {
@@ -11763,7 +12172,7 @@ index e5ffe127becef5a8b7bb89a4ae26004ed402d1e9..050256328797aae61e606787d8be8297
  }
  
  NTSTATUS
-@@ -50,9 +152,14 @@ FltGetDiskDeviceObject(
+@@ -50,9 +153,14 @@ FltGetDiskDeviceObject(
      _Outptr_ PDEVICE_OBJECT *DiskDeviceObject
  )
  {
@@ -11781,7 +12190,7 @@ index e5ffe127becef5a8b7bb89a4ae26004ed402d1e9..050256328797aae61e606787d8be8297
  }
  
  NTSTATUS
-@@ -66,8 +173,9 @@ FltGetFileNameInformationUnsafe(
+@@ -66,8 +174,9 @@ FltGetFileNameInformationUnsafe(
      UNREFERENCED_PARAMETER(FileObject);
      UNREFERENCED_PARAMETER(Instance);
      UNREFERENCED_PARAMETER(NameOptions);
@@ -11792,7 +12201,7 @@ index e5ffe127becef5a8b7bb89a4ae26004ed402d1e9..050256328797aae61e606787d8be8297
  }
  
  NTSTATUS
-@@ -79,8 +187,9 @@ FltGetFileNameInformation(
+@@ -79,8 +188,9 @@ FltGetFileNameInformation(
  {
      UNREFERENCED_PARAMETER(CallbackData);
      UNREFERENCED_PARAMETER(NameOptions);
@@ -11803,7 +12212,7 @@ index e5ffe127becef5a8b7bb89a4ae26004ed402d1e9..050256328797aae61e606787d8be8297
  }
  
  NTSTATUS
-@@ -100,8 +209,9 @@ FltGetDestinationFileNameInformation(
+@@ -100,8 +210,9 @@ FltGetDestinationFileNameInformation(
      UNREFERENCED_PARAMETER(FileName);
      UNREFERENCED_PARAMETER(FileNameLength);
      UNREFERENCED_PARAMETER(NameOptions);
@@ -11814,7 +12223,7 @@ index e5ffe127becef5a8b7bb89a4ae26004ed402d1e9..050256328797aae61e606787d8be8297
  }
  
  VOID
-@@ -111,3 +221,37 @@ FltReleaseFileNameInformation(
+@@ -111,3 +222,210 @@ FltReleaseFileNameInformation(
  {
      UNREFERENCED_PARAMETER(FileNameInformation);
  }
@@ -11833,6 +12242,179 @@ index e5ffe127becef5a8b7bb89a4ae26004ed402d1e9..050256328797aae61e606787d8be8297
 +        return (PCHAR)IrpNames[Index];
 +
 +    return "<Invalid IRP Code>"; /* Windows 10.0.26100.9974 spelling. */
++}
++
++/* Return addresses of IOPB fields even when their contents are NULL.
++ * A NULL slot means the operation has no such field. */
++NTSTATUS
++FLTAPI
++FltDecodeParameters(
++    _In_ PFLT_CALLBACK_DATA CallbackData,
++    _Outptr_opt_ PMDL **MdlAddressPointer,
++    _Outptr_opt_result_bytebuffer_(**Length) PVOID **Buffer,
++    _Outptr_opt_ PULONG *Length,
++    _Out_opt_ LOCK_OPERATION *DesiredAccess)
++{
++    PFLT_IO_PARAMETER_BLOCK Iopb = CallbackData->Iopb;
++    PFLT_PARAMETERS Params = &Iopb->Parameters;
++    PMDL *MdlSlot = NULL;
++    PVOID *BufferSlot;
++    PULONG LengthSlot = NULL;
++    LOCK_OPERATION Access = IoModifyAccess;
++
++    switch (Iopb->MajorFunction)
++    {
++        case IRP_MJ_CREATE:
++            BufferSlot = &Params->Create.EaBuffer;
++            LengthSlot = &Params->Create.EaLength;
++            break;
++
++        case IRP_MJ_CREATE_NAMED_PIPE:
++            BufferSlot = &Params->CreatePipe.Parameters;
++            Access = IoReadAccess;
++            break;
++
++        case IRP_MJ_READ:
++            BufferSlot = &Params->Read.ReadBuffer;
++            LengthSlot = &Params->Read.Length;
++            MdlSlot = &Params->Read.MdlAddress;
++            Access = IoWriteAccess;
++            break;
++
++        case IRP_MJ_WRITE:
++            BufferSlot = &Params->Write.WriteBuffer;
++            LengthSlot = &Params->Write.Length;
++            MdlSlot = &Params->Write.MdlAddress;
++            Access = IoReadAccess;
++            break;
++
++        case IRP_MJ_QUERY_INFORMATION:
++            BufferSlot = &Params->QueryFileInformation.InfoBuffer;
++            LengthSlot = &Params->QueryFileInformation.Length;
++            break;
++
++        case IRP_MJ_SET_INFORMATION:
++            BufferSlot = &Params->SetFileInformation.InfoBuffer;
++            LengthSlot = &Params->SetFileInformation.Length;
++            break;
++
++        case IRP_MJ_QUERY_EA:
++            BufferSlot = &Params->QueryEa.EaBuffer;
++            LengthSlot = &Params->QueryEa.Length;
++            MdlSlot = &Params->QueryEa.MdlAddress;
++            Access = IoWriteAccess;
++            break;
++
++        case IRP_MJ_SET_EA:
++            BufferSlot = &Params->SetEa.EaBuffer;
++            LengthSlot = &Params->SetEa.Length;
++            MdlSlot = &Params->SetEa.MdlAddress;
++            Access = IoReadAccess;
++            break;
++
++        case IRP_MJ_QUERY_VOLUME_INFORMATION:
++            BufferSlot = &Params->QueryVolumeInformation.VolumeBuffer;
++            LengthSlot = &Params->QueryVolumeInformation.Length;
++            break;
++
++        case IRP_MJ_SET_VOLUME_INFORMATION:
++            BufferSlot = &Params->SetVolumeInformation.VolumeBuffer;
++            LengthSlot = &Params->SetVolumeInformation.Length;
++            break;
++
++        case IRP_MJ_DIRECTORY_CONTROL:
++            /* Query and notify share these slots, regardless of minor code. */
++            BufferSlot = &Params->DirectoryControl.QueryDirectory.DirectoryBuffer;
++            LengthSlot = &Params->DirectoryControl.QueryDirectory.Length;
++            MdlSlot = &Params->DirectoryControl.QueryDirectory.MdlAddress;
++            Access = IoWriteAccess;
++            break;
++
++        case IRP_MJ_CREATE_MAILSLOT:
++            BufferSlot = &Params->CreateMailslot.Parameters;
++            Access = IoReadAccess;
++            break;
++
++        case IRP_MJ_QUERY_SECURITY:
++            BufferSlot = &Params->QuerySecurity.SecurityBuffer;
++            LengthSlot = &Params->QuerySecurity.Length;
++            MdlSlot = &Params->QuerySecurity.MdlAddress;
++            break;
++
++        case IRP_MJ_SET_SECURITY:
++            BufferSlot = &Params->SetSecurity.SecurityDescriptor;
++            Access = IoReadAccess;
++            break;
++
++        case IRP_MJ_SYSTEM_CONTROL:
++            BufferSlot = &Params->WMI.Buffer;
++            LengthSlot = &Params->WMI.BufferSize;
++            break;
++
++        case IRP_MJ_QUERY_QUOTA:
++            BufferSlot = &Params->QueryQuota.QuotaBuffer;
++            LengthSlot = &Params->QueryQuota.Length;
++            MdlSlot = &Params->QueryQuota.MdlAddress;
++            Access = IoWriteAccess;
++            break;
++
++        case IRP_MJ_SET_QUOTA:
++            BufferSlot = &Params->SetQuota.QuotaBuffer;
++            LengthSlot = &Params->SetQuota.Length;
++            MdlSlot = &Params->SetQuota.MdlAddress;
++            Access = IoReadAccess;
++            break;
++
++        case IRP_MJ_FILE_SYSTEM_CONTROL:
++            if (Iopb->MinorFunction != IRP_MN_USER_FS_REQUEST &&
++                Iopb->MinorFunction != IRP_MN_KERNEL_CALL)
++                return STATUS_INVALID_PARAMETER;
++
++            /* Fall through: FSCTL and IOCTL share the code and output slots.
++             * Only DeviceIoControl names the FastIo view. */
++        case IRP_MJ_DEVICE_CONTROL:
++        case IRP_MJ_INTERNAL_DEVICE_CONTROL:
++            if (FLT_IS_FASTIO_OPERATION(CallbackData))
++            {
++                BufferSlot = &Params->DeviceIoControl.FastIo.OutputBuffer;
++            }
++            else
++            {
++                ULONG Method = METHOD_FROM_CTL_CODE(Params->DeviceIoControl.Common.IoControlCode);
++
++                if (Method == METHOD_BUFFERED)
++                {
++                    BufferSlot = &Params->DeviceIoControl.Buffered.SystemBuffer;
++                }
++                else if (Method == METHOD_NEITHER)
++                {
++                    BufferSlot = &Params->DeviceIoControl.Neither.OutputBuffer;
++                    MdlSlot = &Params->DeviceIoControl.Neither.OutputMdlAddress;
++                }
++                else
++                {
++                    BufferSlot = &Params->DeviceIoControl.Direct.OutputBuffer;
++                    MdlSlot = &Params->DeviceIoControl.Direct.OutputMdlAddress;
++                    Access = (Method == METHOD_IN_DIRECT) ? IoReadAccess : IoWriteAccess;
++                }
++            }
++
++            /* Control requests publish the buffer slot before the MDL slot. */
++            if (Buffer) *Buffer = BufferSlot;
++            if (MdlAddressPointer) *MdlAddressPointer = MdlSlot;
++            if (Length) *Length = &Params->DeviceIoControl.Common.OutputBufferLength;
++            if (DesiredAccess) *DesiredAccess = Access;
++            return STATUS_SUCCESS;
++
++        default:
++            return STATUS_INVALID_PARAMETER;
++    }
++
++    if (MdlAddressPointer) *MdlAddressPointer = MdlSlot;
++    if (Buffer) *Buffer = BufferSlot;
++    if (Length) *Length = LengthSlot;
++    if (DesiredAccess) *DesiredAccess = Access;
++    return STATUS_SUCCESS;
 +}
 +
 +_Must_inspect_result_
@@ -15465,7 +16047,7 @@ index 8f38dcbc10ddb8d37700823a40338904ad513130..cc688f5bc3c1a245349bb60465f1fc4d
  NTSTATUS
  FltpGetBaseDeviceObjectName(_In_ PDEVICE_OBJECT DeviceObject,
 diff --git a/drivers/filters/fltmgr/fltmgr.spec b/drivers/filters/fltmgr/fltmgr.spec
-index ad99c6c40d811fc44a49af3d9c65da091cfe42ad..48fe6c6937fe82c47de3ce7f9f3ce10c8def53ce 100644
+index ad99c6c40d811fc44a49af3d9c65da091cfe42ad..15d5b4fc86365b02075b7067732f5708035ea56f 100644
 --- a/drivers/filters/fltmgr/fltmgr.spec
 +++ b/drivers/filters/fltmgr/fltmgr.spec
 @@ -1,15 +1,28 @@
@@ -15498,7 +16080,7 @@ index ad99c6c40d811fc44a49af3d9c65da091cfe42ad..48fe6c6937fe82c47de3ce7f9f3ce10c
   @ stdcall FltCloseClientPort(ptr ptr)
   @ stdcall FltClose(ptr)
   @ stdcall FltCreateFileEx(ptr ptr ptr ptr long ptr ptr ptr long long long long ptr long long)
-@@ -22,4 +35,98 @@
+@@ -22,4 +35,119 @@
   @ stdcall FltAttachVolume(ptr ptr ptr ptr)
   @ stdcall FltGetDestinationFileNameInformation(ptr ptr ptr ptr long long ptr)
   @ stdcall FltReleaseFileNameInformation(ptr)
@@ -15597,8 +16179,29 @@ index ad99c6c40d811fc44a49af3d9c65da091cfe42ad..48fe6c6937fe82c47de3ce7f9f3ce10c
 +195 stdcall -version=0x600+ FltGetRequestorProcessIdEx(ptr)
 +196 stdcall -version=0x600+ FltGetRequestorSessionId(ptr ptr)
 +197 stdcall FltIs32bitProcess(ptr)
++
++# 2026-12-22 Kundows contributors: export the native file context query.
++198 stdcall FltSupportsFileContexts(ptr)
++
++# 2026-12-22 Kundows contributors: export generic work items.
++199 stdcall FltAllocateGenericWorkItem()
++200 stdcall FltFreeGenericWorkItem(ptr)
++201 stdcall FltQueueGenericWorkItem(ptr ptr ptr long ptr)
++
++# 2026-12-22 Kundows contributors: export FltDecodeParameters.
++202 stdcall FltDecodeParameters(ptr ptr ptr ptr ptr)
++
++# 2026-12-22 Kundows contributors: export the caller-owned file lock pair.
++203 stdcall FltInitializeFileLock(ptr)
++204 stdcall FltUninitializeFileLock(ptr)
++
++# 2026-12-22 Kundows contributors: export oplock setup, teardown and queries.
++205 stdcall FltInitializeOplock(ptr)
++206 stdcall FltUninitializeOplock(ptr)
++207 stdcall FltCurrentBatchOplock(ptr)
++208 stdcall FltOplockIsFastIoPossible(ptr)
 diff --git a/drivers/filters/fltmgr/fltmgrint.h b/drivers/filters/fltmgr/fltmgrint.h
-index f9eea36e32cf8f8fec16cdb88d412e52a1af374a..849ae51dbbb8b8b1f466aeb49dc031a86aef96af 100644
+index f9eea36e32cf8f8fec16cdb88d412e52a1af374a..69c1b888dd10f04385f41ca1cdf5f371adced265 100644
 --- a/drivers/filters/fltmgr/fltmgrint.h
 +++ b/drivers/filters/fltmgr/fltmgrint.h
 @@ -2,7 +2,10 @@
@@ -15688,7 +16291,7 @@ index f9eea36e32cf8f8fec16cdb88d412e52a1af374a..849ae51dbbb8b8b1f466aeb49dc031a8
  }  FLT_FILTER, *PFLT_FILTER;
  
  typedef enum _FLT_INSTANCE_FLAGS
-@@ -138,17 +176,37 @@ typedef struct _FLT_INSTANCE   // size = 0x144 (324)
+@@ -138,17 +176,39 @@ typedef struct _FLT_INSTANCE   // size = 0x144 (324)
  {
      FLT_OBJECT Base;
      ULONG OperationRundownRef;
@@ -15727,10 +16330,12 @@ index f9eea36e32cf8f8fec16cdb88d412e52a1af374a..849ae51dbbb8b8b1f466aeb49dc031a8
 +#ifdef FLTMGR_NATIVE_FAT_VOLUME
 +    LIST_ENTRY DiskHandleLinks; /* Enumeration only; never a FILE_OBJECT key. */
 +#endif
++    /* 2026-12-22 Kundows contributors: open through InstanceTeardownComplete. */
++    EX_RUNDOWN_REF GenericWorkItems;
  } FLT_INSTANCE, *PFLT_INSTANCE;
  
  
-@@ -302,6 +360,7 @@ typedef struct _FLT_VOLUME
+@@ -302,6 +362,7 @@ typedef struct _FLT_VOLUME
      FLT_FILESYSTEM_TYPE FileSystemType;
      PDEVICE_OBJECT DeviceObject;
      PDEVICE_OBJECT DiskDeviceObject;
@@ -15738,7 +16343,7 @@ index f9eea36e32cf8f8fec16cdb88d412e52a1af374a..849ae51dbbb8b8b1f466aeb49dc031a8
      PFLT_VOLUME FrameZeroVolume;
      PFLT_VOLUME VolumeInNextFrame;
      PFLTP_FRAME Frame;
-@@ -310,6 +369,7 @@ typedef struct _FLT_VOLUME
+@@ -310,6 +371,7 @@ typedef struct _FLT_VOLUME
      UNICODE_STRING CDODeviceName;
      UNICODE_STRING CDODriverName;
      FLT_RESOURCE_LIST_HEAD InstanceList;
@@ -15746,7 +16351,7 @@ index f9eea36e32cf8f8fec16cdb88d412e52a1af374a..849ae51dbbb8b8b1f466aeb49dc031a8
      CALLBACK_CTRL Callbacks;
      EX_PUSH_LOCK ContextLock;
      CONTEXT_LIST_CTRL VolumeContexts;
-@@ -320,9 +380,54 @@ typedef struct _FLT_VOLUME
+@@ -320,9 +382,54 @@ typedef struct _FLT_VOLUME
      ULONG TargetedOpenActiveCount;
      EX_PUSH_LOCK TxVolContextListLock;
      TREE_ROOT TxVolContexts;
@@ -15801,7 +16406,7 @@ index f9eea36e32cf8f8fec16cdb88d412e52a1af374a..849ae51dbbb8b8b1f466aeb49dc031a8
  
  typedef struct _MANAGER_CCB
  {
-@@ -377,6 +482,26 @@ typedef struct _FLT_CCB
+@@ -377,6 +484,32 @@ typedef struct _FLT_CCB
  
  } FLT_CCB, *PFLT_CCB;
  
@@ -15818,6 +16423,12 @@ index f9eea36e32cf8f8fec16cdb88d412e52a1af374a..849ae51dbbb8b8b1f466aeb49dc031a8
 +VOID FltpEnableRegistration(VOID);
 +BOOLEAN FltpRegistrationReady(VOID);
 +
++/* 2026-12-22 Kundows contributors: a partial start also needs rollback. */
++_IRQL_requires_(PASSIVE_LEVEL)
++CODE_SEG("INIT") NTSTATUS FltpStartGenericWorkers(VOID);
++_IRQL_requires_(PASSIVE_LEVEL)
++CODE_SEG("INIT") VOID FltpStopGenericWorkers(VOID);
++
 +_IRQL_requires_max_(APC_LEVEL)
 +BOOLEAN FltpEqualFilterNames(_In_ PCUNICODE_STRING First, _In_ PCUNICODE_STRING Second);
 +
@@ -15828,7 +16439,7 @@ index f9eea36e32cf8f8fec16cdb88d412e52a1af374a..849ae51dbbb8b8b1f466aeb49dc031a8
  VOID
  FltpExInitializeRundownProtection(
      _Out_ PEX_RUNDOWN_REF RundownRef
-@@ -392,17 +517,6 @@ FltpExReleaseRundownProtection(
+@@ -392,17 +525,6 @@ FltpExReleaseRundownProtection(
      _Inout_ PEX_RUNDOWN_REF RundownRef
  );
  
@@ -15846,7 +16457,7 @@ index f9eea36e32cf8f8fec16cdb88d412e52a1af374a..849ae51dbbb8b8b1f466aeb49dc031a8
  
  NTSTATUS
  FltpGetBaseDeviceObjectName(
-@@ -446,6 +560,146 @@ FltpDeviceControlHandler(
+@@ -446,6 +568,146 @@ FltpDeviceControlHandler(
      _Inout_ PIRP Irp
  );
  
@@ -15993,7 +16604,7 @@ index f9eea36e32cf8f8fec16cdb88d412e52a1af374a..849ae51dbbb8b8b1f466aeb49dc031a8
  NTSTATUS
  FltpDispatchHandler(
      _In_ PDEVICE_OBJECT DeviceObject,
-@@ -469,4 +723,7 @@ FltpSetupCommunicationObjects(
+@@ -469,4 +731,7 @@ FltpSetupCommunicationObjects(
      _In_ PDRIVER_OBJECT DriverObject
  );
  

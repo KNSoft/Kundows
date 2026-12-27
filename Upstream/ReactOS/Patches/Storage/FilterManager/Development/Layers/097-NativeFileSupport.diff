@@ -1,0 +1,62 @@
+diff --git a/drivers/filters/fltmgr/InstanceContext.c b/drivers/filters/fltmgr/InstanceContext.c
+index 88bff8368dabb1c7116f33de9b02b72f221f3422..1a527c4458ac3f5aef1624399dd9a4b78cf35da5 100644
+--- a/drivers/filters/fltmgr/InstanceContext.c
++++ b/drivers/filters/fltmgr/InstanceContext.c
+@@ -433,6 +433,46 @@ FltSetInstanceContext(_In_ PFLT_INSTANCE Instance,
+     return Status;
+ }
+ 
++/* 2026-12-22 Kundows contributors: query native file context support.
++ * WS03 SP1 omits the V1 tail of FSRTL_ADVANCED_FCB_HEADER. Repeat the
++ * public fields: on x86 PushLock occupies the tail padding of V0. */
++typedef struct _FLTP_FCB_HEADER_V1
++{
++    FSRTL_COMMON_FCB_HEADER_LAYOUT
++    PFAST_MUTEX FastMutex;
++    LIST_ENTRY FilterContexts;
++    EX_PUSH_LOCK PushLock;
++    PVOID *FileContextSupportPointer;
++} FLTP_FCB_HEADER_V1;
++
++C_ASSERT(FIELD_OFFSET(FLTP_FCB_HEADER_V1, FastMutex) ==
++         FIELD_OFFSET(FSRTL_ADVANCED_FCB_HEADER, FastMutex));
++C_ASSERT(FIELD_OFFSET(FLTP_FCB_HEADER_V1, FilterContexts) ==
++         FIELD_OFFSET(FSRTL_ADVANCED_FCB_HEADER, FilterContexts));
++C_ASSERT(FIELD_OFFSET(FLTP_FCB_HEADER_V1, PushLock) ==
++         RTL_SIZEOF_THROUGH_FIELD(FSRTL_ADVANCED_FCB_HEADER, FilterContexts));
++C_ASSERT(sizeof(EX_PUSH_LOCK) == sizeof(PVOID));
++#ifdef _WIN64
++C_ASSERT(FIELD_OFFSET(FLTP_FCB_HEADER_V1, FileContextSupportPointer) == 0x50);
++#else
++C_ASSERT(FIELD_OFFSET(FLTP_FCB_HEADER_V1, FileContextSupportPointer) == 0x38);
++#endif
++
++_IRQL_requires_max_(APC_LEVEL)
++BOOLEAN FLTAPI
++FltSupportsFileContexts(_In_ PFILE_OBJECT FileObject)
++{
++    const FSRTL_ADVANCED_FCB_HEADER *Header;
++
++    PAGED_CODE();
++    Header = FileObject->FsContext;
++    if (!Header || Header->Version < FSRTL_FCB_HEADER_V1)
++        return FALSE;
++
++    /* FsRtlSupportsPerFileContexts tests the slot address, not its value. */
++    return ((const FLTP_FCB_HEADER_V1 *)Header)->FileContextSupportPointer != NULL;
++}
++
+ /* The FSD's public FSRTL list is the only stream lookup table. InstanceLink
+  * is an enumeration for detach, never an alternate stream key. An installed
+  * link owns exactly one payload reference and no FileObject or volume ref.
+diff --git a/drivers/filters/fltmgr/fltmgr.spec b/drivers/filters/fltmgr/fltmgr.spec
+index 48fe6c6937fe82c47de3ce7f9f3ce10c8def53ce..52a72633f332777c61647fa54d08d3b968874217 100644
+--- a/drivers/filters/fltmgr/fltmgr.spec
++++ b/drivers/filters/fltmgr/fltmgr.spec
+@@ -130,3 +130,6 @@
+ 195 stdcall -version=0x600+ FltGetRequestorProcessIdEx(ptr)
+ 196 stdcall -version=0x600+ FltGetRequestorSessionId(ptr ptr)
+ 197 stdcall FltIs32bitProcess(ptr)
++
++# 2026-12-22 Kundows contributors: export the native file context query.
++198 stdcall FltSupportsFileContexts(ptr)

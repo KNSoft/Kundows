@@ -1,0 +1,131 @@
+diff --git a/dll/win32/fltlib/management.c b/dll/win32/fltlib/management.c
+index a70e3e293ac83af8c0227d30a66beef3ac82d3ee..13eb5d802d5c5ba248e334d53f45874c1c469493 100644
+--- a/dll/win32/fltlib/management.c
++++ b/dll/win32/fltlib/management.c
+@@ -426,20 +426,58 @@
+     return CloseHandle(Instance) ? S_OK : HRESULT_FROM_WIN32(GetLastError());
+ }
+ 
++/* Modified 2026-12-22 by Kundows contributors: instance search access and I/O modes. */
++static HRESULT
++FilterpOpenInstanceManager(BOOL Volume, PHANDLE File)
++{
++    UNICODE_STRING Name = RTL_CONSTANT_STRING(L"\\FileSystem\\Filters\\FltMgr");
++    OBJECT_ATTRIBUTES Attributes;
++    IO_STATUS_BLOCK IoStatus;
++    NTSTATUS Status;
++
++    /* Match CreateFileW on the fixed manager path. Only the filter parent
++     * uses FILE_FLAG_OVERLAPPED; both parents require read/write access. */
++    InitializeObjectAttributes(&Attributes, &Name, OBJ_CASE_INSENSITIVE, NULL, NULL);
++    Status = NtCreateFile(File, GENERIC_READ | GENERIC_WRITE | SYNCHRONIZE | FILE_READ_ATTRIBUTES,
++                          &Attributes, &IoStatus, NULL, FILE_ATTRIBUTE_NORMAL,
++                          FILE_SHARE_READ | FILE_SHARE_WRITE, FILE_OPEN,
++                          FILE_NON_DIRECTORY_FILE | (Volume ? FILE_SYNCHRONOUS_IO_NONALERT : 0),
++                          NULL, 0);
++    return NT_SUCCESS(Status) ? S_OK : NtStatusToHResult(Status);
++}
++
++static HRESULT
++FilterVolumeCreate(LPCWSTR Name, SIZE_T Chars, PHANDLE Result)
++{
++    struct
++    {
++        FLT_CTL_OPEN Open;
++        FLT_CTL_NAME Data;
++        WCHAR Name[FLT_CTL_VOLUME_NAME_MAX_CHARS];
++    } Bind;
++    DWORD BindSize, Transferred;
++    HANDLE File;
++    HRESULT hr;
++
++    BindSize = FilterpPackNamedOpen(&Bind.Open, FLT_CTL_NAMED_VOLUME, Name, Chars);
++    hr = FilterpOpenInstanceManager(TRUE, &File);
++    if (FAILED(hr))
++        return hr;
++
++    hr = FilterpDeviceIoControl(File, IOCTL_FILTER_CREATE, &Bind.Open, BindSize, NULL, 0, &Transferred);
++    if (FAILED(hr))
++        CloseHandle(File);
++    else
++        *Result = File;
++    return hr;
++}
++
+ static HRESULT
+ FilterpInstanceFindFirst(BOOL Volume, LPCWSTR Name, INSTANCE_INFORMATION_CLASS Class,
+                         LPVOID Buffer, DWORD Size, LPDWORD Bytes, LPHANDLE Find)
+ {
+-    struct
+-    {
+-        FLT_CTL_OPEN Open;
+-        FLT_CTL_NAME Data;
+-        WCHAR Name[FILTER_NAME_MAX_CHARS];
+-    } Bind;
+     const SIZE_T Max = Volume ? FLT_CTL_VOLUME_NAME_MAX_CHARS : FILTER_NAME_MAX_CHARS;
+-    BOOL FilterPath = FALSE;
+     SIZE_T Chars;
+-    DWORD BindSize, Transferred;
+     HANDLE File;
+     HRESULT hr;
+ 
+@@ -456,13 +494,28 @@
+     if (Chars > Max)
+         return Volume ? HRESULT_FROM_WIN32(ERROR_NOT_SUPPORTED) : E_INVALIDARG;
+ 
+-    BindSize = FilterpPackNamedOpen(&Bind.Open, Volume ? FLT_CTL_NAMED_VOLUME : FLT_CTL_NAMED_FILTER,
+-                                    Name, Chars);
+-    /* Even a filter search uses the fixed, synchronous, read-only manager. */
+-    hr = FilterpOpenFixedManager(FILE_READ_DATA, &File);
+-    if (!Volume)
+-    {
++    /* OPEN owns its count. Only FIND writes the caller's count for a valid
++     * name: a missing filter fails OPEN, a missing volume fails FIND. */
++    if (Volume)
++    {
++        hr = FilterVolumeCreate(Name, Chars, &File);
++        if (FAILED(hr))
++            return hr;
++    }
++    else
++    {
++        struct
++        {
++            FLT_CTL_OPEN Open;
++            FLT_CTL_NAME Data;
++            WCHAR Name[FILTER_NAME_MAX_CHARS];
++        } Bind;
++        BOOL FilterPath = FALSE;
++        DWORD BindSize, Transferred;
+         SIZE_T i;
++
++        BindSize = FilterpPackNamedOpen(&Bind.Open, FLT_CTL_NAMED_FILTER, Name, Chars);
++        hr = FilterpOpenInstanceManager(FALSE, &File);
+         for (i = 0; i < Chars; ++i)
+         {
+             if (Bind.Name[i] == L'\\')
+@@ -472,16 +525,14 @@
+                 break;
+             }
+         }
+-    }
+-    if (FAILED(hr))
+-        return hr;
+-
+-    /* OPEN owns its count. Only FIND writes the caller's count for a valid
+-     * name: a missing filter fails OPEN, a missing volume fails FIND. */
+-    hr = FilterpDeviceIoControl(File, IOCTL_FILTER_CREATE, &Bind.Open, BindSize, NULL, 0, &Transferred);
+-    /* Keep earlier manager errors ahead of the filter path error. */
+-    if (FilterPath && (SUCCEEDED(hr) || hr == ERROR_FLT_FILTER_NOT_FOUND))
+-        hr = E_INVALIDARG;
++        if (FAILED(hr))
++            return hr;
++
++        hr = FilterpDeviceIoControl(File, IOCTL_FILTER_CREATE, &Bind.Open, BindSize, NULL, 0, &Transferred);
++        /* Keep earlier manager errors ahead of the filter path error. */
++        if (FilterPath && (SUCCEEDED(hr) || hr == ERROR_FLT_FILTER_NOT_FOUND))
++            hr = E_INVALIDARG;
++    }
+     if (SUCCEEDED(hr))
+         hr = FilterpReadInstance(File, IOCTL_FILTER_FIND_FIRST, Class, Buffer, Size, Bytes);
+     if (FAILED(hr))

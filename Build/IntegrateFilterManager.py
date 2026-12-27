@@ -451,6 +451,12 @@ def query_layer(rows):
         ("DisplayResult.patch", "89511ba6e127bd7751668b78213d9729c31a09ed"),
         ("ParseEmpty.patch", "63ead0921ad0ea3aad0938f859819904896b7c6e"),
         ("Requestor.patch", "73b78575bfbde63a2fc2c5025f3d4bc768230992"),
+        ("NativeFileSupport.patch", "244a5a68a382bea81a7a6d4ddbdb91b7dae9293e"),
+        ("GenericWorkItem.patch", "fb427eb26e6c1a56268b0115efeac90d400598bd"),
+        ("DecodeParameters.patch", "0ce7c0ddcde58247093773d42967ba4a4a4f11ea"),
+        ("FileLockInit.patch", "d550254788added717837d794205498904bc2702"),
+        ("OplockBasics.patch", "e714cad17f724462311a2916af32d8f6de01fd6e"),
+        ("InstanceAccess.patch", "25d28e86889c35445bc0ffa7825ca71fd9e6a9f7"),
     )
     layer, before = 70, "a625574ba4f6af25b437f12b0eedde3b9d7286fa"
     for row, (origin, after) in zip(rows[70:], series):
@@ -639,6 +645,48 @@ the corresponding change. First resets new cursors before lookup; legacy searche
   for IRPs and the current attachment otherwise. The session comes from the thread's owning process.
   `FltIs32bitProcess` (`@197`, no version gate) returns TRUE on x86. On x64 the saved CREATE result
   can be FALSE even for WOW64 callers.
+"""
+        if layer >= 97:
+            query += """  If `Data->Thread` is NULL, `@196` returns `STATUS_UNSUCCESSFUL` without writing the output.
+  A process without a session can yield `0xFFFFFFFF` on success.
+
+**Layer 97 onward (source only).**
+
+- **Layer 97.** `FltSupportsFileContexts` (`@198`, ≤ `APC_LEVEL`) checks for a V1+ FCB header with a
+  non-NULL `FileContextSupportPointer`. It tests the slot address, not the value stored there.
+  The SP1 initializer sets V0. This query neither creates nor emulates file contexts.
+"""
+        if layer >= 98:
+            query += """- **Layer 98.** `FltAllocateGenericWorkItem`, `FltFreeGenericWorkItem` and `FltQueueGenericWorkItem`
+  (`@199`–`@201`, ≤ `DISPATCH_LEVEL`) operate on caller-owned items. Queue only on a live filter or
+  instance. Both modes start two dedicated FltMgr threads for `DelayedWorkQueue` before registration.
+  Critical and HyperCritical use executive queues. The `PASSIVE_LEVEL` callback can free or requeue
+  the item before the queue call returns. Instances accept work through `InstanceTeardownComplete`.
+  FltMgr holds rundown protection until the callback returns. Never wait for your own detach,
+  unregister or unload, or block all workers waiting for work on their queue.
+"""
+        if layer >= 99:
+            query += """- **Layer 99.** `FltDecodeParameters` (`@202`) returns addresses of MDL, buffer and length fields in
+  an existing IOPB, plus the required access. Absent fields yield NULL. Only FSCTL minors 0 and 4
+  qualify. Unsupported requests return `STATUS_INVALID_PARAMETER` without changing outputs.
+  Decoding neither locks pages nor dispatches I/O.
+"""
+        if layer >= 100:
+            query += """- **Layer 100.** `FltInitializeFileLock` and `FltUninitializeFileLock` (`@203`/`@204`, ≤ `APC_LEVEL`)
+  delegate to FsRtl with both callbacks NULL at initialization. Callers provide `FILE_LOCK` storage
+  and synchronization. These routines do not process lock requests.
+"""
+        if layer >= 101:
+            query += """- **Layer 101.** Set the `OPLOCK` slot to NULL before each `FltInitializeOplock` (`@205`), even on
+  reuse. This pin's FsRtl initializer leaves it untouched. `FltUninitializeOplock` (`@206`) enters a
+  critical region; callers still synchronize access. `FltCurrentBatchOplock` and `FltOplockIsFastIoPossible`
+  (`@207`/`@208`) only query state. All four require IRQL ≤ `APC_LEVEL`.
+"""
+        if layer >= 102:
+            query += """- **Layer 102.** Both layer 92 instance searches now request `GENERIC_READ | GENERIC_WRITE` on the
+  fixed manager path. Read-only access no longer suffices. `FilterInstanceFindFirst` uses an overlapped
+  handle; `FilterVolumeInstanceFindFirst` uses synchronous nonalertable I/O. FltLib waits for pending
+  requests in both cases. The FIND wire format and the layer 76 byte-count rules still apply.
 """
         if layer >= 87:
             query += "\n**Do not distribute layers 087–089 separately.**\n"

@@ -1,0 +1,51 @@
+diff --git a/drivers/filters/fltmgr/Lib.c b/drivers/filters/fltmgr/Lib.c
+index 80f76c6939b85cf0248577a25e2a53f49a092614..bc7891308daa59ab6fed95e257d21c433889709d 100644
+--- a/drivers/filters/fltmgr/Lib.c
++++ b/drivers/filters/fltmgr/Lib.c
+@@ -7,6 +7,7 @@
+ * MODIFIED:        2026-12-21, Kundows contributors: FltParseFileName: retained the extension pointer after a trailing dot
+ * MODIFIED:        2026-12-22, Kundows contributors: parse existing file name information
+ * MODIFIED:        2026-12-22, Kundows contributors: FltParseFileName: retained the final component buffer for empty names
++* MODIFIED:        2026-12-22, Kundows contributors: delegate caller-owned file lock setup and teardown to FsRtl
+ */
+ 
+ /* INCLUDES ******************************************************************/
+@@ -149,6 +150,26 @@ FltParseFileNameInformation(
+     return STATUS_SUCCESS;
+ }
+ 
++_IRQL_requires_max_(APC_LEVEL)
++VOID
++FLTAPI
++FltInitializeFileLock(
++    _Out_ PFILE_LOCK FileLock)
++{
++    PAGED_CODE();
++    FsRtlInitializeFileLock(FileLock, NULL, NULL);
++}
++
++_IRQL_requires_max_(APC_LEVEL)
++VOID
++FLTAPI
++FltUninitializeFileLock(
++    _In_ PFILE_LOCK FileLock)
++{
++    PAGED_CODE();
++    FsRtlUninitializeFileLock(FileLock);
++}
++
+ VOID
+ FltpFreeUnicodeString(_In_ PUNICODE_STRING String)
+ {
+diff --git a/drivers/filters/fltmgr/fltmgr.spec b/drivers/filters/fltmgr/fltmgr.spec
+index 6a13e2888d1139e2cd97a57b566801ba8ac00721..84ead8c720932afcd646bfeae8a760d9af952d73 100644
+--- a/drivers/filters/fltmgr/fltmgr.spec
++++ b/drivers/filters/fltmgr/fltmgr.spec
+@@ -141,3 +141,7 @@
+ 
+ # 2026-12-22 Kundows contributors: export FltDecodeParameters.
+ 202 stdcall FltDecodeParameters(ptr ptr ptr ptr ptr)
++
++# 2026-12-22 Kundows contributors: export the caller-owned file lock pair.
++203 stdcall FltInitializeFileLock(ptr)
++204 stdcall FltUninitializeFileLock(ptr)

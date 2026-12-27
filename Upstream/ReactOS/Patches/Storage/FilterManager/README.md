@@ -1,6 +1,6 @@
 # Filter Manager — NT 5.2 development
 
-**96 source layers.** `fltmgr.sys` and `fltlib.dll` target `NTDDI_WS03SP1`.
+**102 source layers.** `fltmgr.sys` and `fltlib.dll` target `NTDDI_WS03SP1`.
 `DLL_EXPORT_VERSION=0x600` sets the export level, not the target OS.
 
 **Layer 71 — `fltmc filters` (default).** `fltmgr.sys` and `fltmc.exe` **must come from the same build**.
@@ -93,6 +93,36 @@ the corresponding change. First resets new cursors before lookup; legacy searche
   for IRPs and the current attachment otherwise. The session comes from the thread's owning process.
   `FltIs32bitProcess` (`@197`, no version gate) returns TRUE on x86. On x64 the saved CREATE result
   can be FALSE even for WOW64 callers.
+  If `Data->Thread` is NULL, `@196` returns `STATUS_UNSUCCESSFUL` without writing the output.
+  A process without a session can yield `0xFFFFFFFF` on success.
+
+**Layer 97 onward (source only).**
+
+- **Layer 97.** `FltSupportsFileContexts` (`@198`, ≤ `APC_LEVEL`) checks for a V1+ FCB header with a
+  non-NULL `FileContextSupportPointer`. It tests the slot address, not the value stored there.
+  The SP1 initializer sets V0. This query neither creates nor emulates file contexts.
+- **Layer 98.** `FltAllocateGenericWorkItem`, `FltFreeGenericWorkItem` and `FltQueueGenericWorkItem`
+  (`@199`–`@201`, ≤ `DISPATCH_LEVEL`) operate on caller-owned items. Queue only on a live filter or
+  instance. Both modes start two dedicated FltMgr threads for `DelayedWorkQueue` before registration.
+  Critical and HyperCritical use executive queues. The `PASSIVE_LEVEL` callback can free or requeue
+  the item before the queue call returns. Instances accept work through `InstanceTeardownComplete`.
+  FltMgr holds rundown protection until the callback returns. Never wait for your own detach,
+  unregister or unload, or block all workers waiting for work on their queue.
+- **Layer 99.** `FltDecodeParameters` (`@202`) returns addresses of MDL, buffer and length fields in
+  an existing IOPB, plus the required access. Absent fields yield NULL. Only FSCTL minors 0 and 4
+  qualify. Unsupported requests return `STATUS_INVALID_PARAMETER` without changing outputs.
+  Decoding neither locks pages nor dispatches I/O.
+- **Layer 100.** `FltInitializeFileLock` and `FltUninitializeFileLock` (`@203`/`@204`, ≤ `APC_LEVEL`)
+  delegate to FsRtl with both callbacks NULL at initialization. Callers provide `FILE_LOCK` storage
+  and synchronization. These routines do not process lock requests.
+- **Layer 101.** Set the `OPLOCK` slot to NULL before each `FltInitializeOplock` (`@205`), even on
+  reuse. This pin's FsRtl initializer leaves it untouched. `FltUninitializeOplock` (`@206`) enters a
+  critical region; callers still synchronize access. `FltCurrentBatchOplock` and `FltOplockIsFastIoPossible`
+  (`@207`/`@208`) only query state. All four require IRQL ≤ `APC_LEVEL`.
+- **Layer 102.** Both layer 92 instance searches now request `GENERIC_READ | GENERIC_WRITE` on the
+  fixed manager path. Read-only access no longer suffices. `FilterInstanceFindFirst` uses an overlapped
+  handle; `FilterVolumeInstanceFindFirst` uses synchronous nonalertable I/O. FltLib waits for pending
+  requests in both cases. The FIND wire format and the layer 76 byte-count rules still apply.
 
 **Do not distribute layers 087–089 separately.**
 
@@ -193,7 +223,7 @@ or in a separate layer 70 checkout. Never stack options.
 
 ## Source identity
 
-ReactOS tree **`73b78575bfbde63a2fc2c5025f3d4bc768230992`**.
+ReactOS tree **`25d28e86889c35445bc0ffa7825ca71fd9e6a9f7`**.
 Kundows S `bcfeceb2b8d2def8737bce9ffb3c7e93756b2589`, ReactOS pin `4fbbefd614b218afd3f0cbf09aa32998ea3ad7a6`.
 For i386/amd64 the [single Series](../../Series.tsv) selects 18 rows through 005 and
 [one aggregate from 010](010-NativeDevelopment.patch). Never apply the archived diffs separately.
@@ -202,8 +232,8 @@ The [source ledger](Development/layers.json) records layer order, hashes and tre
 | Input | SHA-256 |
 | --- | --- |
 | Series | `c251607c93de00606a1771d4957b011525743f4302c40de21fa28b59bb5182ba` |
-| Aggregate | `6c4c9ce9523fd5a37ef5c861dd32f0a7a2b57a9ad7cec5553208720e3b51d15a` |
-| Layer lock | `bb3d4e48b445312e32ac316cdc36c3d6993d73eaacd4da7ce8c5cfdee1d859f3` |
+| Aggregate | `1b85f5958dcf4f6826469864fa2f7136575fc3166e2b946326e14bb0bc2a3e57` |
+| Layer lock | `61c05781012ecbf4289e5725393ef853e612da759e0947ced79195a706addc52` |
 
 [Scope, attribution, verification and updates](Development/STATUS.md) ·
 [Kundows MIT](Development/licenses/Kundows-MIT.txt) · [ReactOS COPYING](Development/licenses/ReactOS-COPYING).

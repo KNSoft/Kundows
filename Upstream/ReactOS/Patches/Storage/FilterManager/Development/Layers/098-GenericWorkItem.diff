@@ -1,0 +1,376 @@
+diff --git a/drivers/filters/fltmgr/CMakeLists.txt b/drivers/filters/fltmgr/CMakeLists.txt
+index f94a55cfaea53ef8e271af5038ecbfbd407fb771..cf306a0be9354e7053abf913648fa63869f8aadf 100644
+--- a/drivers/filters/fltmgr/CMakeLists.txt
++++ b/drivers/filters/fltmgr/CMakeLists.txt
+@@ -1,5 +1,6 @@
+ # 2026-12-16 Kundows contributors: Added the FltGetRoutineAddress build rule.
+ # 2026-12-21 Kundows contributors: Skip the PCH for the generated unit (__RELFILE__ differs).
++# 2026-12-22 Kundows contributors: Build generic work items in both configurations.
+ 
+ include_directories(
+     ${REACTOS_SOURCE_DIR}/sdk/include/reactos/drivers/fltmgr
+@@ -13,6 +14,7 @@
+     CreateOwner.c
+     Dispatch.c
+     Filter.c
++    GenericWorkItem.c
+     InstanceContext.c
+     Interface.c
+     Lib.c
+diff --git a/drivers/filters/fltmgr/DiskLifecycle.c b/drivers/filters/fltmgr/DiskLifecycle.c
+index bd89ea933f4cebbca989581568193b3614f1f480..d30e1f22cea6fc15eee1ca839081c479b5490a40 100644
+--- a/drivers/filters/fltmgr/DiskLifecycle.c
++++ b/drivers/filters/fltmgr/DiskLifecycle.c
+@@ -1,6 +1,7 @@
+ /*
+  * One-frame FAT disk instance lifecycle (single configured definition).
+  * Modified 2026-12-21 by Kundows contributors: use resident instance name comparison at APC_LEVEL.
++ * Modified 2026-12-22 by Kundows contributors: drain generic work at owner release.
+  * Copyright (c) 2026 Kundows contributors
+  * SPDX-License-Identifier: MIT
+  *
+@@ -139,6 +140,19 @@
+     }
+ }
+ 
++/* Only the failed setup or completed teardown owner waits, outside the
++ * list locks and still holding the instance and both parents. The last
++ * storage reference can be returned later, even at DISPATCH_LEVEL. */
++_IRQL_requires_(PASSIVE_LEVEL)
++static VOID
++ReleaseInstanceOwner(PFLT_INSTANCE I)
++{
++    ExWaitForRundownProtectionRelease(&I->GenericWorkItems);
++    /* Replace the wait block with EX_RUNDOWN_ACTIVE; never reopen admission. */
++    ExRundownCompleted(&I->GenericWorkItems);
++    FltpReleaseDiskInstance(I);
++}
++
+ static NTSTATUS
+ NotifySetup(PFLT_INSTANCE I, FLT_INSTANCE_SETUP_FLAGS Flags)
+ {
+@@ -214,7 +228,7 @@
+     LockLifecycle();
+     RemoveDiskSlot(I);
+     UnlockLifecycle();
+-    FltpReleaseDiskInstance(I);
++    ReleaseInstanceOwner(I);
+ }
+ 
+ static VOID
+@@ -455,6 +469,7 @@
+                 I->Base.Flags = FLT_OBFL_TYPE_INSTANCE;
+                 I->Base.PointerCount = 1;
+                 ExInitializeRundownProtection(&I->Base.RundownRef);
++                ExInitializeRundownProtection(&I->GenericWorkItems);
+                 ExInitializeRundownProtection(&I->CreateCalls);
+                 ExInitializeRundownProtection(&I->CreateOwners);
+                 KeInitializeEvent(&I->CreateStartDone, NotificationEvent, FALSE);
+@@ -537,7 +552,7 @@
+         RemoveDiskSlot(I);
+     UnlockLifecycle();
+     if (Reason) FinishTeardown(I, Reason);
+-    else FltpReleaseDiskInstance(I);
++    else ReleaseInstanceOwner(I);
+     return Status;
+ }
+ 
+diff --git a/drivers/filters/fltmgr/Filter.c b/drivers/filters/fltmgr/Filter.c
+index 743fece489ef732c752334e353d516bc118aa74a..b90e19d9a358f659eddd584bbecbdff443a696e0 100644
+--- a/drivers/filters/fltmgr/Filter.c
++++ b/drivers/filters/fltmgr/Filter.c
+@@ -8,6 +8,7 @@
+ * MODIFIED:        2026-12-15, Kundows contributors: passive Vista 2.02 registration
+ * MODIFIED:        2026-12-21, Kundows contributors: resident filter and instance name comparison
+ * MODIFIED:        2026-12-21, Kundows contributors: passive 2.02/2.03 END-only registration
++* MODIFIED:        2026-12-22, Kundows contributors: start and unwind delayed generic workers
+ */
+ 
+ /* INCLUDES ******************************************************************/
+@@ -642,7 +643,12 @@
+         Status = BuildNameUpcaseTable();
+         if (NT_SUCCESS(Status))
+             Status = StartConfigReader();
+-        if (NT_SUCCESS(Status)) return Status;
++        if (NT_SUCCESS(Status))
++        {
++            Status = FltpStartGenericWorkers();
++            if (!NT_SUCCESS(Status)) FltpDeleteFilterList();
++            return Status;
++        }
+ 
+         FreeNameUpcaseTable();
+         ExDeleteResourceLite(&FrameZero.AttachedVolumes.rLock);
+@@ -669,6 +675,7 @@
+ FltpDeleteFilterList(VOID)
+ {
+     /* DriverEntry failure before publication; no filter has been admitted. */
++    FltpStopGenericWorkers();
+     StopConfigReader();
+     FreeNameUpcaseTable();
+     ExDeleteResourceLite(&FrameZero.AttachedVolumes.rLock);
+diff --git a/drivers/filters/fltmgr/GenericWorkItem.c b/drivers/filters/fltmgr/GenericWorkItem.c
+new file mode 100644
+index 0000000000000000000000000000000000000000..a2cf31b5fee52f41714f018c2e5403ef98b7205c
+--- /dev/null
++++ b/drivers/filters/fltmgr/GenericWorkItem.c
+@@ -0,0 +1,219 @@
++/*
++ * Caller-owned generic minifilter work items.
++ * Copyright (c) 2026 Kundows contributors
++ * SPDX-License-Identifier: MIT
++ *
++ * Permission is hereby granted, free of charge, to any person obtaining a copy
++ * of this software and associated documentation files (the "Software"), to deal
++ * in the Software without restriction, including without limitation the rights
++ * to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
++ * copies of the Software, and to permit persons to whom the Software is
++ * furnished to do so, subject to the following conditions:
++ *
++ * The above copyright notice and this permission notice shall be included in all
++ * copies or substantial portions of the Software.
++ *
++ * THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
++ * IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
++ * FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
++ * AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
++ * LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
++ * OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
++ * SOFTWARE.
++ */
++#include "fltmgr.h"
++#include "fltmgrint.h"
++
++#define FM_TAG_WORK_ITEM 'iwMF'
++#define FM_TAG_DELAYED_QUEUE 'qwMF'
++#define FLTP_DELAYED_THREADS 2
++
++/* DiskWorker, RetireFrame and driver unload can all wait for rundown on
++ * the executive DelayedWorkQueue. Delivery must have its own threads. */
++typedef struct _FLTP_DELAYED_QUEUE
++{
++    KQUEUE Queue;
++    LIST_ENTRY Stop[FLTP_DELAYED_THREADS];
++    HANDLE Threads[FLTP_DELAYED_THREADS];
++    ULONG Created; /* Only the DriverEntry path reads or writes this count. */
++} FLTP_DELAYED_QUEUE;
++
++static FLTP_DELAYED_QUEUE *Delayed;
++
++struct _FLT_GENERIC_WORKITEM
++{
++    WORK_QUEUE_ITEM Work;
++    PVOID volatile Object; /* NULL when idle; also the interlocked queue claim. */
++    PFLT_GENERIC_WORKITEM_ROUTINE Routine;
++    PVOID Context;
++    PEX_RUNDOWN_REF Rundown;
++};
++
++_Must_inspect_result_
++_IRQL_requires_max_(DISPATCH_LEVEL)
++PFLT_GENERIC_WORKITEM FLTAPI
++FltAllocateGenericWorkItem(VOID)
++{
++    PFLT_GENERIC_WORKITEM Item = ExAllocatePoolWithTag(NonPagedPool, sizeof(*Item), FM_TAG_WORK_ITEM);
++
++    if (Item) Item->Object = NULL;
++    return Item;
++}
++
++_IRQL_requires_max_(DISPATCH_LEVEL)
++VOID FLTAPI
++FltFreeGenericWorkItem(_In_ PFLT_GENERIC_WORKITEM FltWorkItem)
++{
++    /* Claim an idle item for destruction. The caller owns its lifetime. */
++    if (!FltWorkItem || InterlockedCompareExchangePointer(&FltWorkItem->Object, FltWorkItem, NULL))
++        return;
++    ExFreePoolWithTag(FltWorkItem, FM_TAG_WORK_ITEM);
++}
++
++_IRQL_requires_(PASSIVE_LEVEL)
++static VOID NTAPI
++FltpProcessGenericWorkItem(_In_ PVOID Parameter)
++{
++    PFLT_GENERIC_WORKITEM Item = Parameter;
++    PFLT_GENERIC_WORKITEM_ROUTINE Routine = Item->Routine;
++    PVOID Context = Item->Context;
++    PEX_RUNDOWN_REF Rundown = Item->Rundown;
++    PVOID Object;
++
++    FLT_ASSERT(KeGetCurrentIrql() == PASSIVE_LEVEL);
++    /* Last access: the callback can free the item or queue it on a different
++     * object whose worker may even finish before this callback returns. */
++    Object = InterlockedExchangePointer(&Item->Object, NULL);
++    Routine(Item, Object, Context);
++    FLT_ASSERT(KeGetCurrentIrql() == PASSIVE_LEVEL);
++    FLT_ASSERT(!KeAreApcsDisabled());
++    ExReleaseRundownProtection(Rundown);
++}
++
++_IRQL_requires_(PASSIVE_LEVEL)
++static VOID NTAPI
++FltpDelayedGenericWorker(_In_ PVOID Context)
++{
++    FLTP_DELAYED_QUEUE *Self = Context;
++
++    /* Match the pin's delayed base increment, not an absolute priority. */
++    KeSetBasePriorityThread(KeGetCurrentThread(), 4);
++    for (;;)
++    {
++        PLIST_ENTRY Link = KeRemoveQueue(&Self->Queue, KernelMode, NULL);
++        PWORK_QUEUE_ITEM Work;
++
++        /* Kernel APCs restart inside KeRemoveQueue. Neither of these wait
++         * statuses is expected; never truncate an entry pointer to NTSTATUS. */
++        if ((ULONG_PTR)Link == STATUS_TIMEOUT || (ULONG_PTR)Link == STATUS_USER_APC)
++            continue;
++        if (Link == &Self->Stop[0] || Link == &Self->Stop[1]) break;
++        Work = CONTAINING_RECORD(Link, WORK_QUEUE_ITEM, List);
++        FltpProcessGenericWorkItem(Work->Parameter);
++    }
++    PsTerminateSystemThread(STATUS_SUCCESS);
++}
++
++/* Registration is still closed. FltpDeleteFilterList owns rollback even
++ * if only the queue or the first thread could be created. */
++_IRQL_requires_(PASSIVE_LEVEL)
++CODE_SEG("INIT")
++NTSTATUS
++FltpStartGenericWorkers(VOID)
++{
++    OBJECT_ATTRIBUTES Attributes;
++    HANDLE Thread;
++    NTSTATUS Status;
++
++    Delayed = ExAllocatePoolWithTag(NonPagedPool, sizeof(*Delayed), FM_TAG_DELAYED_QUEUE);
++    if (!Delayed) return STATUS_INSUFFICIENT_RESOURCES;
++    KeInitializeQueue(&Delayed->Queue, FLTP_DELAYED_THREADS);
++    Delayed->Created = 0;
++    InitializeObjectAttributes(&Attributes, NULL, OBJ_KERNEL_HANDLE, NULL, NULL);
++    while (Delayed->Created < FLTP_DELAYED_THREADS)
++    {
++        Status = PsCreateSystemThread(&Thread, SYNCHRONIZE, &Attributes,
++                                      NULL, NULL, FltpDelayedGenericWorker, Delayed);
++        if (!NT_SUCCESS(Status)) return Status;
++        Delayed->Threads[Delayed->Created++] = Thread;
++    }
++    return STATUS_SUCCESS;
++}
++
++_IRQL_requires_(PASSIVE_LEVEL)
++CODE_SEG("INIT")
++VOID
++FltpStopGenericWorkers(VOID)
++{
++    ULONG i;
++
++    if (!Delayed) return;
++    /* Either consumer can take either stop. Post all distinct entries
++     * before waiting on a particular handle, even for late starters. */
++    for (i = 0; i < Delayed->Created; ++i)
++        KeInsertQueue(&Delayed->Queue, &Delayed->Stop[i]);
++    for (i = 0; i < Delayed->Created; ++i)
++    {
++        NT_VERIFY(ZwWaitForSingleObject(Delayed->Threads[i], FALSE, NULL) == STATUS_SUCCESS);
++        NT_VERIFY(ZwClose(Delayed->Threads[i]) == STATUS_SUCCESS);
++    }
++    /* On this pin KeTerminateThread unlinks before signaling the thread.
++     * KeRundownQueue requires no waiters; it cannot be used to wake them. */
++    NT_VERIFY(KeRundownQueue(&Delayed->Queue) == NULL);
++    ExFreePoolWithTag(Delayed, FM_TAG_DELAYED_QUEUE);
++    Delayed = NULL;
++}
++
++_Must_inspect_result_
++_IRQL_requires_max_(DISPATCH_LEVEL)
++NTSTATUS FLTAPI
++FltQueueGenericWorkItem(_In_ PFLT_GENERIC_WORKITEM FltWorkItem,
++                        _In_ PVOID FltObject,
++                        _In_ PFLT_GENERIC_WORKITEM_ROUTINE WorkerRoutine,
++                        _In_ WORK_QUEUE_TYPE QueueType,
++                        _In_opt_ PVOID Context)
++{
++    PFLT_OBJECT Base = FltObject;
++    PEX_RUNDOWN_REF Rundown;
++
++    if (!FltWorkItem) return STATUS_INVALID_PARAMETER_1;
++    if (!Base) return STATUS_INVALID_PARAMETER_2;
++
++    /* The caller supplies a live pointer. DRAINING closes public lookup,
++     * not work admission. The instance owner already pins both parents. */
++    switch (Base->Flags & (FLT_OBFL_TYPE_INSTANCE | FLT_OBFL_TYPE_FILTER | FLT_OBFL_TYPE_VOLUME))
++    {
++        case FLT_OBFL_TYPE_FILTER:
++            Rundown = &Base->RundownRef;
++            break;
++        case FLT_OBFL_TYPE_INSTANCE:
++            Rundown = &((PFLT_INSTANCE)FltObject)->GenericWorkItems;
++            break;
++        default:
++            return STATUS_INVALID_PARAMETER_2;
++    }
++    if (!WorkerRoutine) return STATUS_INVALID_PARAMETER_3;
++    if (QueueType != CriticalWorkQueue && QueueType != DelayedWorkQueue &&
++        QueueType != HyperCriticalWorkQueue)
++        return STATUS_INVALID_PARAMETER_4;
++
++    if (InterlockedCompareExchangePointer(&FltWorkItem->Object, FltObject, NULL))
++        return STATUS_DEVICE_BUSY;
++    if (!ExAcquireRundownProtection(Rundown))
++    {
++        InterlockedExchangePointer(&FltWorkItem->Object, NULL);
++        return STATUS_FLT_DELETING_OBJECT;
++    }
++
++    FltWorkItem->Routine = WorkerRoutine;
++    FltWorkItem->Context = Context;
++    FltWorkItem->Rundown = Rundown;
++    ExInitializeWorkItem(&FltWorkItem->Work, FltpProcessGenericWorkItem, FltWorkItem);
++    /* No submitter I/O priority or ActivityId propagation on this pin.
++     * Either queue can run the callback and free the item before return. */
++    if (QueueType == DelayedWorkQueue)
++        KeInsertQueue(&Delayed->Queue, &FltWorkItem->Work.List);
++    else
++        ExQueueWorkItem(&FltWorkItem->Work, QueueType);
++    return STATUS_SUCCESS;
++}
+diff --git a/drivers/filters/fltmgr/fltmgr.spec b/drivers/filters/fltmgr/fltmgr.spec
+index 52a72633f332777c61647fa54d08d3b968874217..e10106b1813bc997b1f3d9f8c6f115ce7832db66 100644
+--- a/drivers/filters/fltmgr/fltmgr.spec
++++ b/drivers/filters/fltmgr/fltmgr.spec
+@@ -133,3 +133,8 @@
+ 
+ # 2026-12-22 Kundows contributors: export the native file context query.
+ 198 stdcall FltSupportsFileContexts(ptr)
++
++# 2026-12-22 Kundows contributors: export generic work items.
++199 stdcall FltAllocateGenericWorkItem()
++200 stdcall FltFreeGenericWorkItem(ptr)
++201 stdcall FltQueueGenericWorkItem(ptr ptr ptr long ptr)
+diff --git a/drivers/filters/fltmgr/fltmgrint.h b/drivers/filters/fltmgr/fltmgrint.h
+index 849ae51dbbb8b8b1f466aeb49dc031a86aef96af..69c1b888dd10f04385f41ca1cdf5f371adced265 100644
+--- a/drivers/filters/fltmgr/fltmgrint.h
++++ b/drivers/filters/fltmgr/fltmgrint.h
+@@ -207,6 +207,8 @@
+ #ifdef FLTMGR_NATIVE_FAT_VOLUME
+     LIST_ENTRY DiskHandleLinks; /* Enumeration only; never a FILE_OBJECT key. */
+ #endif
++    /* 2026-12-22 Kundows contributors: open through InstanceTeardownComplete. */
++    EX_RUNDOWN_REF GenericWorkItems;
+ } FLT_INSTANCE, *PFLT_INSTANCE;
+ 
+ 
+@@ -495,7 +497,13 @@
+ VOID FltpEnableRegistration(VOID);
+ BOOLEAN FltpRegistrationReady(VOID);
+ 
++/* 2026-12-22 Kundows contributors: a partial start also needs rollback. */
++_IRQL_requires_(PASSIVE_LEVEL)
++CODE_SEG("INIT") NTSTATUS FltpStartGenericWorkers(VOID);
++_IRQL_requires_(PASSIVE_LEVEL)
++CODE_SEG("INIT") VOID FltpStopGenericWorkers(VOID);
++
+ _IRQL_requires_max_(APC_LEVEL)
+ BOOLEAN FltpEqualFilterNames(_In_ PCUNICODE_STRING First, _In_ PCUNICODE_STRING Second);
+ 
+ /* Called with FilterListLock held exclusively. */

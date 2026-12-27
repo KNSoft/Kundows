@@ -1,0 +1,203 @@
+diff --git a/drivers/filters/fltmgr/Misc.c b/drivers/filters/fltmgr/Misc.c
+index 050256328797aae61e606787d8be8297b14aa89b..68d36dbe6562d398f304cc93f85fc23b76df7526 100644
+--- a/drivers/filters/fltmgr/Misc.c
++++ b/drivers/filters/fltmgr/Misc.c
+@@ -6,6 +6,7 @@
+  * PROGRAMMERS:     Ged Murphy (gedmurphy@reactos.org)
+  * MODIFIED:        2026-12-21, Kundows contributors: FltGetIrpName: added eight names and capitalized "Code"
+  * MODIFIED:        2026-12-22, Kundows contributors: use the IrpNames table in FltGetIrpName
++ * MODIFIED:        2026-12-22, Kundows contributors: implement FltDecodeParameters
+  */
+ 
+ /* INCLUDES ******************************************************************/
+@@ -238,6 +239,179 @@ FltGetIrpName(_In_ UCHAR IrpMajorCode)
+     return "<Invalid IRP Code>"; /* Windows 10.0.26100.9974 spelling. */
+ }
+ 
++/* Return addresses of IOPB fields even when their contents are NULL.
++ * A NULL slot means the operation has no such field. */
++NTSTATUS
++FLTAPI
++FltDecodeParameters(
++    _In_ PFLT_CALLBACK_DATA CallbackData,
++    _Outptr_opt_ PMDL **MdlAddressPointer,
++    _Outptr_opt_result_bytebuffer_(**Length) PVOID **Buffer,
++    _Outptr_opt_ PULONG *Length,
++    _Out_opt_ LOCK_OPERATION *DesiredAccess)
++{
++    PFLT_IO_PARAMETER_BLOCK Iopb = CallbackData->Iopb;
++    PFLT_PARAMETERS Params = &Iopb->Parameters;
++    PMDL *MdlSlot = NULL;
++    PVOID *BufferSlot;
++    PULONG LengthSlot = NULL;
++    LOCK_OPERATION Access = IoModifyAccess;
++
++    switch (Iopb->MajorFunction)
++    {
++        case IRP_MJ_CREATE:
++            BufferSlot = &Params->Create.EaBuffer;
++            LengthSlot = &Params->Create.EaLength;
++            break;
++
++        case IRP_MJ_CREATE_NAMED_PIPE:
++            BufferSlot = &Params->CreatePipe.Parameters;
++            Access = IoReadAccess;
++            break;
++
++        case IRP_MJ_READ:
++            BufferSlot = &Params->Read.ReadBuffer;
++            LengthSlot = &Params->Read.Length;
++            MdlSlot = &Params->Read.MdlAddress;
++            Access = IoWriteAccess;
++            break;
++
++        case IRP_MJ_WRITE:
++            BufferSlot = &Params->Write.WriteBuffer;
++            LengthSlot = &Params->Write.Length;
++            MdlSlot = &Params->Write.MdlAddress;
++            Access = IoReadAccess;
++            break;
++
++        case IRP_MJ_QUERY_INFORMATION:
++            BufferSlot = &Params->QueryFileInformation.InfoBuffer;
++            LengthSlot = &Params->QueryFileInformation.Length;
++            break;
++
++        case IRP_MJ_SET_INFORMATION:
++            BufferSlot = &Params->SetFileInformation.InfoBuffer;
++            LengthSlot = &Params->SetFileInformation.Length;
++            break;
++
++        case IRP_MJ_QUERY_EA:
++            BufferSlot = &Params->QueryEa.EaBuffer;
++            LengthSlot = &Params->QueryEa.Length;
++            MdlSlot = &Params->QueryEa.MdlAddress;
++            Access = IoWriteAccess;
++            break;
++
++        case IRP_MJ_SET_EA:
++            BufferSlot = &Params->SetEa.EaBuffer;
++            LengthSlot = &Params->SetEa.Length;
++            MdlSlot = &Params->SetEa.MdlAddress;
++            Access = IoReadAccess;
++            break;
++
++        case IRP_MJ_QUERY_VOLUME_INFORMATION:
++            BufferSlot = &Params->QueryVolumeInformation.VolumeBuffer;
++            LengthSlot = &Params->QueryVolumeInformation.Length;
++            break;
++
++        case IRP_MJ_SET_VOLUME_INFORMATION:
++            BufferSlot = &Params->SetVolumeInformation.VolumeBuffer;
++            LengthSlot = &Params->SetVolumeInformation.Length;
++            break;
++
++        case IRP_MJ_DIRECTORY_CONTROL:
++            /* Query and notify share these slots, regardless of minor code. */
++            BufferSlot = &Params->DirectoryControl.QueryDirectory.DirectoryBuffer;
++            LengthSlot = &Params->DirectoryControl.QueryDirectory.Length;
++            MdlSlot = &Params->DirectoryControl.QueryDirectory.MdlAddress;
++            Access = IoWriteAccess;
++            break;
++
++        case IRP_MJ_CREATE_MAILSLOT:
++            BufferSlot = &Params->CreateMailslot.Parameters;
++            Access = IoReadAccess;
++            break;
++
++        case IRP_MJ_QUERY_SECURITY:
++            BufferSlot = &Params->QuerySecurity.SecurityBuffer;
++            LengthSlot = &Params->QuerySecurity.Length;
++            MdlSlot = &Params->QuerySecurity.MdlAddress;
++            break;
++
++        case IRP_MJ_SET_SECURITY:
++            BufferSlot = &Params->SetSecurity.SecurityDescriptor;
++            Access = IoReadAccess;
++            break;
++
++        case IRP_MJ_SYSTEM_CONTROL:
++            BufferSlot = &Params->WMI.Buffer;
++            LengthSlot = &Params->WMI.BufferSize;
++            break;
++
++        case IRP_MJ_QUERY_QUOTA:
++            BufferSlot = &Params->QueryQuota.QuotaBuffer;
++            LengthSlot = &Params->QueryQuota.Length;
++            MdlSlot = &Params->QueryQuota.MdlAddress;
++            Access = IoWriteAccess;
++            break;
++
++        case IRP_MJ_SET_QUOTA:
++            BufferSlot = &Params->SetQuota.QuotaBuffer;
++            LengthSlot = &Params->SetQuota.Length;
++            MdlSlot = &Params->SetQuota.MdlAddress;
++            Access = IoReadAccess;
++            break;
++
++        case IRP_MJ_FILE_SYSTEM_CONTROL:
++            if (Iopb->MinorFunction != IRP_MN_USER_FS_REQUEST &&
++                Iopb->MinorFunction != IRP_MN_KERNEL_CALL)
++                return STATUS_INVALID_PARAMETER;
++
++            /* Fall through: FSCTL and IOCTL share the code and output slots.
++             * Only DeviceIoControl names the FastIo view. */
++        case IRP_MJ_DEVICE_CONTROL:
++        case IRP_MJ_INTERNAL_DEVICE_CONTROL:
++            if (FLT_IS_FASTIO_OPERATION(CallbackData))
++            {
++                BufferSlot = &Params->DeviceIoControl.FastIo.OutputBuffer;
++            }
++            else
++            {
++                ULONG Method = METHOD_FROM_CTL_CODE(Params->DeviceIoControl.Common.IoControlCode);
++
++                if (Method == METHOD_BUFFERED)
++                {
++                    BufferSlot = &Params->DeviceIoControl.Buffered.SystemBuffer;
++                }
++                else if (Method == METHOD_NEITHER)
++                {
++                    BufferSlot = &Params->DeviceIoControl.Neither.OutputBuffer;
++                    MdlSlot = &Params->DeviceIoControl.Neither.OutputMdlAddress;
++                }
++                else
++                {
++                    BufferSlot = &Params->DeviceIoControl.Direct.OutputBuffer;
++                    MdlSlot = &Params->DeviceIoControl.Direct.OutputMdlAddress;
++                    Access = (Method == METHOD_IN_DIRECT) ? IoReadAccess : IoWriteAccess;
++                }
++            }
++
++            /* Control requests publish the buffer slot before the MDL slot. */
++            if (Buffer) *Buffer = BufferSlot;
++            if (MdlAddressPointer) *MdlAddressPointer = MdlSlot;
++            if (Length) *Length = &Params->DeviceIoControl.Common.OutputBufferLength;
++            if (DesiredAccess) *DesiredAccess = Access;
++            return STATUS_SUCCESS;
++
++        default:
++            return STATUS_INVALID_PARAMETER;
++    }
++
++    if (MdlAddressPointer) *MdlAddressPointer = MdlSlot;
++    if (Buffer) *Buffer = BufferSlot;
++    if (Length) *Length = LengthSlot;
++    if (DesiredAccess) *DesiredAccess = Access;
++    return STATUS_SUCCESS;
++}
++
+ _Must_inspect_result_
+ _IRQL_requires_max_(DISPATCH_LEVEL)
+ NTSTATUS
+diff --git a/drivers/filters/fltmgr/fltmgr.spec b/drivers/filters/fltmgr/fltmgr.spec
+index e10106b1813bc997b1f3d9f8c6f115ce7832db66..6a13e2888d1139e2cd97a57b566801ba8ac00721 100644
+--- a/drivers/filters/fltmgr/fltmgr.spec
++++ b/drivers/filters/fltmgr/fltmgr.spec
+@@ -138,3 +138,6 @@
+ 199 stdcall FltAllocateGenericWorkItem()
+ 200 stdcall FltFreeGenericWorkItem(ptr)
+ 201 stdcall FltQueueGenericWorkItem(ptr ptr ptr long ptr)
++
++# 2026-12-22 Kundows contributors: export FltDecodeParameters.
++202 stdcall FltDecodeParameters(ptr ptr ptr ptr ptr)
