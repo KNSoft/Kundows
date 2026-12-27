@@ -1,0 +1,394 @@
+diff --git a/drivers/filters/fltmgr/DiskSource.c b/drivers/filters/fltmgr/DiskSource.c
+index 22d8eeae235d0807eaf5d88e24b9f04375b23163..3e80ddfcb6b6a5f85ca49cef7547e1db95b99476 100644
+--- a/drivers/filters/fltmgr/DiskSource.c
++++ b/drivers/filters/fltmgr/DiskSource.c
+@@ -4,6 +4,7 @@
+  *
+  * Copyright (c) 2026 Kundows contributors
+  * SPDX-License-Identifier: MIT
++ * 2026-12-22 Kundows contributors: share the registered FastFAT identity.
+  *
+  * Permission is hereby granted, free of charge, to any person obtaining a copy
+  * of this software and associated documentation files (the "Software"), to deal
+@@ -38,6 +39,92 @@
+            RtlEqualUnicodeString(&Cdo->DriverObject->DriverName, &Name, TRUE);
+ }
+ 
++static FAST_MUTEX ControlLock;
++static PDEVICE_OBJECT RegisteredControl; /* one reference; one disk CDO at this pin */
++
++VOID
++FltpInitializeNativeFat(VOID)
++{
++    ExInitializeFastMutex(&ControlLock);
++}
++
++/* Called under the I/O manager's FS-registration resource. Record identity
++ * only: no root I/O, enumeration, or mini callback here. */
++VOID
++FltpRecordNativeFatControl(PDEVICE_OBJECT Cdo, BOOLEAN Active)
++{
++    PDEVICE_OBJECT Drop = NULL;
++
++    if (Active && !IsFatControl(Cdo)) return;
++
++    ExAcquireFastMutex(&ControlLock);
++    if (Active && !RegisteredControl)
++    {
++        ObReferenceObject(Cdo);
++        RegisteredControl = Cdo;
++    }
++    else if (!Active && RegisteredControl == Cdo)
++    {
++        Drop = RegisteredControl;
++        RegisteredControl = NULL;
++    }
++    ExReleaseFastMutex(&ControlLock);
++    if (Drop) ObDereferenceObject(Drop);
++}
++
++#ifdef FLTMGR_NATIVE_FAT_VOLUME
++PDEVICE_OBJECT
++FltpReferenceNativeFatControl(VOID)
++{
++    PDEVICE_OBJECT Cdo;
++
++    ExAcquireFastMutex(&ControlLock);
++    Cdo = RegisteredControl;
++    if (Cdo) ObReferenceObject(Cdo);
++    ExReleaseFastMutex(&ControlLock);
++    return Cdo;
++}
++
++BOOLEAN
++FltpIsNativeFatControl(PDEVICE_OBJECT Cdo)
++{
++    BOOLEAN Active;
++
++    ExAcquireFastMutex(&ControlLock);
++    Active = RegisteredControl == Cdo;
++    ExReleaseFastMutex(&ControlLock);
++    return Active;
++}
++#endif
++
++/* Use the same FSD identity as mount admission, even on a volume without
++ * a frame. ControlLock pins the registered CDO through the VPB snapshot.
++ * No list lock, name lookup, pageable header or borrowed VPB crosses it. */
++_IRQL_requires_max_(APC_LEVEL)
++BOOLEAN
++FltpIsRegisteredFatOpen(_In_ PFILE_OBJECT FileObject)
++{
++    PDEVICE_OBJECT Disk = FileObject->DeviceObject;
++    PVPB Vpb;
++    BOOLEAN Match;
++    KIRQL Irql;
++
++    if (!Disk || (Disk->DeviceType != FILE_DEVICE_DISK &&
++                  Disk->DeviceType != FILE_DEVICE_VIRTUAL_DISK))
++        return FALSE;
++
++    ExAcquireFastMutex(&ControlLock);
++    IoAcquireVpbSpinLock(&Irql);
++    Vpb = FileObject->Vpb;
++    Match = RegisteredControl && FltpCurrentStreamVpb(Vpb, Disk) &&
++            Vpb->DeviceObject && Vpb->DeviceObject != RegisteredControl &&
++            Vpb->DeviceObject->DeviceType == FILE_DEVICE_DISK_FILE_SYSTEM &&
++            Vpb->DeviceObject->DriverObject == RegisteredControl->DriverObject;
++    IoReleaseVpbSpinLock(Irql);
++    ExReleaseFastMutex(&ControlLock);
++    return Match;
++}
++
+ BOOLEAN
+ FltpDiskSourceAvailable(VOID)
+ {
+diff --git a/drivers/filters/fltmgr/InstanceContext.c b/drivers/filters/fltmgr/InstanceContext.c
+index 016604c4addc9675779d83b1266edfb39fd231e6..bd2824b31f94cddef9325a9715d1a2eaf453bb3b 100644
+--- a/drivers/filters/fltmgr/InstanceContext.c
++++ b/drivers/filters/fltmgr/InstanceContext.c
+@@ -6,6 +6,7 @@
+  * 2026-12-22 Kundows contributors: Index resident headers for paged payloads.
+  * 2026-12-22 Kundows contributors: Initialize bucket locks and guard pool tags.
+  * 2026-12-22 Kundows contributors: Select a size row and back empty contexts.
++ * 2026-12-22 Kundows contributors: Query native capabilities on proven FSD opens.
+  *
+  * Permission is hereby granted, free of charge, to any person obtaining a copy
+  * of this software and associated documentation files (the "Software"), to deal
+@@ -614,14 +615,45 @@
+ C_ASSERT(FIELD_OFFSET(FLTP_FCB_HEADER_V1, FileContextSupportPointer) == 0x38);
+ #endif
+ 
++/* The caller holds a live, successful FSD open through return. This includes
++ * successful post-create before FO_HANDLE_CREATED, never a pre-create,
++ * failed/reparsed create or close. A FILE_OBJECT alone carries no IOSB.
++ * FastFAT sets up versioned advanced headers on FCBs, DCBs and the VCB. */
++_IRQL_requires_max_(APC_LEVEL)
++static const FSRTL_ADVANCED_FCB_HEADER *
++ContextHeaderForQuery(_In_opt_ PFILE_OBJECT FileObject)
++{
++    if (KeGetCurrentIrql() > APC_LEVEL || !FileObject ||
++        FileObject->Type != IO_TYPE_FILE || FileObject->Size != sizeof(FILE_OBJECT) ||
++        FlagOn(FileObject->Flags, FO_DIRECT_DEVICE_OPEN | FO_FILE_OPEN_CANCELLED |
++                                  FO_NAMED_PIPE | FO_MAILSLOT) ||
++        !FileObject->FsContext || !FltpRegistrationReady())
++        return NULL;
++
++    /* FatSetFileObject supplies a CCB even for directories and volumes.
++     * Its internal volume, directory and EA streams instead have no CCB
++     * and get section pointers from the FSD, not IoCreateStreamFileObject. */
++    if (FlagOn(FileObject->Flags, FO_STREAM_FILE))
++    {
++        if (FileObject->FsContext2 || !FileObject->SectionObjectPointer)
++            return NULL;
++    }
++    else if (!FileObject->FsContext2)
++        return NULL;
++
++    /* Only the caller's open, not the registration or mount locks, keeps
++     * this potentially pageable header live for the following reads. */
++    if (!FltpIsRegisteredFatOpen(FileObject))
++        return NULL;
++    return FsRtlGetPerStreamContextPointer(FileObject);
++}
++
+ _IRQL_requires_max_(APC_LEVEL)
+ BOOLEAN FLTAPI
+ FltSupportsFileContexts(_In_ PFILE_OBJECT FileObject)
+ {
+-    const FSRTL_ADVANCED_FCB_HEADER *Header;
+-
+-    PAGED_CODE();
+-    Header = FileObject->FsContext;
++    const FSRTL_ADVANCED_FCB_HEADER *Header = ContextHeaderForQuery(FileObject);
++
+     if (!Header || Header->Version < FSRTL_FCB_HEADER_V1)
+         return FALSE;
+ 
+@@ -677,10 +709,8 @@
+         return FALSE;
+     IoAcquireVpbSpinLock(&Irql);
+     Vpb = FileObject->Vpb;
+-    Match = Vpb && Vpb == Volume->DiskDeviceObject->Vpb &&
+-            Vpb->DeviceObject == Volume->FileSystemDeviceObject &&
+-            Vpb->RealDevice == Volume->DiskDeviceObject &&
+-            (Vpb->Flags & (VPB_MOUNTED | VPB_REMOVE_PENDING | VPB_RAW_MOUNT)) == VPB_MOUNTED;
++    Match = FltpCurrentStreamVpb(Vpb, Volume->DiskDeviceObject) &&
++            Vpb->DeviceObject == Volume->FileSystemDeviceObject;
+     IoReleaseVpbSpinLock(Irql);
+     return Match;
+ }
+@@ -724,25 +754,9 @@
+ BOOLEAN FLTAPI
+ FltSupportsStreamContexts(_In_ PFILE_OBJECT FileObject)
+ {
+-    PLIST_ENTRY Head, Link;
+-    BOOLEAN Supported = FALSE;
+-
+-    PAGED_CODE();
+-    if (!IsStreamOpen(FileObject) || !FltpRegistrationReady())
+-        return FALSE;
+-    LockStreamContexts();
+-    Head = &FltpDiskFrame()->AttachedVolumes.rList;
+-    for (Link = Head->Flink; Link != Head; Link = Link->Flink)
+-    {
+-        PFLT_VOLUME Volume = CONTAINING_RECORD(Link, FLT_VOLUME, Base.PrimaryLink);
+-        if (StreamVolumeMatches(Volume, FileObject))
+-        {
+-            Supported = SupportedStream(FileObject) != NULL;
+-            break;
+-        }
+-    }
+-    UnlockStreamContexts();
+-    return Supported;
++    const FSRTL_ADVANCED_FCB_HEADER *Header = ContextHeaderForQuery(FileObject);
++
++    return Header && FlagOn(Header->Flags2, FSRTL_FLAG2_SUPPORTS_FILTER_CONTEXTS);
+ }
+ 
+ static NTSTATUS
+@@ -1196,31 +1210,8 @@
+ BOOLEAN FLTAPI
+ FltSupportsStreamHandleContexts(_In_ PFILE_OBJECT FileObject)
+ {
+-#ifdef FLTMGR_NATIVE_FAT_VOLUME
+-    PLIST_ENTRY Head, Item;
+-    PROS_FAT_HANDLE_LIST List;
+-    BOOLEAN Supported = FALSE;
+-
+-    PAGED_CODE();
+-    if (!FileObject || !FltpRegistrationReady())
+-        return FALSE;
+-    LockStreamContexts();
+-    Head = &FltpDiskFrame()->AttachedVolumes.rList;
+-    for (Item = Head->Flink; Item != Head; Item = Item->Flink)
+-    {
+-        PFLT_VOLUME Volume = CONTAINING_RECORD(Item, FLT_VOLUME, Base.PrimaryLink);
+-        if (NT_SUCCESS(HandleListForOpen(Volume, FileObject, &List)))
+-        {
+-            Supported = TRUE;
+-            break;
+-        }
+-    }
+-    UnlockStreamContexts();
+-    return Supported;
+-#else
+-    UNREFERENCED_PARAMETER(FileObject);
+-    return FALSE;
+-#endif
++    /* The same capability, independent of handle storage and CRUD policy. */
++    return FltSupportsStreamContexts(FileObject);
+ }
+ 
+ static NTSTATUS
+@@ -1229,7 +1220,7 @@
+ {
+ #ifdef FLTMGR_NATIVE_FAT_VOLUME
+     PFLTP_CONTEXT_HEADER Header = NULL;
+-    PROS_FAT_HANDLE_LIST List;
++    PROS_FAT_HANDLE_LIST List = NULL;
+     PFLTP_HANDLE_LINK Link, Deleted = NULL;
+     PFLT_CONTEXT Previous = NULL;
+     NTSTATUS Status;
+diff --git a/drivers/filters/fltmgr/Interface.c b/drivers/filters/fltmgr/Interface.c
+index b6d54d9fed14b7a5686a1595cdbbfa2a78ee675c..1e87d5222c007b1f526a3088518d5fb55f109ec8 100644
+--- a/drivers/filters/fltmgr/Interface.c
++++ b/drivers/filters/fltmgr/Interface.c
+@@ -5,6 +5,7 @@
+ * PURPOSE:         Implements the driver interface
+ * PROGRAMMERS:     Ged Murphy (gedmurphy@reactos.org)
+ * MODIFIED:        2026-12-22, Kundows contributors: initialize context buckets before registration
++* MODIFIED:        2026-12-22, Kundows contributors: track FastFAT registration in both builds
+ */
+ 
+ /* INCLUDES ******************************************************************/
+@@ -1418,9 +1419,7 @@
+ 
+     PAGED_CODE();
+ 
+-#ifdef FLTMGR_NATIVE_FAT_VOLUME
+     FltpRecordNativeFatControl(DeviceObject, FsActive);
+-#endif
+     if (!FsActive)
+     {
+         FltpDetachFromFileSystemDevice(DeviceObject);
+@@ -1537,9 +1536,7 @@
+     DriverData.DriverObject = DriverObject;
+     FltpInitializeVolumeDetach();
+     FltpInitializeContextBuckets();
+-#ifdef FLTMGR_NATIVE_FAT_VOLUME
+     FltpInitializeNativeFat();
+-#endif
+ 
+     /* Save the registry key for this driver */
+     DriverData.ServiceKey.Length = RegistryPath->Length;
+diff --git a/drivers/filters/fltmgr/NativeVolume.c b/drivers/filters/fltmgr/NativeVolume.c
+index 5328ea202e95548422a030071d9c673211ccba8f..d38e3272ac7f831f037461109791cc849bfabcf9 100644
+--- a/drivers/filters/fltmgr/NativeVolume.c
++++ b/drivers/filters/fltmgr/NativeVolume.c
+@@ -3,6 +3,7 @@
+  * PURPOSE:     Replay already-mounted local fixed FastFAT volumes
+  * SPDX-License-Identifier: MIT
+  * COPYRIGHT:   Copyright 2026 Kundows contributors
++ * MODIFIED:    2026-12-22, Kundows contributors: share control identity with context queries
+  */
+ 
+ #include "fltmgr.h"
+@@ -12,42 +13,7 @@
+ #define TAG_NATIVE_FAT_LIST 'nfMF'
+ #define NATIVE_FAT_DEVICE_LIMIT 1024
+ 
+-static FAST_MUTEX ControlLock;
+-static PDEVICE_OBJECT RegisteredControl; /* one reference; one disk CDO at this pin */
+ static volatile LONG ScanActive;
+-
+-VOID
+-FltpInitializeNativeFat(VOID)
+-{
+-    ExInitializeFastMutex(&ControlLock);
+-}
+-
+-/* Called under the I/O manager's FS-registration resource. Record identity
+- * only: no root I/O, enumeration, or mini callback here. */
+-VOID
+-FltpRecordNativeFatControl(PDEVICE_OBJECT Cdo, BOOLEAN Active)
+-{
+-    const UNICODE_STRING Fat = RTL_CONSTANT_STRING(L"\\FileSystem\\Fastfat");
+-    PDEVICE_OBJECT Drop = NULL;
+-
+-    if (Cdo->DeviceType != FILE_DEVICE_DISK_FILE_SYSTEM ||
+-        !RtlEqualUnicodeString(&Cdo->DriverObject->DriverName, &Fat, TRUE))
+-        return;
+-
+-    ExAcquireFastMutex(&ControlLock);
+-    if (Active && !RegisteredControl)
+-    {
+-        ObReferenceObject(Cdo);
+-        RegisteredControl = Cdo;
+-    }
+-    else if (!Active && RegisteredControl == Cdo)
+-    {
+-        Drop = RegisteredControl;
+-        RegisteredControl = NULL;
+-    }
+-    ExReleaseFastMutex(&ControlLock);
+-    if (Drop) ObDereferenceObject(Drop);
+-}
+ 
+ static VOID
+ ReplayVolume(PDEVICE_OBJECT Cdo, PDEVICE_OBJECT Fs)
+@@ -67,9 +33,7 @@
+     Status = IoRosOpenMountedFatRoot(Fs, &Disk, &Root);
+     if (NT_SUCCESS(Status))
+     {
+-        ExAcquireFastMutex(&ControlLock);
+-        Active = RegisteredControl == Cdo;
+-        ExReleaseFastMutex(&ControlLock);
++        Active = FltpIsNativeFatControl(Cdo);
+         Status = Active ? FltpAttachWatchedVolume(Root, Cdo, Fs, Disk, NULL,
+                                                   FltpPrepareDiskBinding, FltpCloseDiskBinding, &Frame)
+                         : STATUS_VOLUME_DISMOUNTED;
+@@ -101,10 +65,7 @@
+         IoGetTopLevelIrp() || InterlockedCompareExchange(&ScanActive, TRUE, FALSE))
+         return;
+ 
+-    ExAcquireFastMutex(&ControlLock);
+-    Cdo = RegisteredControl;
+-    if (Cdo) ObReferenceObject(Cdo);
+-    ExReleaseFastMutex(&ControlLock);
++    Cdo = FltpReferenceNativeFatControl();
+     if (!Cdo) goto Done;
+ 
+     Status = IoEnumerateDeviceObjectList(Cdo->DriverObject, NULL, 0, &Count);
+diff --git a/drivers/filters/fltmgr/fltmgrint.h b/drivers/filters/fltmgr/fltmgrint.h
+index 94ebb0f364109ae6710dc44d6363e1334eed0506..4e409d420144d4ffb210169eef9405e4301805fc 100644
+--- a/drivers/filters/fltmgr/fltmgrint.h
++++ b/drivers/filters/fltmgr/fltmgrint.h
+@@ -387,9 +387,26 @@
+ ULONGLONG FltpCaptureDiskMount(VOID);
+ BOOLEAN FltpDiskSourceAvailable(VOID);
+ VOID FltpReplayMountedDisks(VOID);
+-#ifdef FLTMGR_NATIVE_FAT_VOLUME
++
++/* 2026-12-22 Kundows contributors: both builds record the disk CDO. */
+ VOID FltpInitializeNativeFat(VOID);
+ VOID FltpRecordNativeFatControl(PDEVICE_OBJECT Cdo, BOOLEAN Active);
++_IRQL_requires_max_(APC_LEVEL)
++BOOLEAN FltpIsRegisteredFatOpen(_In_ PFILE_OBJECT FileObject);
++
++/* VPB spin lock held. Check the open's own VPB against its origin disk.
++ * The caller must independently establish the mounted VDO's identity. */
++_IRQL_requires_(DISPATCH_LEVEL)
++static __inline BOOLEAN
++FltpCurrentStreamVpb(_In_opt_ PVPB Vpb, _In_ PDEVICE_OBJECT Disk)
++{
++    return Vpb && Vpb == Disk->Vpb && Vpb->RealDevice == Disk &&
++           (Vpb->Flags & (VPB_MOUNTED | VPB_REMOVE_PENDING | VPB_RAW_MOUNT)) == VPB_MOUNTED;
++}
++
++#ifdef FLTMGR_NATIVE_FAT_VOLUME
++PDEVICE_OBJECT FltpReferenceNativeFatControl(VOID);
++BOOLEAN FltpIsNativeFatControl(PDEVICE_OBJECT Cdo);
+ VOID FltpReplayNativeFatVolumes(VOID);
+ #endif
+ BOOLEAN FltpObserveDiskMount(PDEVICE_OBJECT Source, PIRP Irp, PNTSTATUS MountStatus);

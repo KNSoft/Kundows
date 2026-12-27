@@ -1,0 +1,205 @@
+diff --git a/drivers/filters/fltmgr/CreateOwner.c b/drivers/filters/fltmgr/CreateOwner.c
+index 9f7a04e857e264a14f53c306515583d0afd0885a..a1346117030c1cce0ceb5f1e2b8892f0567c339b 100644
+--- a/drivers/filters/fltmgr/CreateOwner.c
++++ b/drivers/filters/fltmgr/CreateOwner.c
+@@ -114,20 +114,21 @@ CaptureCreateQuery(FLTP_CREATE_OWNER *Owner)
+ static FORCEINLINE const FLTP_CREATE_QUERY *
+ CreateQuery(_In_ PFLT_CALLBACK_DATA Data)
+ {
+-    /* DDI input is a live manager-issued CBD, not a caller-built lookalike.
+-     * Both producers use FLTP_CREATE_CBD. The query lives in the nonpaged
+-     * owner until the last valid invocation/handback ends; no IRP read,
+-     * lock or extra reference is necessary at the consumer's IRQL. */
++    /* Only a live manager-issued CBD has this backing. Never derive a
++     * request from mutable IOPB fields or the public queue/context union. */
+     return CONTAINING_RECORD(Data, FLTP_CREATE_CBD, Data)->Query;
+ }
+ 
+ _IRQL_requires_max_(DISPATCH_LEVEL)
+ PEPROCESS FLTAPI
+ FltGetRequestorProcess(_In_ PFLT_CALLBACK_DATA Data)
+ {
+-    /* Neither path transfers a reference. Non-IRP queries observe the
+-     * current attachment at the time of the call. */
+-    return FLT_IS_IRP_OPERATION(Data) ? CreateQuery(Data)->Process : IoGetCurrentProcess();
++    const FLTP_CREATE_QUERY *Query;
++
++    if (!FLT_IS_IRP_OPERATION(Data))
++        return IoGetCurrentProcess();
++    Query = CreateQuery(Data);
++    return Query ? Query->Process : NULL;
+ }
+ 
+ _IRQL_requires_max_(DISPATCH_LEVEL)
+@@ -168,21 +169,30 @@ FltIs32bitProcess(_In_opt_ PFLT_CALLBACK_DATA Data)
+ {
+ #ifdef _WIN64
+     if (Data && FLT_IS_IRP_OPERATION(Data))
+-        return CreateQuery(Data)->Is32bitProcess;
++    {
++        const FLTP_CREATE_QUERY *Query = CreateQuery(Data);
++        if (Query)
++            return Query->Is32bitProcess;
++    }
+ 
++    /* Win64's NULL-IRP bitness query describes the caller only. */
+     return IoIs32bitProcess(NULL);
+ #else
+     UNREFERENCED_PARAMETER(Data);
+     return TRUE;
+ #endif
+ }
+ 
+ BOOLEAN FLTAPI
+ FltIsOperationSynchronous(_In_ PFLT_CALLBACK_DATA Data)
+ {
+-    /* CREATE is the only produced IRP class. No inference from FO flags,
+-     * caller changes to the IOPB, or FLT_PREOP_SYNCHRONIZE. */
+-    return !FLT_IS_IRP_OPERATION(Data) || CreateQuery(Data)->Synchronous;
++    const FLTP_CREATE_QUERY *Query;
++
++    if (!FLT_IS_IRP_OPERATION(Data))
++        return TRUE;
++    /* An unsubmitted CBD has no synchronous operation to report. */
++    Query = CreateQuery(Data);
++    return Query ? Query->Synchronous : FALSE;
+ }
+ 
+ VOID FLTAPI
+@@ -203,6 +213,106 @@ FltIsCallbackDataDirty(PFLT_CALLBACK_DATA Data)
+     return BooleanFlagOn(Data->Flags, FLTFL_CALLBACK_DATA_DIRTY);
+ }
+ 
++/* 2026-12-22 Kundows contributors: lifetime of generated callback data.
++ * The initiating pair is borrowed for the life of the allocation. This
++ * owner has no IRP, completion window or CREATE subscription. */
++#define TAG_GENERATED_CBD 'ciMF'
++
++typedef struct _FLTP_GENERATED_CBD
++{
++    PFLT_INSTANCE InitiatingInstance;
++    PFILE_OBJECT FileObject;
++    FLTP_CREATE_CBD Callback;
++    FLT_IO_PARAMETER_BLOCK Block;
++} FLTP_GENERATED_CBD;
++
++static VOID
++ResetGeneratedData(FLTP_GENERATED_CBD *Owner)
++{
++    PFLT_CALLBACK_DATA Data = &Owner->Callback.Data;
++    PFLT_IO_PARAMETER_BLOCK Block = &Owner->Block;
++
++    /* Contrary to the FltReuseCallbackData remarks, ordinary Windows
++     * reuse clears both public targets. Keep the initiating pair private. */
++    RtlZeroMemory(Block, sizeof(*Block));
++    /* Clear padding too. Thread and Iopb are const pointer members;
++     * initialize the nonzero pointer by copying its representation. */
++    RtlZeroMemory(Data, sizeof(*Data));
++    RtlCopyMemory(Add2Ptr(Data, FIELD_OFFSET(FLT_CALLBACK_DATA, Iopb)), &Block, sizeof(Block));
++    Data->Flags = FLTFL_CALLBACK_DATA_IRP_OPERATION | FLTFL_CALLBACK_DATA_GENERATED_IO;
++    Data->RequestorMode = KernelMode;
++}
++
++_Must_inspect_result_
++_IRQL_requires_max_(APC_LEVEL)
++NTSTATUS FLTAPI
++FltAllocateCallbackData(_In_ PFLT_INSTANCE Instance,
++                        _In_opt_ PFILE_OBJECT FileObject,
++                        _Outptr_ PFLT_CALLBACK_DATA *RetNewCallbackData)
++{
++    FLTP_GENERATED_CBD *Owner;
++
++    PAGED_CODE();
++    *RetNewCallbackData = NULL;
++    FLT_ASSERT(Instance != NULL);
++    Owner = ExAllocatePoolWithTag(NonPagedPool, sizeof(*Owner), TAG_GENERATED_CBD);
++    if (!Owner)
++        return STATUS_INSUFFICIENT_RESOURCES;
++
++    Owner->InitiatingInstance = Instance;
++    Owner->FileObject = FileObject;
++    Owner->Callback.Query = NULL;
++    ResetGeneratedData(Owner);
++    *RetNewCallbackData = &Owner->Callback.Data;
++    return STATUS_SUCCESS;
++}
++
++/* Reuse and free require exclusive handback of the allocating filter's
++ * own idle CBD. Only the manager-owned chain in the current IOPB is in
++ * scope; there is no borrowed, swapped or in-flight buffer protocol here. */
++_IRQL_requires_max_(DISPATCH_LEVEL)
++static VOID
++FltpFreeCallbackDataMdlChain(_In_ PFLT_CALLBACK_DATA Data)
++{
++    PMDL *Slot = NULL;
++    PMDL Mdl;
++
++    if (!NT_SUCCESS(FltDecodeParameters(Data, &Slot, NULL, NULL, NULL)) || !Slot)
++        return;
++
++    Mdl = *Slot;
++    while (Mdl)
++    {
++        PMDL Next = Mdl->Next;
++        if (FlagOn(Mdl->MdlFlags, MDL_PAGES_LOCKED))
++            MmUnlockPages(Mdl);
++        IoFreeMdl(Mdl);
++        Mdl = Next;
++    }
++    *Slot = NULL;
++}
++
++_IRQL_requires_max_(APC_LEVEL)
++VOID FLTAPI
++FltReuseCallbackData(_Inout_ PFLT_CALLBACK_DATA CallbackData)
++{
++    FLTP_GENERATED_CBD *Owner = CONTAINING_RECORD(CallbackData, FLTP_GENERATED_CBD, Callback.Data);
++
++    PAGED_CODE();
++    FltpFreeCallbackDataMdlChain(CallbackData);
++    ResetGeneratedData(Owner);
++}
++
++_IRQL_requires_max_(DISPATCH_LEVEL)
++VOID FLTAPI
++FltFreeCallbackData(_In_ PFLT_CALLBACK_DATA CallbackData)
++{
++    FLTP_GENERATED_CBD *Owner = CONTAINING_RECORD(CallbackData, FLTP_GENERATED_CBD, Callback.Data);
++
++    FltpFreeCallbackDataMdlChain(CallbackData);
++    ExFreePoolWithTag(Owner, TAG_GENERATED_CBD);
++}
++
+ static VOID
+ PublishReply(PFLT_CALLBACK_DATA Data, FLTP_CREATE_WINDOW Window,
+              FLT_PREOP_CALLBACK_STATUS Status, PVOID Context)
+diff --git a/drivers/filters/fltmgr/CreateOwner.h b/drivers/filters/fltmgr/CreateOwner.h
+index bcf6db367e5c09860f7877a17d5d24725278290c..3d1af9baca14a122bc97cf685ec302620931a4d3 100644
+--- a/drivers/filters/fltmgr/CreateOwner.h
++++ b/drivers/filters/fltmgr/CreateOwner.h
+@@ -18,9 +18,9 @@
+     BOOLEAN Synchronous;
+ } FLTP_CREATE_QUERY;
+ 
+-/* The only CBD producer at this pin gives every live CBD this backing,
+- * including the invocation-only draining copy. Never derive an IRP or a
+- * thread/process object from mutable client parameters. */
++/* 2026-12-22 Kundows contributors: shared backing for manager-issued CBDs.
++ * CREATE layers and draining copies point to their owner's capture. NULL
++ * means generated but unsubmitted, even though IRP_OPERATION is set. */
+ typedef struct _FLTP_CREATE_CBD
+ {
+     FLT_CALLBACK_DATA Data;
+diff --git a/drivers/filters/fltmgr/fltmgr.spec b/drivers/filters/fltmgr/fltmgr.spec
+index 15d5b4fc86365b02075b7067732f5708035ea56f..809802d91ee5b75e1c4d8bf136ce11989091c306 100644
+--- a/drivers/filters/fltmgr/fltmgr.spec
++++ b/drivers/filters/fltmgr/fltmgr.spec
+@@ -151,3 +151,8 @@
+ 206 stdcall FltUninitializeOplock(ptr)
+ 207 stdcall FltCurrentBatchOplock(ptr)
+ 208 stdcall FltOplockIsFastIoPossible(ptr)
++
++# 2026-12-22 Kundows contributors: export generated callback data lifetime routines.
++209 stdcall FltAllocateCallbackData(ptr ptr ptr)
++210 stdcall FltReuseCallbackData(ptr)
++211 stdcall FltFreeCallbackData(ptr)

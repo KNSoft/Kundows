@@ -1,6 +1,6 @@
 # Filter Manager — NT 5.2 development
 
-**102 source layers.** `fltmgr.sys` and `fltlib.dll` target `NTDDI_WS03SP1`.
+**108 source layers.** `fltmgr.sys` and `fltlib.dll` target `NTDDI_WS03SP1`.
 `DLL_EXPORT_VERSION=0x600` sets the export level, not the target OS.
 
 **Layer 71 — `fltmc filters` (default).** `fltmgr.sys` and `fltmc.exe` **must come from the same build**.
@@ -25,7 +25,7 @@ Layer 70 tests and ISOs do not cover later layers. See the [layer reviews](Devel
   accepts only passive registrations of the exact size with flags 0 or 1. Through layer 85,
   2.02/2.03 required a NULL operation table. For both versions, the three name callbacks and
   version-specific tail slots must be NULL. For these two versions (not 2.00), Native FAT OFF requires
-  a NULL context table; ON allows at most one entry each for volume, instance, stream and stream handle.
+  a NULL context table; ON allows multiple sizes (layer 107) for volume, instance, stream and stream handle.
 - **Layer 76.** On open or bind failure, FltLib's `FilterInstanceFindFirst` (classes 0–2) preserves
   the caller's byte count for valid filter names and zeroes it for names containing a backslash.
   The manager's error still takes precedence. Native Windows API tests on x86 and x64 covered only
@@ -123,6 +123,35 @@ the corresponding change. First resets new cursors before lookup; legacy searche
   fixed manager path. Read-only access no longer suffices. `FilterInstanceFindFirst` uses an overlapped
   handle; `FilterVolumeInstanceFindFirst` uses synchronous nonalertable I/O. FltLib waits for pending
   requests in both cases. The FIND wire format and the layer 76 byte-count rules still apply.
+- **Layer 103.** `FltAllocateContext` accepts `PagedPool` for instance and stream contexts, and for
+  stream handle contexts with Native FAT ON. Volume contexts and reference counts stay resident.
+  Release paged contexts at or below `APC_LEVEL`. If the last reference drops at `DISPATCH_LEVEL`,
+  FltMgr defers cleanup to a worker.
+- **Layer 104.** `fltmc` looks up the full HRESULT for ordinary FltLib errors. On `0x80070002`,
+  `filters`, `volumes`, `instances` (all or `-v`), `attach` and `detach` report only that FltMgr.sys
+  is not loaded (17 languages). `instances -f`, `load` and `unload` use ordinary error reporting.
+- **Layer 105.** `FltAllocateCallbackData`, `FltReuseCallbackData` and `FltFreeCallbackData`
+  (`@209`–`@211`) manage generated callback data (CBD). On Windows, separate calls submit I/O.
+  Here the CBD has no IRP or requestor thread. There is no submission path or I/O callback delivery.
+  Keep the instance and optional file object alive. Only the allocating filter may reuse or free
+  its idle CBD. Both operations free the manager-owned MDL chain. Reuse clears both IOPB targets.
+- **Layer 106.** Windows can direct opens below an instance. Here `FltCreateFile` and `FltCreateFileEx`
+  use `IoCreateFile` on the normal stack (`Instance = NULL`, `Flags = 0`). Trusted kernel callers at
+  `PASSIVE_LEVEL` can open only existing local files (`FILE_OPEN`, `FILE_NON_DIRECTORY_FILE`,
+  `OBJ_KERNEL_HANDLE`). Supply a stable `\Device\HarddiskVolumeN\...` path without reparses.
+  Access and sharing checks apply, including for writes. Request `SYNCHRONIZE` explicitly for
+  synchronous opens. Use `FltClose` and dereference any file object returned by Ex separately.
+- **Layer 107.** With Native FAT ON, passive 2.00/2.02/2.03 filters can register up to three distinct
+  fixed sizes (0–65,535 bytes) and one variable size per supported context type. FltMgr picks the
+  smallest exact or explicitly allowed larger size. Only if none matches does it use the variable row.
+  Supply a nonzero pool tag. This implementation does not assign the default described in WDK 26100.
+- **Layer 108.** Windows defines `FltSupports*Contexts` as file object capability queries. In both
+  modes, hold a live, successful open through the call (≤ `APC_LEVEL`). FltMgr checks the current
+  mounted VPB and matches the volume's `DriverObject` to that of the registered FastFAT control
+  device. Other file systems return FALSE. No FltMgr attachment is required.
+  `FltSupportsStreamContexts` (`@158`) and `FltSupportsStreamHandleContexts` (`@162`) both test the
+  FCB flag `FSRTL_FLAG2_SUPPORTS_FILTER_CONTEXTS`. `FltSupportsFileContexts` still needs the V1+ slot
+  absent on SP1 FastFAT. A positive query does not guarantee that FltMgr can set a context.
 
 **Do not distribute layers 087–089 separately.**
 
@@ -140,7 +169,7 @@ including PassThrough's CREATE entry. The manager forwards CREATE directly; its 
 and SET (Basic/EOF) paths have no minifilter subscribers.
 
 `FltGetFileNameInformation`, `FltGetFileNameInformationUnsafe`, `FltGetDestinationFileNameInformation`,
-`FltCreateFile`, `FltCreateFileEx`, `FltRequestOperationStatusCallback` (`@145`) and `FltSendMessage` return
+`FltRequestOperationStatusCallback` (`@145`) and `FltSendMessage` return
 `STATUS_NOT_IMPLEMENTED`. FltLib send/get/reply return `E_NOTIMPL`. `FltParseFileName` only splits supplied
 UTF-16 text. No name objects are produced; `FltReleaseFileNameInformation` (`@23`) is a no-op.
 The kernel lacks exports required by the original ClawSandbox, including `PsSetCreateProcessNotifyRoutineEx` and `ExAllocatePool2`.
@@ -184,7 +213,7 @@ its QueryTeardown callback prevents Start. With ON, its original INF (`Flags=1`)
 
 ## System `fltmc`
 
-**Layer 94 usage.** For later packages, follow the [reviews for each added layer](Development/ReviewIndex.md).
+**Layer 104 usage.** For later packages, follow the [reviews for each added layer](Development/ReviewIndex.md).
 When switching packages, use the new build's `fltmc.exe` with its matching `fltlib.dll` and `fltmgr.sys`.
 
 Start FltMgr on demand with `sc.exe start FltMgr` if stopped. For load, unload, attach and detach,
@@ -223,7 +252,7 @@ or in a separate layer 70 checkout. Never stack options.
 
 ## Source identity
 
-ReactOS tree **`25d28e86889c35445bc0ffa7825ca71fd9e6a9f7`**.
+ReactOS tree **`e88329746b0dc42fe51c11a7db9065fadc18530c`**.
 Kundows S `bcfeceb2b8d2def8737bce9ffb3c7e93756b2589`, ReactOS pin `4fbbefd614b218afd3f0cbf09aa32998ea3ad7a6`.
 For i386/amd64 the [single Series](../../Series.tsv) selects 18 rows through 005 and
 [one aggregate from 010](010-NativeDevelopment.patch). Never apply the archived diffs separately.
@@ -232,8 +261,8 @@ The [source ledger](Development/layers.json) records layer order, hashes and tre
 | Input | SHA-256 |
 | --- | --- |
 | Series | `c251607c93de00606a1771d4957b011525743f4302c40de21fa28b59bb5182ba` |
-| Aggregate | `1b85f5958dcf4f6826469864fa2f7136575fc3166e2b946326e14bb0bc2a3e57` |
-| Layer lock | `61c05781012ecbf4289e5725393ef853e612da759e0947ced79195a706addc52` |
+| Aggregate | `b7e15b5fac59c2dafd4bd65dd143a8dcda5ad7b9052981f2c614fe11ca2a0c69` |
+| Layer lock | `40a0571875569b10433c91103d4e62ea806325d54a924df1b72d57cb3e4f7aea` |
 
 [Scope, attribution, verification and updates](Development/STATUS.md) ·
 [Kundows MIT](Development/licenses/Kundows-MIT.txt) · [ReactOS COPYING](Development/licenses/ReactOS-COPYING).

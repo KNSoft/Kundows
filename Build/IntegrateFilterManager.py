@@ -457,6 +457,12 @@ def query_layer(rows):
         ("FileLockInit.patch", "d550254788added717837d794205498904bc2702"),
         ("OplockBasics.patch", "e714cad17f724462311a2916af32d8f6de01fd6e"),
         ("InstanceAccess.patch", "25d28e86889c35445bc0ffa7825ca71fd9e6a9f7"),
+        ("PagedContext.patch", "3d897b09170c47f8865e812c04a460ec70e6461e"),
+        ("DisplayError.patch", "3b9bc5037cee406866b86a7d22383686d4477d94"),
+        ("CallbackData.patch", "ec50ccd1778ea376edd1173a9a99f319b392e526"),
+        ("FileOpen.patch", "90808e81b5f474d49756ee4ac91c3f9730744880"),
+        ("ContextSizes.patch", "00b66f7e048c7081654ec3286255651cb766be87"),
+        ("StreamSupport.patch", "e88329746b0dc42fe51c11a7db9065fadc18530c"),
     )
     layer, before = 70, "a625574ba4f6af25b437f12b0eedde3b9d7286fa"
     for row, (origin, after) in zip(rows[70:], series):
@@ -523,11 +529,12 @@ Layer 70 tests and ISOs do not cover later layers. See the [layer reviews](Devel
             if layer >= 86:
                 table_rule = """Through layer 85,
   2.02/2.03 required a NULL operation table. For both versions, the three name callbacks and"""
+            context_limit = "at most one entry each" if layer < 107 else "multiple sizes (layer 107)"
             query += f"""- **Layer 75.** FltMgr still targets `NTDDI_WS03SP1`. Client headers select `FLT_REGISTRATION`
   2.00 for WS03 SP1, 2.02 for Vista through Windows 7 and 2.03 for Windows 8+. `FltRegisterFilter`
   accepts only passive registrations of the exact size with flags 0 or 1. {table_rule}
   version-specific tail slots must be NULL. For these two versions (not 2.00), Native FAT OFF requires
-  a NULL context table; ON allows at most one entry each for volume, instance, stream and stream handle.
+  a NULL context table; ON allows {context_limit} for volume, instance, stream and stream handle.
 """
         if layer >= 76:
             query += """- **Layer 76.** On open or bind failure, FltLib's `FilterInstanceFindFirst` (classes 0–2) preserves
@@ -688,12 +695,55 @@ the corresponding change. First resets new cursors before lookup; legacy searche
   handle; `FilterVolumeInstanceFindFirst` uses synchronous nonalertable I/O. FltLib waits for pending
   requests in both cases. The FIND wire format and the layer 76 byte-count rules still apply.
 """
+        if layer >= 103:
+            query += """- **Layer 103.** `FltAllocateContext` accepts `PagedPool` for instance and stream contexts, and for
+  stream handle contexts with Native FAT ON. Volume contexts and reference counts stay resident.
+  Release paged contexts at or below `APC_LEVEL`. If the last reference drops at `DISPATCH_LEVEL`,
+  FltMgr defers cleanup to a worker.
+"""
+        if layer >= 104:
+            query += """- **Layer 104.** `fltmc` looks up the full HRESULT for ordinary FltLib errors. On `0x80070002`,
+  `filters`, `volumes`, `instances` (all or `-v`), `attach` and `detach` report only that FltMgr.sys
+  is not loaded (17 languages). `instances -f`, `load` and `unload` use ordinary error reporting.
+"""
+            usage_layer = 104
+        if layer >= 105:
+            query += """- **Layer 105.** `FltAllocateCallbackData`, `FltReuseCallbackData` and `FltFreeCallbackData`
+  (`@209`–`@211`) manage generated callback data (CBD). On Windows, separate calls submit I/O.
+  Here the CBD has no IRP or requestor thread. There is no submission path or I/O callback delivery.
+  Keep the instance and optional file object alive. Only the allocating filter may reuse or free
+  its idle CBD. Both operations free the manager-owned MDL chain. Reuse clears both IOPB targets.
+"""
+        if layer >= 106:
+            query += """- **Layer 106.** Windows can direct opens below an instance. Here `FltCreateFile` and `FltCreateFileEx`
+  use `IoCreateFile` on the normal stack (`Instance = NULL`, `Flags = 0`). Trusted kernel callers at
+  `PASSIVE_LEVEL` can open only existing local files (`FILE_OPEN`, `FILE_NON_DIRECTORY_FILE`,
+  `OBJ_KERNEL_HANDLE`). Supply a stable `\\Device\\HarddiskVolumeN\\...` path without reparses.
+  Access and sharing checks apply, including for writes. Request `SYNCHRONIZE` explicitly for
+  synchronous opens. Use `FltClose` and dereference any file object returned by Ex separately.
+"""
+        if layer >= 107:
+            query += """- **Layer 107.** With Native FAT ON, passive 2.00/2.02/2.03 filters can register up to three distinct
+  fixed sizes (0–65,535 bytes) and one variable size per supported context type. FltMgr picks the
+  smallest exact or explicitly allowed larger size. Only if none matches does it use the variable row.
+  Supply a nonzero pool tag. This implementation does not assign the default described in WDK 26100.
+"""
+        if layer >= 108:
+            query += """- **Layer 108.** Windows defines `FltSupports*Contexts` as file object capability queries. In both
+  modes, hold a live, successful open through the call (≤ `APC_LEVEL`). FltMgr checks the current
+  mounted VPB and matches the volume's `DriverObject` to that of the registered FastFAT control
+  device. Other file systems return FALSE. No FltMgr attachment is required.
+  `FltSupportsStreamContexts` (`@158`) and `FltSupportsStreamHandleContexts` (`@162`) both test the
+  FCB flag `FSRTL_FLAG2_SUPPORTS_FILTER_CONTEXTS`. `FltSupportsFileContexts` still needs the V1+ slot
+  absent on SP1 FastFAT. A positive query does not guarantee that FltMgr can set a context.
+"""
         if layer >= 87:
             query += "\n**Do not distribute layers 087–089 separately.**\n"
         option = """
 Use the retained `Development/Options/` only at commit `0b25b85248cc54431ac0466afb6404ee942bad89`
 or in a separate layer 70 checkout. Never stack options.
 """
+    open_stubs = "`FltCreateFile`, `FltCreateFileEx`, " if layer < 106 else ""
     text = f"""# Filter Manager — NT 5.2 development
 
 **{len(rows)} source layers.** `fltmgr.sys` and `fltlib.dll` target `NTDDI_WS03SP1`.
@@ -713,7 +763,7 @@ including PassThrough's CREATE entry. The manager forwards CREATE directly; its 
 and SET (Basic/EOF) paths have no minifilter subscribers.
 
 `FltGetFileNameInformation`, `FltGetFileNameInformationUnsafe`, `FltGetDestinationFileNameInformation`,
-`FltCreateFile`, `FltCreateFileEx`, `FltRequestOperationStatusCallback` (`@145`) and `FltSendMessage` return
+{open_stubs}`FltRequestOperationStatusCallback` (`@145`) and `FltSendMessage` return
 `STATUS_NOT_IMPLEMENTED`. FltLib send/get/reply return `E_NOTIMPL`. `FltParseFileName` only splits supplied
 UTF-16 text. No name objects are produced; `FltReleaseFileNameInformation` (`@23`) is a no-op.
 The kernel lacks exports required by the original ClawSandbox, including `PsSetCreateProcessNotifyRoutineEx` and `ExAllocatePool2`.

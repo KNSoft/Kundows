@@ -1,0 +1,485 @@
+diff --git a/drivers/filters/fltmgr/InstanceContext.c b/drivers/filters/fltmgr/InstanceContext.c
+index 1a527c4458ac3f5aef1624399dd9a4b78cf35da5..48efc1899c907e7c9066fa2a85e544ee6845f364 100644
+--- a/drivers/filters/fltmgr/InstanceContext.c
++++ b/drivers/filters/fltmgr/InstanceContext.c
+@@ -1,8 +1,10 @@
+ /*
+- * Nonpaged instance, volume, stream and stream-handle contexts.
++ * Instance, volume, stream and stream-handle contexts.
+  * Copyright (c) 2026 Kundows contributors
+  * SPDX-License-Identifier: MIT
+  * 2026-12-21 Kundows contributors: Bound allocation to the registration slots.
++ * 2026-12-22 Kundows contributors: Index resident headers for paged payloads.
++ * 2026-12-22 Kundows contributors: Initialize bucket locks and guard pool tags.
+  *
+  * Permission is hereby granted, free of charge, to any person obtaining a copy
+  * of this software and associated documentation files (the "Software"), to deal
+@@ -34,9 +36,12 @@
+ 
+ typedef struct DECLSPEC_ALIGN(MEMORY_ALLOCATION_ALIGNMENT) _FLTP_CONTEXT_HEADER
+ {
+-    LONG References;
++    struct _FLTP_CONTEXT_HEADER *Next;
++    PFLT_CONTEXT Payload; /* Identity only at DISPATCH_LEVEL. */
++    LONG References; /* Protected by the index bucket after publication. */
+     LONG Used; /* An attached context is retired, not reusable, after unlink. */
+     ULONG PoolTag;
++    POOL_TYPE PoolType;
+     FLT_CONTEXT_TYPE Type;
+     PFLT_FILTER Filter;
+     PFLT_CONTEXT_CLEANUP_CALLBACK Cleanup;
+@@ -45,7 +50,6 @@
+         PVOID Owner; /* Non-volume slot owner, borrowed only under its lock. */
+         WORK_QUEUE_ITEM Work; /* Only after the last reference. */
+     };
+-    /* Aligned client payload starts at Header + 1. */
+ } FLTP_CONTEXT_HEADER, *PFLTP_CONTEXT_HEADER;
+ 
+ typedef struct _FLTP_VOLUME_CONTEXT
+@@ -56,8 +60,81 @@
+     FLTP_CONTEXT_HEADER Header;
+ } FLTP_VOLUME_CONTEXT, *PFLTP_VOLUME_CONTEXT;
+ 
+-C_ASSERT(FIELD_OFFSET(FLTP_VOLUME_CONTEXT, Header) + sizeof(FLTP_CONTEXT_HEADER) ==
+-         sizeof(FLTP_VOLUME_CONTEXT));
++C_ASSERT(sizeof(FLTP_CONTEXT_HEADER) % MEMORY_ALLOCATION_ALIGNMENT == 0);
++C_ASSERT(sizeof(FLTP_VOLUME_CONTEXT) % MEMORY_ALLOCATION_ALIGNMENT == 0);
++
++typedef struct _FLTP_CONTEXT_BUCKET
++{
++    KSPIN_LOCK Lock;
++    PFLTP_CONTEXT_HEADER Head;
++} FLTP_CONTEXT_BUCKET, *PFLTP_CONTEXT_BUCKET;
++
++/* The index stays resident for the driver's lifetime. */
++static FLTP_CONTEXT_BUCKET ContextBuckets[256];
++
++_IRQL_requires_(PASSIVE_LEVEL)
++CODE_SEG("INIT")
++VOID
++FltpInitializeContextBuckets(VOID)
++{
++    ULONG i;
++
++    for (i = 0; i < RTL_NUMBER_OF(ContextBuckets); ++i)
++    {
++        KeInitializeSpinLock(&ContextBuckets[i].Lock);
++        ContextBuckets[i].Head = NULL;
++    }
++}
++
++static PFLTP_CONTEXT_BUCKET
++ContextBucket(PFLT_CONTEXT Context)
++{
++    /* Fold in higher bits for page-aligned allocations. */
++    ULONG_PTR Key = (ULONG_PTR)Context / MEMORY_ALLOCATION_ALIGNMENT;
++    Key ^= Key >> 16;
++    Key ^= Key >> 8;
++    return &ContextBuckets[Key % RTL_NUMBER_OF(ContextBuckets)];
++}
++
++/* Lock order: slot lock (InstanceContextLock or FilterListLock) -> one
++ * bucket. Never nest buckets, acquire a slot, queue, free or call out under
++ * a bucket lock. The link address is valid only while holding that lock. */
++static PFLTP_CONTEXT_HEADER *
++FindContextLink(PFLTP_CONTEXT_BUCKET Bucket, PFLT_CONTEXT Context)
++{
++    PFLTP_CONTEXT_HEADER *Link = &Bucket->Head;
++    while (*Link && (*Link)->Payload != Context)
++        Link = &(*Link)->Next;
++    return Link;
++}
++
++static VOID
++IndexContext(PFLTP_CONTEXT_HEADER Header)
++{
++    PFLTP_CONTEXT_BUCKET Bucket = ContextBucket(Header->Payload);
++    KIRQL Irql;
++
++    KeAcquireSpinLock(&Bucket->Lock, &Irql);
++    Header->Next = Bucket->Head;
++    Bucket->Head = Header;
++    KeReleaseSpinLock(&Bucket->Lock, Irql);
++}
++
++/* Only a caller reference or a locked slot's reference may carry this
++ * pointer past the bucket unlock. The index itself owns no reference. */
++_IRQL_requires_max_(DISPATCH_LEVEL)
++static PFLTP_CONTEXT_HEADER
++BorrowContextHeader(PFLT_CONTEXT Context)
++{
++    PFLTP_CONTEXT_BUCKET Bucket = ContextBucket(Context);
++    PFLTP_CONTEXT_HEADER Header;
++    KIRQL Irql;
++
++    KeAcquireSpinLock(&Bucket->Lock, &Irql);
++    Header = *FindContextLink(Bucket, Context);
++    KeReleaseSpinLock(&Bucket->Lock, Irql);
++    return Header;
++}
+ 
+ static BOOLEAN
+ IsFixedRegistration(_In_ const ALLOCATE_CONTEXT_HEADER *Entry, _In_ FLT_CONTEXT_TYPE Type)
+@@ -136,6 +213,45 @@
+     return Type;
+ }
+ 
++/* Size is the bounded effective size. Only paged payloads need a second
++ * allocation. Compute the inline address once, before publication. */
++_IRQL_requires_max_(APC_LEVEL)
++static PFLTP_CONTEXT_HEADER
++AllocateContextStorage(FLT_CONTEXT_TYPE Type, SIZE_T Size, POOL_TYPE PoolType, ULONG Tag)
++{
++    SIZE_T Prefix = Type == FLT_VOLUME_CONTEXT ? sizeof(FLTP_VOLUME_CONTEXT) :
++                                               sizeof(FLTP_CONTEXT_HEADER);
++    PFLTP_CONTEXT_HEADER Header;
++    PVOID Block;
++
++    Block = ExAllocatePoolWithTag(NonPagedPool, Prefix + (PoolType == NonPagedPool ? Size : 0), Tag);
++    if (!Block)
++        return NULL;
++    if (Type == FLT_VOLUME_CONTEXT)
++    {
++        PFLTP_VOLUME_CONTEXT Node = Block;
++        Node->Volume = NULL;
++        InitializeListHead(&Node->FilterLink);
++        InitializeListHead(&Node->VolumeLink);
++        Header = &Node->Header;
++    }
++    else
++        Header = Block;
++
++    if (PoolType == PagedPool)
++    {
++        Header->Payload = ExAllocatePoolWithTag(PagedPool, Size, Tag);
++        if (!Header->Payload)
++        {
++            ExFreePoolWithTag(Block, Tag);
++            return NULL;
++        }
++    }
++    else
++        Header->Payload = (PUCHAR)Block + Prefix;
++    return Header;
++}
++
+ _IRQL_requires_max_(APC_LEVEL)
+ NTSTATUS
+ FLTAPI
+@@ -160,9 +276,8 @@
+         return STATUS_INVALID_PARAMETER;
+     if (ContextSize > MAXUSHORT)
+         return STATUS_INVALID_BUFFER_SIZE;
+-    /* FIXME: DISPATCH references and deferred destruction need a resident
+-     * header independent of any pageable payload. */
+-    if (PoolType != NonPagedPool)
++    if (PoolType != NonPagedPool &&
++        (PoolType != PagedPool || ContextType == FLT_VOLUME_CONTEXT))
+         return STATUS_NOT_SUPPORTED;
+     switch (ContextType)
+     {
+@@ -197,28 +312,19 @@
+         Size = Reg->Size == FLT_VARIABLE_SIZED_CONTEXTS ? ContextSize : Reg->Size;
+         if (ContextSize > Size ||
+             (ContextSize != Size && !(Reg->Flags & FLTFL_CONTEXT_REGISTRATION_NO_EXACT_SIZE_MATCH)))
+             Status = STATUS_FLT_CONTEXT_ALLOCATION_NOT_FOUND;
++        /* ARM3 reserves the big-pool tag and masks PROTECTED_POOL. */
++        else if (!Reg->PoolTag || Reg->PoolTag == ' GIB' || (Reg->PoolTag & PROTECTED_POOL))
++            Status = STATUS_NOT_SUPPORTED;
+         else
+         {
+-            if (ContextType == FLT_VOLUME_CONTEXT)
+-            {
+-                PFLTP_VOLUME_CONTEXT Node =
+-                    ExAllocatePoolWithTag(NonPagedPool, sizeof(*Node) + Size, Reg->PoolTag);
+-
+-                Header = Node ? &Node->Header : NULL;
+-                if (Node)
+-                {
+-                    Node->Volume = NULL;
+-                    InitializeListHead(&Node->FilterLink);
+-                    InitializeListHead(&Node->VolumeLink);
+-                }
+-            }
+-            else
+-                Header = ExAllocatePoolWithTag(NonPagedPool, sizeof(*Header) + Size, Reg->PoolTag);
++            Header = AllocateContextStorage(ContextType, Size, PoolType, Reg->PoolTag);
+             if (Header)
+             {
+                 Header->References = 1;
+                 Header->Used = 0;
++                Header->Owner = NULL;
++                Header->PoolType = PoolType;
+                 Header->PoolTag = Reg->PoolTag;
+                 Header->Type = ContextType;
+                 Header->Filter = Filter;
+@@ -227,9 +333,10 @@
+                 /* Kundows contributors, 2026-12-15: Windows 11+ guarantees
+                  * zeroed variable-size contexts for any registration version. */
+                 if (Reg->Size == FLT_VARIABLE_SIZED_CONTEXTS)
+-                    RtlZeroMemory(Header + 1, Size);
++                    RtlZeroMemory(Header->Payload, Size);
+ #endif
+-                *ReturnedContext = Header + 1;
++                IndexContext(Header);
++                *ReturnedContext = Header->Payload;
+                 return STATUS_SUCCESS;
+             }
+             Status = STATUS_INSUFFICIENT_RESOURCES;
+@@ -245,51 +352,93 @@
+ FLTAPI
+ FltReferenceContext(_In_ PFLT_CONTEXT Context)
+ {
+-    PFLTP_CONTEXT_HEADER Header = (PFLTP_CONTEXT_HEADER)Context - 1;
+-    InterlockedIncrement(&Header->References);
++    PFLTP_CONTEXT_BUCKET Bucket = ContextBucket(Context);
++    PFLTP_CONTEXT_HEADER Header;
++    KIRQL Irql;
++
++    KeAcquireSpinLock(&Bucket->Lock, &Irql);
++    Header = *FindContextLink(Bucket, Context);
++    if (Header)
++        ++Header->References;
++    KeReleaseSpinLock(&Bucket->Lock, Irql);
++    FLT_ASSERT(Header != NULL);
+ }
+ 
+ _IRQL_requires_max_(APC_LEVEL)
+-static VOID NTAPI
+-DestroyContext(_In_ PVOID Parameter)
++static VOID
++DoFreeContextMemory(_In_ PFLTP_CONTEXT_HEADER Header)
+ {
+-    PFLTP_CONTEXT_HEADER Header = Parameter;
+-    PFLT_FILTER Filter = Header->Filter;
++    ULONG Tag = Header->PoolTag;
+     PVOID Block = Header;
+ 
+     PAGED_CODE();
+     if (Header->Type == FLT_VOLUME_CONTEXT)
+     {
+         PFLTP_VOLUME_CONTEXT Node = CONTAINING_RECORD(Header, FLTP_VOLUME_CONTEXT, Header);
+         FLT_ASSERT(!Node->Volume && IsListEmpty(&Node->FilterLink) && IsListEmpty(&Node->VolumeLink));
+         Block = Node;
+     }
++    if (Header->PoolType == PagedPool)
++        ExFreePoolWithTag(Header->Payload, Tag);
++    ExFreePoolWithTag(Block, Tag);
++}
++
++_IRQL_requires_max_(APC_LEVEL)
++static VOID NTAPI
++DoFreeContext(_In_ PVOID Parameter)
++{
++    PFLTP_CONTEXT_HEADER Header = Parameter;
++    PFLT_FILTER Filter = Header->Filter;
++
++    PAGED_CODE();
++    FLT_ASSERT(Header->References == 0);
+     if (Header->Cleanup)
+-        Header->Cleanup(Header + 1, Header->Type);
+-    ExFreePoolWithTag(Block, Header->PoolTag);
++        Header->Cleanup(Header->Payload, Header->Type);
++    DoFreeContextMemory(Header);
+     FltObjectDereference(Filter);
+ }
+ 
++_IRQL_requires_max_(DISPATCH_LEVEL)
++static VOID
++DropContextReference(PFLT_CONTEXT Context)
++{
++    PFLTP_CONTEXT_BUCKET Bucket = ContextBucket(Context);
++    PFLTP_CONTEXT_HEADER *Link, Header;
++    KIRQL Irql;
++
++    /* Zero and unlink are one operation. Only the unlinker can reuse
++     * Owner as Work or destroy the allocation, always outside the lock. */
++    KeAcquireSpinLock(&Bucket->Lock, &Irql);
++    Link = FindContextLink(Bucket, Context);
++    Header = *Link;
++    if (!Header || --Header->References != 0)
++    {
++        KeReleaseSpinLock(&Bucket->Lock, Irql);
++        return;
++    }
++    *Link = Header->Next;
++    KeReleaseSpinLock(&Bucket->Lock, Irql);
++
++    /* No allocation is permitted to fail at the last DISPATCH-level drop.
++     * The non-unloadable manager owns the routine; the context's filter
++     * rundown reference also pins the mini through deferred cleanup. */
++    if (Irql > APC_LEVEL)
++    {
++        ExInitializeWorkItem(&Header->Work, DoFreeContext, Header);
++        ExQueueWorkItem(&Header->Work, CriticalWorkQueue);
++    }
++    else
++        DoFreeContext(Header);
++}
++
++/* Public callers must release paged contexts at <= APC_LEVEL. An internal
++ * last-instance return can be at DISPATCH_LEVEL for either payload pool. */
+ _IRQL_requires_max_(DISPATCH_LEVEL)
+ VOID
+ FLTAPI
+ FltReleaseContext(_In_ PFLT_CONTEXT Context)
+ {
+-    PFLTP_CONTEXT_HEADER Header = (PFLTP_CONTEXT_HEADER)Context - 1;
+-
+-    if (InterlockedDecrement(&Header->References) != 0)
+-        return;
+-
+-    /* No allocation is permitted to fail at the last DISPATCH-level drop.
+-     * The non-unloadable manager owns the routine; the context's filter
+-     * rundown reference also pins the mini through deferred cleanup. */
+-    if (KeGetCurrentIrql() == DISPATCH_LEVEL)
+-    {
+-        ExInitializeWorkItem(&Header->Work, DestroyContext, Header);
+-        ExQueueWorkItem(&Header->Work, CriticalWorkQueue);
+-    }
+-    else
+-        DestroyContext(Header);
++    DropContextReference(Context);
+ }
+ 
+ /* Non-volume slots have a reverse edge only while installed. All changes
+@@ -298,7 +447,10 @@
+ static VOID
+ UnbindContext(PFLT_CONTEXT Context)
+ {
+-    ((PFLTP_CONTEXT_HEADER)Context - 1)->Owner = NULL;
++    PFLTP_CONTEXT_HEADER Header = BorrowContextHeader(Context);
++    FLT_ASSERT(Header != NULL);
++    if (Header)
++        Header->Owner = NULL;
+ }
+ 
+ static VOID
+@@ -308,7 +460,7 @@
+         UnbindContext(Previous);
+     Header->Used = 1;
+     Header->Owner = Owner;
+-    FltReferenceContext(Header + 1);
++    FltReferenceContext(Header->Payload);
+ }
+ 
+ /* Delete also closes a never-published allocation to subsequent setters. */
+@@ -348,7 +500,7 @@
+     Previous = UnlinkInstanceContext(Instance);
+     KeReleaseSpinLock(&Instance->Filter->InstanceContextLock, Irql);
+     if (Previous)
+-        FltReleaseContext(Previous);
++        DropContextReference(Previous);
+ }
+ 
+ _IRQL_requires_max_(APC_LEVEL)
+@@ -397,8 +549,8 @@
+     if (!Instance || !NewContext ||
+         (Operation != FLT_SET_CONTEXT_KEEP_IF_EXISTS && Operation != FLT_SET_CONTEXT_REPLACE_IF_EXISTS))
+         return STATUS_INVALID_PARAMETER;
+-    Header = (PFLTP_CONTEXT_HEADER)NewContext - 1;
+-    if (Header->Type != FLT_INSTANCE_CONTEXT || Header->Filter != Instance->Filter)
++    Header = BorrowContextHeader(NewContext);
++    if (!Header || Header->Type != FLT_INSTANCE_CONTEXT || Header->Filter != Instance->Filter)
+         return STATUS_INVALID_PARAMETER;
+ 
+     KeAcquireSpinLock(&Instance->Filter->InstanceContextLock, &Irql);
+@@ -790,8 +942,8 @@
+     if (!Instance || !FileObject || !NewContext ||
+         (Operation != FLT_SET_CONTEXT_KEEP_IF_EXISTS && Operation != FLT_SET_CONTEXT_REPLACE_IF_EXISTS))
+         return STATUS_INVALID_PARAMETER;
+-    Header = (PFLTP_CONTEXT_HEADER)NewContext - 1;
+-    if (Header->Type != FLT_STREAM_CONTEXT || Header->Filter != Instance->Filter)
++    Header = BorrowContextHeader(NewContext);
++    if (!Header || Header->Type != FLT_STREAM_CONTEXT || Header->Filter != Instance->Filter)
+         return STATUS_INVALID_PARAMETER;
+ 
+     LockStreamContexts();
+@@ -1091,8 +1243,8 @@
+ #else
+     if (NewContext)
+     {
+-        Header = (PFLTP_CONTEXT_HEADER)NewContext - 1;
+-        if (Header->Type != FLT_STREAMHANDLE_CONTEXT || Header->Filter != Instance->Filter)
++        Header = BorrowContextHeader(NewContext);
++        if (!Header || Header->Type != FLT_STREAMHANDLE_CONTEXT || Header->Filter != Instance->Filter)
+             return STATUS_INVALID_PARAMETER;
+     }
+     LockStreamContexts();
+@@ -1283,7 +1435,7 @@
+ static PFLT_CONTEXT
+ VolumePayload(PFLTP_VOLUME_CONTEXT Node)
+ {
+-    return &Node->Header + 1;
++    return Node->Header.Payload;
+ }
+ 
+ static VOID
+@@ -1297,16 +1449,19 @@
+ }
+ 
+ /* The caller owns a reference. Only the winner of a live slot can drop
+- * its additional reference; neither a stale key nor a fresh lookup is used. */
++ * its additional reference; Owner is read only under the slot lock. */
+ _IRQL_requires_max_(APC_LEVEL)
+ VOID
+ FLTAPI
+ FltDeleteContext(_In_ PFLT_CONTEXT Context)
+ {
+-    PFLTP_CONTEXT_HEADER Header = (PFLTP_CONTEXT_HEADER)Context - 1;
++    PFLTP_CONTEXT_HEADER Header;
+     BOOLEAN Taken = FALSE;
+ 
+     PAGED_CODE();
++    Header = BorrowContextHeader(Context);
++    if (!Header)
++        return;
+     if (Header->Type == FLT_INSTANCE_CONTEXT)
+     {
+         PFLT_INSTANCE Instance;
+@@ -1420,8 +1575,8 @@
+     if (!Volume || !NewContext ||
+         (Operation != FLT_SET_CONTEXT_KEEP_IF_EXISTS && Operation != FLT_SET_CONTEXT_REPLACE_IF_EXISTS))
+         return STATUS_INVALID_PARAMETER;
+-    Header = (PFLTP_CONTEXT_HEADER)NewContext - 1;
+-    if (Header->Type != FLT_VOLUME_CONTEXT)
++    Header = BorrowContextHeader(NewContext);
++    if (!Header || Header->Type != FLT_VOLUME_CONTEXT)
+         return STATUS_INVALID_PARAMETER;
+     Node = CONTAINING_RECORD(Header, FLTP_VOLUME_CONTEXT, Header);
+ 
+diff --git a/drivers/filters/fltmgr/Interface.c b/drivers/filters/fltmgr/Interface.c
+index 53caf004a9a09289462dfb6766a80ac4835a4005..b6d54d9fed14b7a5686a1595cdbbfa2a78ee675c 100644
+--- a/drivers/filters/fltmgr/Interface.c
++++ b/drivers/filters/fltmgr/Interface.c
+@@ -4,6 +4,7 @@
+ * FILE:            drivers/filters/fltmgr/interface.c
+ * PURPOSE:         Implements the driver interface
+ * PROGRAMMERS:     Ged Murphy (gedmurphy@reactos.org)
++* MODIFIED:        2026-12-22, Kundows contributors: initialize context buckets before registration
+ */
+ 
+ /* INCLUDES ******************************************************************/
+@@ -1535,6 +1536,7 @@
+     RtlZeroMemory(&DriverData, sizeof(DRIVER_DATA));
+     DriverData.DriverObject = DriverObject;
+     FltpInitializeVolumeDetach();
++    FltpInitializeContextBuckets();
+ #ifdef FLTMGR_NATIVE_FAT_VOLUME
+     FltpInitializeNativeFat();
+ #endif
+diff --git a/drivers/filters/fltmgr/fltmgrint.h b/drivers/filters/fltmgr/fltmgrint.h
+index 69c1b888dd10f04385f41ca1cdf5f371adced265..cbad0df89d9b7ec7832f0e6762661b8db12f04ba 100644
+--- a/drivers/filters/fltmgr/fltmgrint.h
++++ b/drivers/filters/fltmgr/fltmgrint.h
+@@ -503,6 +503,10 @@
+ _IRQL_requires_(PASSIVE_LEVEL)
+ CODE_SEG("INIT") VOID FltpStopGenericWorkers(VOID);
+ 
++/* 2026-12-22 Kundows contributors: initialize the resident context index. */
++_IRQL_requires_(PASSIVE_LEVEL)
++CODE_SEG("INIT") VOID FltpInitializeContextBuckets(VOID);
++
+ _IRQL_requires_max_(APC_LEVEL)
+ BOOLEAN FltpEqualFilterNames(_In_ PCUNICODE_STRING First, _In_ PCUNICODE_STRING Second);
+ 

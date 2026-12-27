@@ -1,0 +1,203 @@
+diff --git a/drivers/filters/fltmgr/Object.c b/drivers/filters/fltmgr/Object.c
+index af5e32b8b8a56b29a31fcdaac8ef2e7da8df25a1..3d7b67ee95f1619eb5a1818c2f41272a33448233 100644
+--- a/drivers/filters/fltmgr/Object.c
++++ b/drivers/filters/fltmgr/Object.c
+@@ -4,6 +4,7 @@
+ * FILE:            drivers/filters/fltmgr/Object.c
+ * PURPOSE:         Miscellaneous library functions
+ * PROGRAMMERS:     Ged Murphy (gedmurphy@reactos.org)
++* Modified 2026-12-22 by Kundows contributors: ordinary FltCreateFile[Ex] opens.
+ */
+ 
+ // NOTE: Split this file into filter object and device object functions
+@@ -313,6 +314,103 @@ FltClose(_In_ HANDLE FileHandle)
+     return ZwClose(FileHandle);
+ }
+ 
++/* Syntax only: the trusted caller supplies a stable, non-reparsing local
++ * file name. Exclude device opens, DOS aliases, streams and relative paths. */
++static NTSTATUS
++FltpCheckFileOpenName(_In_opt_ PCUNICODE_STRING Name)
++{
++    static const UNICODE_STRING Prefix = RTL_CONSTANT_STRING(L"\\Device\\HarddiskVolume");
++    PCWSTR Path;
++    SIZE_T Count, Start, i;
++
++    if (!Name || !Name->Buffer || !Name->Length || Name->Length > Name->MaximumLength ||
++        Name->Length % sizeof(WCHAR) || Name->MaximumLength % sizeof(WCHAR) ||
++        Name->Length > MAXUSHORT - sizeof(WCHAR))
++        return STATUS_INVALID_PARAMETER;
++    if (!RtlPrefixUnicodeString(&Prefix, Name, TRUE))
++        return STATUS_NOT_SUPPORTED;
++
++    Path = Name->Buffer;
++    Count = Name->Length / sizeof(WCHAR);
++    Start = Prefix.Length / sizeof(WCHAR);
++    i = Start;
++    while (i < Count && Path[i] >= L'0' && Path[i] <= L'9')
++        ++i;
++    if (i == Start || i - Start > 10 || i == Count || Path[i] != L'\\')
++        return STATUS_NOT_SUPPORTED;
++
++    while (i < Count)
++    {
++        Start = ++i;
++        while (i < Count && Path[i] != L'\\')
++        {
++            if (Path[i] < L' ' || Path[i] == L'/' || Path[i] == L':')
++                return STATUS_NOT_SUPPORTED;
++            ++i;
++        }
++        /* No empty, dot, dot-dot or trailing-space/dot components. */
++        if (i == Start || Path[i - 1] == L'.' || Path[i - 1] == L' ')
++            return STATUS_NOT_SUPPORTED;
++    }
++    return STATUS_SUCCESS;
++}
++
++typedef struct _FLTP_FILE_OPEN
++{
++    LIST_ENTRY Link;
++    PETHREAD Thread;
++} FLTP_FILE_OPEN;
++
++/* Both exports use this path. IoCreateFile alone owns the caller's IOSB,
++ * even when the subsequent typed reference fails. No device hint: enter
++ * the normal stack on this thread with both parameter and access checks. */
++static NTSTATUS
++FltpCreateFile(_Out_ PHANDLE FileHandle,
++               _Outptr_opt_ PFILE_OBJECT *FileObject,
++               _In_ ACCESS_MASK DesiredAccess,
++               _In_ POBJECT_ATTRIBUTES Attributes,
++               _Out_ PIO_STATUS_BLOCK IoStatusBlock,
++               _In_ ULONG FileAttributes,
++               _In_ ULONG ShareAccess,
++               _In_ ULONG CreateOptions)
++{
++    HANDLE Handle = NULL;
++    PFILE_OBJECT File;
++    NTSTATUS OpenStatus, Status;
++
++    OpenStatus = IoCreateFile(&Handle, DesiredAccess, Attributes, IoStatusBlock,
++                              NULL, FileAttributes, ShareAccess, FILE_OPEN, CreateOptions,
++                              NULL, 0, CreateFileTypeNone, NULL,
++                              IO_CHECK_CREATE_PARAMETERS | IO_FORCE_ACCESS_CHECK);
++    if (!NT_SUCCESS(OpenStatus))
++        return OpenStatus;
++    if (!Handle)
++        return STATUS_INVALID_HANDLE;
++
++    /* Take a separate reference even for the handle-only API. */
++    Status = ObReferenceObjectByHandle(Handle, 0, *IoFileObjectType, KernelMode,
++                                       (PVOID *)&File, NULL);
++    if (!NT_SUCCESS(Status))
++    {
++        ZwClose(Handle);
++        return Status;
++    }
++    if (!File->Vpb || FlagOn(File->Flags, FO_DIRECT_DEVICE_OPEN | FO_VOLUME_OPEN |
++                             FO_STREAM_FILE | FO_NAMED_PIPE | FO_MAILSLOT | FO_DELETE_ON_CLOSE))
++    {
++        ObDereferenceObject(File);
++        ZwClose(Handle);
++        return STATUS_NOT_SUPPORTED;
++    }
++
++    if (FileObject)
++        *FileObject = File;
++    else
++        ObDereferenceObject(File);
++    *FileHandle = Handle;
++    return OpenStatus;
++}
++
+ _Must_inspect_result_
+ _IRQL_requires_max_(PASSIVE_LEVEL)
+ NTSTATUS
+@@ -333,8 +431,84 @@ FltCreateFileEx(_In_ PFLT_FILTER Filter,
+                 _In_ ULONG EaLength,
+                 _In_ ULONG Flags)
+ {
+-    UNIMPLEMENTED;
+-    return STATUS_NOT_IMPLEMENTED;
++    const ACCESS_MASK AllowedAccess = FILE_GENERIC_READ | FILE_GENERIC_WRITE | FILE_GENERIC_EXECUTE |
++                                      GENERIC_READ | GENERIC_WRITE | GENERIC_EXECUTE;
++    const ULONG AllowedOptions = FILE_NON_DIRECTORY_FILE | FILE_SYNCHRONOUS_IO_ALERT |
++                                 FILE_SYNCHRONOUS_IO_NONALERT | FILE_SEQUENTIAL_ONLY |
++                                 FILE_RANDOM_ACCESS | FILE_WRITE_THROUGH;
++    OBJECT_ATTRIBUTES Attributes;
++    FLT_OBJECT_FLAGS FilterFlags;
++    PFLT_MUTEX_LIST_HEAD Opens;
++    FLTP_FILE_OPEN Open;
++    PLIST_ENTRY Entry;
++    NTSTATUS Status;
++
++    /* Live filter and distinct, stable kernel buffers. Never publish a
++     * partial result or attempt to complete the IOSB on a local failure. */
++    if (FileHandle) *FileHandle = NULL;
++    if (FileObject) *FileObject = NULL;
++    if (KeGetCurrentIrql() != PASSIVE_LEVEL || KeAreAllApcsDisabled() || IoGetTopLevelIrp())
++        return STATUS_INVALID_DEVICE_STATE;
++    /* IoCreateFile uses PreviousMode for probing. Do not suppress probes,
++     * change subjects, direct to an instance or forward caller I/O flags. */
++    if (ExGetPreviousMode() != KernelMode || Instance || Flags)
++        return STATUS_NOT_SUPPORTED;
++    if (!FileHandle || !IoStatusBlock || !Filter || !ObjectAttributes ||
++        (PVOID)FileHandle == (PVOID)FileObject || ObjectAttributes->Length != sizeof(Attributes) ||
++        (ShareAccess & ~FILE_SHARE_VALID_FLAGS))
++        return STATUS_INVALID_PARAMETER;
++    FilterFlags = Filter->Base.Flags;
++    if (FlagOn(FilterFlags, FLT_OBFL_DRAINING | FLT_OBFL_ZOMBIED))
++        return STATUS_FLT_DELETING_OBJECT;
++    if (FilterFlags != FLT_OBFL_TYPE_FILTER || !Filter->Frame)
++        return STATUS_INVALID_PARAMETER;
++
++    /* Existing ordinary files only. Reject extra security/creation data,
++     * delete rights and special create options rather than dropping them. */
++    Attributes = *ObjectAttributes;
++    if (!FlagOn(Attributes.Attributes, OBJ_KERNEL_HANDLE) ||
++        (Attributes.Attributes & ~(OBJ_KERNEL_HANDLE | OBJ_CASE_INSENSITIVE | OBJ_FORCE_ACCESS_CHECK)) ||
++        Attributes.RootDirectory || Attributes.SecurityDescriptor || Attributes.SecurityQualityOfService ||
++        CreateDisposition != FILE_OPEN || !FlagOn(CreateOptions, FILE_NON_DIRECTORY_FILE) ||
++        (CreateOptions & ~AllowedOptions) || (DesiredAccess & ~AllowedAccess) ||
++        (FileAttributes & ~FILE_ATTRIBUTE_NORMAL) || AllocationSize || EaBuffer || EaLength)
++        return STATUS_NOT_SUPPORTED;
++    Status = FltpCheckFileOpenName(Attributes.ObjectName);
++    if (!NT_SUCCESS(Status))
++        return Status;
++    Attributes.Attributes |= OBJ_FORCE_ACCESS_CHECK;
++
++    Status = FltObjectReference(Filter);
++    if (!NT_SUCCESS(Status))
++        return Status;
++
++    /* The FSD may not have set a top-level IRP yet. Guard same-filter
++     * recursion through open and rollback, without holding a lock over I/O. */
++    Opens = &Filter->ActiveOpens;
++    Open.Thread = PsGetCurrentThread();
++    ExAcquireFastMutex(&Opens->mLock);
++    for (Entry = Opens->mList.Flink; Entry != &Opens->mList; Entry = Entry->Flink)
++    {
++        if (CONTAINING_RECORD(Entry, FLTP_FILE_OPEN, Link)->Thread == Open.Thread)
++        {
++            ExReleaseFastMutex(&Opens->mLock);
++            FltObjectDereference(Filter);
++            return STATUS_INVALID_DEVICE_STATE;
++        }
++    }
++    InsertHeadList(&Opens->mList, &Open.Link);
++    ++Opens->mCount;
++    ExReleaseFastMutex(&Opens->mLock);
++
++    Status = FltpCreateFile(FileHandle, FileObject, DesiredAccess, &Attributes, IoStatusBlock,
++                            FileAttributes, ShareAccess, CreateOptions);
++
++    ExAcquireFastMutex(&Opens->mLock);
++    RemoveEntryList(&Open.Link);
++    --Opens->mCount;
++    ExReleaseFastMutex(&Opens->mLock);
++    FltObjectDereference(Filter);
++    return Status;
+ }
+ 
+ _Must_inspect_result_

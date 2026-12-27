@@ -1,0 +1,594 @@
+diff --git a/base/applications/fltmc/fltmc.cpp b/base/applications/fltmc/fltmc.cpp
+index 09727c3817b0d965ee8d3f0a8d32f76ebe4162e8..71e673c051212d05fa0ac278bef174fb7756db57 100644
+--- a/base/applications/fltmc/fltmc.cpp
++++ b/base/applications/fltmc/fltmc.cpp
+@@ -8,6 +8,7 @@
+ * MODIFIED:    2026-12-22 (Kundows contributors) - Update volume columns and file system labels.
+ * MODIFIED:    2026-12-22 (Kundows) - Share altitude alignment for filters and instances.
+ * MODIFIED:    2026-12-22 (Kundows) - Align display and help command diagnostics and exit codes.
++* MODIFIED:    2026-12-22 (Kundows) - Align system error lookup and the FltMgr driver diagnostic.
+ */
+ 
+ // Please leave this temporary hack in place
+@@ -134,7 +135,7 @@
+ }
+ 
+ static void
+-LoadAndPrintString(ULONG MessageId, ...)
++DisplayMsg(ULONG MessageId, ...)
+ {
+     if (FAILED(OutputStatus))
+         return;
+@@ -153,26 +154,29 @@
+     va_end(Args);
+ }
+ 
+-void
+-PrintErrorText(_In_ ULONG ErrorCode, bool FilterList = false)
++static void
++DisplayError(_In_ DWORD ErrorCode)
+ {
+     if (FAILED(OutputStatus))
+         return;
+-    if (!FilterList && HRESULT_FACILITY(ErrorCode) == FACILITY_WIN32)
+-        ErrorCode = HRESULT_CODE(ErrorCode);
+-
+-    WCHAR Buffer[512];
+-    if (FormatMessageW(FORMAT_MESSAGE_FROM_SYSTEM | FORMAT_MESSAGE_IGNORE_INSERTS,
+-                       0, ErrorCode, 0, Buffer, _countof(Buffer), 0))
+-        Print(L"%ls\n", Buffer);
++
++    /* Let the system map HRESULTs and reject missing inserts. */
++    WCHAR Buffer[256];
++    if (FormatMessageW(FORMAT_MESSAGE_FROM_SYSTEM, NULL, ErrorCode, 0, Buffer, _countof(Buffer), NULL))
++        OutputStatus = WriteText(STD_OUTPUT_HANDLE, Buffer);
+     else
+     {
+-        DWORD Error = GetLastError();
+-        if (FilterList)
+-            LoadAndPrintString(IDS_ERROR_LOOKUP, (UINT)ErrorCode, (UINT)Error);
+-        else if (Error != ERROR_MR_MID_NOT_FOUND)
+-            OutputStatus = HRESULT_FROM_WIN32(Error ? Error : ERROR_INVALID_DATA);
+-    }
++        const DWORD Error = GetLastError();
++        DisplayMsg(IDS_ERROR_LOOKUP, (UINT)ErrorCode, (UINT)Error);
++    }
++}
++
++static int
++ReportError(UINT Id, HRESULT hr)
++{
++    DisplayMsg(Id, (UINT)hr);
++    DisplayError((DWORD)hr);
++    return 1;
+ }
+ 
+ DWORD
+@@ -225,46 +229,36 @@
+ }
+ 
+ static bool
+-PrepareFilterChange()
++PrepareFilterChange(UINT Command)
+ {
+     DWORD dwError = SetDriverLoadPrivilege();
+     if (dwError == ERROR_SUCCESS)
+         return true;
+ 
+-    LoadAndPrintString(IDS_ERROR_PRIV, HRESULT_FROM_WIN32(dwError));
++    DisplayMsg(IDS_ERROR_PRIV, (UINT)HRESULT_FROM_WIN32(dwError));
++    if (Command == IDS_USAGE_LOAD || Command == IDS_USAGE_UNLOAD)
++        DisplayError(dwError);
+     return false;
+ }
+ 
+ int
+ LoadFilter(_In_ LPWSTR FilterName)
+ {
+-    if (!PrepareFilterChange())
++    if (!PrepareFilterChange(IDS_USAGE_LOAD))
+         return 1;
+ 
+     HRESULT hr = FilterLoad(FilterName);
+-    if (FAILED(hr))
+-    {
+-        LoadAndPrintString(IDS_ERROR_LOAD, hr);
+-        PrintErrorText(hr);
+-        return 1;
+-    }
+-    return 0;
++    return FAILED(hr) ? ReportError(IDS_ERROR_LOAD, hr) : 0;
+ }
+ 
+ int
+ UnloadFilter(_In_ LPWSTR FilterName)
+ {
+-    if (!PrepareFilterChange())
++    if (!PrepareFilterChange(IDS_USAGE_UNLOAD))
+         return 1;
+ 
+     HRESULT hr = FilterUnload(FilterName);
+-    if (FAILED(hr))
+-    {
+-        LoadAndPrintString(IDS_ERROR_UNLOAD, hr);
+-        PrintErrorText(hr);
+-        return 1;
+-    }
+-    return 0;
++    return FAILED(hr) ? ReportError(IDS_ERROR_UNLOAD, hr) : 0;
+ }
+ 
+ /* FltLib returns counted UTF-16 fields, in bytes relative to each entry. */
+@@ -311,7 +305,7 @@
+ {
+     if (!Printed)
+     {
+-        LoadAndPrintString(Id);
++        DisplayMsg(Id);
+         Print(L"%ls\n", Rule);
+         Printed = true;
+     }
+@@ -320,7 +314,7 @@
+ static const HRESULT InvalidData = HRESULT_FROM_WIN32(ERROR_INVALID_DATA);
+ 
+ static HRESULT
+-PrintFilterInfo(PBYTE Row, DWORD Bytes, bool Standard, bool &Printed)
++PrintFilterInformation(PBYTE Row, DWORD Bytes, bool Standard, bool &Printed)
+ {
+     (void)Printed; // Enumerate prints the header even for an empty first batch.
+     FIELD Name, Altitude = { L"", 0 };
+@@ -537,7 +531,7 @@
+         DWORD Span = Next ? Next : Bytes;
+         HRESULT hr;
+         if (View == Filters)
+-            hr = PrintFilterInfo(Row, Span, Standard, Printed);
++            hr = PrintFilterInformation(Row, Span, Standard, Printed);
+         else if (View == Volumes || View == AllInstances)
+             hr = VolumeEntry(Row, Span, Standard, View == AllInstances, Printed);
+         else
+@@ -674,16 +668,12 @@
+ }
+ 
+ static int
+-ReportError(UINT Id, HRESULT hr)
+-{
+-    const bool FilterList = Id == IDS_ERROR_FILTERS;
+-    if (FilterList && hr == HRESULT_FROM_WIN32(ERROR_FILE_NOT_FOUND))
+-        LoadAndPrintString(IDS_FLTMGR_NOT_LOADED);
+-    else
+-    {
+-        LoadAndPrintString(Id, (UINT)hr);
+-        PrintErrorText(hr, FilterList);
+-    }
++ReportManagerError(UINT Id, HRESULT hr)
++{
++    if (hr != HRESULT_FROM_WIN32(ERROR_FILE_NOT_FOUND))
++        return ReportError(Id, hr);
++
++    DisplayMsg(IDS_FLTMGR_NOT_LOADED);
+     return 1;
+ }
+ 
+@@ -698,12 +688,19 @@
+     {
+         /* Only filters propagates enumeration errors to the exit code. */
+         if (View == Filters)
+-            return ReportError(IDS_ERROR_FILTERS, hr);
+-        ReportError(View == Volumes ? IDS_ERROR_VOLUMES : IDS_ERROR_INSTANCES, hr);
++            return ReportManagerError(IDS_ERROR_FILTERS, hr);
++
++        const UINT Id = View == Volumes ? IDS_ERROR_VOLUMES : IDS_ERROR_INSTANCES;
++        if (View == ByFilter)
++            ReportError(Id, hr);
++        else if (View == ByVolume || FAILED(hr))
++            ReportManagerError(Id, hr);
++        else
++            DisplayMsg(Id, (UINT)hr);
+     }
+     else if (!Printed)
+-        LoadAndPrintString(View == Filters ? IDS_NO_FILTERS :
+-                           View == Volumes ? IDS_NO_VOLUMES : IDS_NO_INSTANCES);
++        DisplayMsg(View == Filters ? IDS_NO_FILTERS :
++                   View == Volumes ? IDS_NO_VOLUMES : IDS_NO_INSTANCES);
+     return 0;
+ }
+ 
+@@ -733,7 +730,7 @@
+ static int
+ Attach(PCWSTR Filter, PCWSTR Volume, PCWSTR Instance, PCWSTR Altitude)
+ {
+-    if (!PrepareFilterChange())
++    if (!PrepareFilterChange(IDS_USAGE_ATTACH))
+         return 1;
+ 
+     WCHAR Created[INSTANCE_NAME_MAX_CHARS + 1];
+@@ -741,7 +738,7 @@
+     HRESULT hr = Altitude ? FilterAttachAtAltitude(Filter, Volume, Altitude, Instance, sizeof(Created), Created)
+                           : FilterAttach(Filter, Volume, Instance, sizeof(Created), Created);
+     if (FAILED(hr))
+-        return ReportError(IDS_ERROR_ATTACH, hr);
++        return ReportManagerError(IDS_ERROR_ATTACH, hr);
+     AttachmentSucceeded = true;
+     /* Attach has no BytesReturned and must never be repeated for sizing. */
+     size_t i = 0;
+@@ -749,7 +746,7 @@
+         ++i;
+     if (!i || i == _countof(Created))
+         return ReportError(IDS_ERROR_CREATED_NAME, InvalidData);
+-    LoadAndPrintString(IDS_ATTACHED, Created);
++    DisplayMsg(IDS_ATTACHED, Created);
+     return 0;
+ }
+ 
+@@ -785,18 +782,18 @@
+ {
+     if (Command)
+     {
+-        LoadAndPrintString(Command->Description);
++        DisplayMsg(Command->Description);
+         Print(L"fltmc.exe %ls%ls\n\n", Command->Name, Command->Syntax);
+         return;
+     }
+ 
+-    LoadAndPrintString(IDS_USAGE);
++    DisplayMsg(IDS_USAGE);
+     for (size_t i = 0; i < _countof(Commands); ++i)
+     {
+         if (Commands[i].Description >= IDS_USAGE_INSTANCES)
+         {
+             Print(L"               %-12ls", Commands[i].Name);
+-            LoadAndPrintString(Commands[i].Description);
++            DisplayMsg(Commands[i].Description);
+         }
+     }
+ }
+@@ -816,7 +813,7 @@
+     const COMMAND *Command = Lookup(argv[1]);
+     if (!Command)
+     {
+-        LoadAndPrintString(IDS_INVALID_COMMAND, argv[1]);
++        DisplayMsg(IDS_INVALID_COMMAND, argv[1]);
+         Usage(NULL);
+         return 1;
+     }
+@@ -827,7 +824,7 @@
+             Topic = NULL;
+         const bool Unknown = argc > 2 && !Topic;
+         if (Unknown)
+-            LoadAndPrintString(IDS_INVALID_COMMAND, argv[2]);
++            DisplayMsg(IDS_INVALID_COMMAND, argv[2]);
+         Usage(Topic);
+         return Unknown ? 1 : 0;
+     }
+@@ -895,16 +892,16 @@
+             if ((argc == 4 || (argc == 5 && Value(argv[4], INSTANCE_NAME_MAX_CHARS))) &&
+                 Value(argv[2], FILTER_NAME_MAX_CHARS) && Value(argv[3], VOLUME_NAME_MAX_CHARS))
+             {
+-                if (!PrepareFilterChange())
++                if (!PrepareFilterChange(IDS_USAGE_DETACH))
+                     return 1;
+ 
+                 HRESULT hr = FilterDetach(argv[2], argv[3], argc == 5 ? argv[4] : NULL);
+-                return hr == S_OK ? 0 : ReportError(IDS_ERROR_DETACH, hr);
++                return hr == S_OK ? 0 : ReportManagerError(IDS_ERROR_DETACH, hr);
+             }
+             break;
+     }
+     if (!Display)
+-        LoadAndPrintString(IDS_INVALID_COMMAND, Command->Name);
++        DisplayMsg(IDS_INVALID_COMMAND, Command->Name);
+     Usage(Command);
+     return Display ? 1 : 2;
+ }
+diff --git a/base/applications/fltmc/lang/bg-BG.rc b/base/applications/fltmc/lang/bg-BG.rc
+index d41d545aac2b5646f597a910e1beb10e7ba4688c..6f2220eefb9076b3e16605bf2424c2d1e030902b 100644
+--- a/base/applications/fltmc/lang/bg-BG.rc
++++ b/base/applications/fltmc/lang/bg-BG.rc
+@@ -1,4 +1,5 @@
+ /* Modified by Kundows contributors on 2026-12-21 (GPL, see COPYING). */
++/* Modified by Kundows contributors on 2026-12-22: shared FltMgr driver diagnostic. */
+ 
+ LANGUAGE LANG_BULGARIAN, SUBLANG_DEFAULT
+ 
+@@ -44,6 +45,6 @@
+     IDS_NO_VOLUMES            "Няма томове\n"
+     IDS_NO_INSTANCES          "Няма екземпляри\n"
+     IDS_INVALID_COMMAND       "Невалидна команда или аргументи: %ls\n"
+-    IDS_FLTMGR_NOT_LOADED     "Филтрите не могат да се изброят, защото FltMgr не е зареден\n"
++    IDS_FLTMGR_NOT_LOADED     "Драйверът FltMgr.sys не е зареден\n"
+     IDS_ERROR_LOOKUP          "Неуспешно търсене на системното съобщение за 0x%08X (грешка 0x%08X)\n"
+ END
+diff --git a/base/applications/fltmc/lang/cs-CZ.rc b/base/applications/fltmc/lang/cs-CZ.rc
+index 83882f8a038c960859bc28f975bd0aa4ea359399..6d31dd3a432e6c9ce53226ed2e81c8ac7fa24dd3 100644
+--- a/base/applications/fltmc/lang/cs-CZ.rc
++++ b/base/applications/fltmc/lang/cs-CZ.rc
+@@ -1,4 +1,5 @@
+ /* Modified by Kundows contributors on 2026-12-21 (GPL, see COPYING). */
++/* Modified by Kundows contributors on 2026-12-22: shared FltMgr driver diagnostic. */
+ 
+ LANGUAGE LANG_CZECH, SUBLANG_DEFAULT
+ 
+@@ -44,6 +45,6 @@
+     IDS_NO_VOLUMES            "Nebyly nalezeny žádné svazky\n"
+     IDS_NO_INSTANCES          "Nebyly nalezeny žádné instance\n"
+     IDS_INVALID_COMMAND       "Neplatný příkaz nebo argumenty: %ls\n"
+-    IDS_FLTMGR_NOT_LOADED     "Nelze vypsat filtry, protože není načten ovladač FltMgr\n"
++    IDS_FLTMGR_NOT_LOADED     "Ovladač FltMgr.sys není načten\n"
+     IDS_ERROR_LOOKUP          "Nelze získat systémovou zprávu pro kód 0x%08X (chyba 0x%08X)\n"
+ END
+diff --git a/base/applications/fltmc/lang/de-DE.rc b/base/applications/fltmc/lang/de-DE.rc
+index c14e023ce5f820813ac54a5b000f48ab5dfbe6b8..b1fdf037826b1869674f6c1e63c2cd3ed267af3f 100644
+--- a/base/applications/fltmc/lang/de-DE.rc
++++ b/base/applications/fltmc/lang/de-DE.rc
+@@ -1,4 +1,5 @@
+ /* Modified by Kundows contributors on 2026-12-21 (GPL, see COPYING). */
++/* Modified by Kundows contributors on 2026-12-22: shared FltMgr driver diagnostic. */
+ 
+ LANGUAGE LANG_GERMAN, SUBLANG_NEUTRAL
+ 
+@@ -44,6 +45,6 @@
+     IDS_NO_VOLUMES            "Keine Volumes gefunden\n"
+     IDS_NO_INSTANCES          "Keine Instanzen gefunden\n"
+     IDS_INVALID_COMMAND       "Ungültiger Befehl oder ungültige Argumente: %ls\n"
+-    IDS_FLTMGR_NOT_LOADED     "Die Filter können nicht aufgelistet werden, da FltMgr nicht geladen ist\n"
++    IDS_FLTMGR_NOT_LOADED     "Der Treiber FltMgr.sys ist nicht geladen\n"
+     IDS_ERROR_LOOKUP          "Die Systemmeldung für 0x%08X konnte nicht abgerufen werden (Fehler 0x%08X)\n"
+ END
+diff --git a/base/applications/fltmc/lang/en-US.rc b/base/applications/fltmc/lang/en-US.rc
+index b10f8419cbb08a3b23d920a6d386cf201d429bef..aebf8fd11024f425d7edb7733dfe92b7bbc761c0 100644
+--- a/base/applications/fltmc/lang/en-US.rc
++++ b/base/applications/fltmc/lang/en-US.rc
+@@ -1,4 +1,5 @@
+ /* Modified by Kundows contributors on 2026-12-21 (GPL, see COPYING). */
++/* Modified by Kundows contributors on 2026-12-22: shared FltMgr driver diagnostic. */
+ 
+ LANGUAGE LANG_ENGLISH, SUBLANG_ENGLISH_US
+ 
+@@ -44,6 +45,6 @@
+     IDS_NO_VOLUMES            "No volumes found\n"
+     IDS_NO_INSTANCES          "No instances found\n"
+     IDS_INVALID_COMMAND       "Invalid command or arguments: %ls\n"
+-    IDS_FLTMGR_NOT_LOADED     "Cannot list filters because FltMgr is not loaded\n"
++    IDS_FLTMGR_NOT_LOADED     "The FltMgr.sys driver is not loaded\n"
+     IDS_ERROR_LOOKUP          "System message lookup for 0x%08X failed (error 0x%08X)\n"
+ END
+diff --git a/base/applications/fltmc/lang/es-ES.rc b/base/applications/fltmc/lang/es-ES.rc
+index 9b96d6681d24cc20eadee32e866837f4ff0cece1..da10303c045befce52a58af5009a3a256147eef1 100644
+--- a/base/applications/fltmc/lang/es-ES.rc
++++ b/base/applications/fltmc/lang/es-ES.rc
+@@ -1,4 +1,5 @@
+ /* Modified by Kundows contributors on 2026-12-21 (GPL, see COPYING). */
++/* Modified by Kundows contributors on 2026-12-22: shared FltMgr driver diagnostic. */
+ 
+ LANGUAGE LANG_SPANISH, SUBLANG_NEUTRAL
+ 
+@@ -44,6 +45,6 @@
+     IDS_NO_VOLUMES            "No se encontraron volúmenes\n"
+     IDS_NO_INSTANCES          "No se encontraron instancias\n"
+     IDS_INVALID_COMMAND       "Comando o argumentos no válidos: %ls\n"
+-    IDS_FLTMGR_NOT_LOADED     "No se pueden enumerar los filtros porque FltMgr no está cargado\n"
++    IDS_FLTMGR_NOT_LOADED     "El controlador FltMgr.sys no está cargado\n"
+     IDS_ERROR_LOOKUP          "No se pudo obtener el mensaje del sistema para 0x%08X (error 0x%08X)\n"
+ END
+diff --git a/base/applications/fltmc/lang/fr-FR.rc b/base/applications/fltmc/lang/fr-FR.rc
+index 20b23f5964466c085bdcec0c043e98af1b906761..f590a226dbbcf40bf5ae2b5720b551c4bab73c35 100644
+--- a/base/applications/fltmc/lang/fr-FR.rc
++++ b/base/applications/fltmc/lang/fr-FR.rc
+@@ -1,4 +1,5 @@
+ /* Modified by Kundows contributors on 2026-12-21 (GPL, see COPYING). */
++/* Modified by Kundows contributors on 2026-12-22: shared FltMgr driver diagnostic. */
+ 
+ LANGUAGE LANG_FRENCH, SUBLANG_NEUTRAL
+ 
+@@ -44,6 +45,6 @@
+     IDS_NO_VOLUMES            "Aucun volume trouvé\n"
+     IDS_NO_INSTANCES          "Aucune instance trouvée\n"
+     IDS_INVALID_COMMAND       "Commande ou arguments non valides: %ls\n"
+-    IDS_FLTMGR_NOT_LOADED     "Impossible de lister les filtres : FltMgr n'est pas chargé\n"
++    IDS_FLTMGR_NOT_LOADED     "Le pilote FltMgr.sys n'est pas chargé\n"
+     IDS_ERROR_LOOKUP          "Impossible d'obtenir le message système pour 0x%08X (erreur 0x%08X)\n"
+ END
+diff --git a/base/applications/fltmc/lang/it-IT.rc b/base/applications/fltmc/lang/it-IT.rc
+index 1cc58a7343aac0b548419311e77f3706d26e22c6..14829b78a0dd4bfa1e8440c6652d2a8a2185de18 100644
+--- a/base/applications/fltmc/lang/it-IT.rc
++++ b/base/applications/fltmc/lang/it-IT.rc
+@@ -1,4 +1,5 @@
+ /* Modified by Kundows contributors on 2026-12-21 (GPL, see COPYING). */
++/* Modified by Kundows contributors on 2026-12-22: shared FltMgr driver diagnostic. */
+ 
+ LANGUAGE LANG_ITALIAN, SUBLANG_NEUTRAL
+ 
+@@ -44,6 +45,6 @@
+     IDS_NO_VOLUMES            "Nessun volume trovato\n"
+     IDS_NO_INSTANCES          "Nessuna istanza trovata\n"
+     IDS_INVALID_COMMAND       "Comando o argomenti non validi: %ls\n"
+-    IDS_FLTMGR_NOT_LOADED     "Impossibile elencare i filtri perché FltMgr non è caricato\n"
++    IDS_FLTMGR_NOT_LOADED     "Il driver FltMgr.sys non è caricato\n"
+     IDS_ERROR_LOOKUP          "Impossibile recuperare il messaggio di sistema per 0x%08X (errore 0x%08X)\n"
+ END
+diff --git a/base/applications/fltmc/lang/ja-JP.rc b/base/applications/fltmc/lang/ja-JP.rc
+index 3f68806538b33a501044ad78aeee983da01f163f..2aed119ab5c338bb31f7283f637b09debf8bc0d5 100644
+--- a/base/applications/fltmc/lang/ja-JP.rc
++++ b/base/applications/fltmc/lang/ja-JP.rc
+@@ -1,4 +1,5 @@
+ /* Modified by Kundows contributors on 2026-12-21 (GPL, see COPYING). */
++/* Modified by Kundows contributors on 2026-12-22: shared FltMgr driver diagnostic. */
+ 
+ LANGUAGE LANG_JAPANESE, SUBLANG_DEFAULT
+ 
+@@ -44,6 +45,6 @@
+     IDS_NO_VOLUMES            "ボリュームが見つかりません\n"
+     IDS_NO_INSTANCES          "インスタンスが見つかりません\n"
+     IDS_INVALID_COMMAND       "コマンドまたは引数が無効です: %ls\n"
+-    IDS_FLTMGR_NOT_LOADED     "FltMgr が読み込まれていないため、フィルターを一覧表示できません\n"
++    IDS_FLTMGR_NOT_LOADED     "FltMgr.sys ドライバーが読み込まれていません\n"
+     IDS_ERROR_LOOKUP          "0x%08X のシステム メッセージを取得できませんでした (エラー 0x%08X)\n"
+ END
+diff --git a/base/applications/fltmc/lang/pl-PL.rc b/base/applications/fltmc/lang/pl-PL.rc
+index e67535833158b34aef5f4649dd4517fdf920df8c..e73fbdb4866dae2d66e2066da923daba6c43f68e 100644
+--- a/base/applications/fltmc/lang/pl-PL.rc
++++ b/base/applications/fltmc/lang/pl-PL.rc
+@@ -1,4 +1,5 @@
+ /* Modified by Kundows contributors on 2026-12-21 (GPL, see COPYING). */
++/* Modified by Kundows contributors on 2026-12-22: shared FltMgr driver diagnostic. */
+ 
+ LANGUAGE LANG_POLISH, SUBLANG_DEFAULT
+ 
+@@ -44,6 +45,6 @@
+     IDS_NO_VOLUMES            "Nie znaleziono woluminów\n"
+     IDS_NO_INSTANCES          "Nie znaleziono wystąpień\n"
+     IDS_INVALID_COMMAND       "Nieprawidłowe polecenie lub argumenty: %ls\n"
+-    IDS_FLTMGR_NOT_LOADED     "Nie można wyświetlić listy filtrów, ponieważ sterownik FltMgr nie jest załadowany\n"
++    IDS_FLTMGR_NOT_LOADED     "Sterownik FltMgr.sys nie jest załadowany\n"
+     IDS_ERROR_LOOKUP          "Nie można pobrać komunikatu systemowego dla kodu 0x%08X (błąd 0x%08X)\n"
+ END
+diff --git a/base/applications/fltmc/lang/ro-RO.rc b/base/applications/fltmc/lang/ro-RO.rc
+index 65a12e26d4b11a0c60ef57d1598ef11ab7896f33..9b918ffb69e6c2aec5d1e6240bd3eeec648d9d64 100644
+--- a/base/applications/fltmc/lang/ro-RO.rc
++++ b/base/applications/fltmc/lang/ro-RO.rc
+@@ -5,6 +5,7 @@
+  * TRANSLATORS: Copyright 2011-2019 Ștefan Fulea <stefan.fulea@mail.com>
+  *              Copyright 2023-2024 Andrei Miloiu <miloiuandrei@gmail.com>
+  * MODIFIED:    2026-12-21 (Kundows) - Filter list errors.
++ * MODIFIED:    2026-12-22 (Kundows) - Share the FltMgr driver diagnostic.
+  */
+ 
+ LANGUAGE LANG_ROMANIAN, SUBLANG_NEUTRAL
+@@ -51,6 +52,6 @@
+     IDS_NO_VOLUMES            "Nu s-au găsit volume\n"
+     IDS_NO_INSTANCES          "Nu s-au găsit instanțe\n"
+     IDS_INVALID_COMMAND       "Comandă sau argumente nevalide: %ls\n"
+-    IDS_FLTMGR_NOT_LOADED     "Nu se pot lista filtrele deoarece FltMgr nu este încărcat\n"
++    IDS_FLTMGR_NOT_LOADED     "Driverul FltMgr.sys nu este încărcat\n"
+     IDS_ERROR_LOOKUP          "Nu s-a putut obține mesajul de sistem pentru codul 0x%08X (eroare 0x%08X)\n"
+ END
+diff --git a/base/applications/fltmc/lang/ru-RU.rc b/base/applications/fltmc/lang/ru-RU.rc
+index 001c50089df628d513b14c73807b1d2e639c49dd..7ca926fe62e3f9d241ac3ac377abcffe421b6c68 100644
+--- a/base/applications/fltmc/lang/ru-RU.rc
++++ b/base/applications/fltmc/lang/ru-RU.rc
+@@ -1,4 +1,5 @@
+ /* Modified by Kundows contributors on 2026-12-21 (GPL, see COPYING). */
++/* Modified by Kundows contributors on 2026-12-22: shared FltMgr driver diagnostic. */
+ 
+ LANGUAGE LANG_RUSSIAN, SUBLANG_DEFAULT
+ 
+@@ -44,6 +45,6 @@
+     IDS_NO_VOLUMES            "Тома не найдены\n"
+     IDS_NO_INSTANCES          "Экземпляры не найдены\n"
+     IDS_INVALID_COMMAND       "Неверная команда или аргументы: %ls\n"
+-    IDS_FLTMGR_NOT_LOADED     "Невозможно вывести список фильтров: драйвер FltMgr не загружен\n"
++    IDS_FLTMGR_NOT_LOADED     "Драйвер FltMgr.sys не загружен\n"
+     IDS_ERROR_LOOKUP          "Не удалось получить системное сообщение для кода 0x%08X (ошибка 0x%08X)\n"
+ END
+diff --git a/base/applications/fltmc/lang/sq-AL.rc b/base/applications/fltmc/lang/sq-AL.rc
+index 2b9fb5752dc59ca7667072790b9fb1b6c43ed25a..6412b4aac01ab02eeea824f02521a089f3c02c59 100644
+--- a/base/applications/fltmc/lang/sq-AL.rc
++++ b/base/applications/fltmc/lang/sq-AL.rc
+@@ -1,4 +1,5 @@
+ /* Modified by Kundows contributors on 2026-12-21 (GPL, see COPYING). */
++/* Modified by Kundows contributors on 2026-12-22: shared FltMgr driver diagnostic. */
+ 
+ LANGUAGE LANG_ALBANIAN, SUBLANG_NEUTRAL
+ 
+@@ -44,6 +45,6 @@
+     IDS_NO_VOLUMES            "Nuk u gjetën vëllime\n"
+     IDS_NO_INSTANCES          "Nuk u gjetën instanca\n"
+     IDS_INVALID_COMMAND       "Komandë ose argumente të pavlefshme: %ls\n"
+-    IDS_FLTMGR_NOT_LOADED     "Filtrat nuk mund të listohen sepse FltMgr nuk është ngarkuar\n"
++    IDS_FLTMGR_NOT_LOADED     "Drejtuesi FltMgr.sys nuk është ngarkuar\n"
+     IDS_ERROR_LOOKUP          "Nuk mund të merret mesazhi i sistemit për kodin 0x%08X (gabimi 0x%08X)\n"
+ END
+diff --git a/base/applications/fltmc/lang/sv-SE.rc b/base/applications/fltmc/lang/sv-SE.rc
+index 01d957a7187c7afad4f81acfa5a804e08683065a..499a8ad024a44dba706c3b466f605183924398b0 100644
+--- a/base/applications/fltmc/lang/sv-SE.rc
++++ b/base/applications/fltmc/lang/sv-SE.rc
+@@ -1,4 +1,5 @@
+ /* Modified by Kundows contributors on 2026-12-21 (GPL, see COPYING). */
++/* Modified by Kundows contributors on 2026-12-22: shared FltMgr driver diagnostic. */
+ 
+ LANGUAGE LANG_SWEDISH, SUBLANG_NEUTRAL
+ 
+@@ -44,6 +45,6 @@
+     IDS_NO_VOLUMES            "Inga volymer hittades\n"
+     IDS_NO_INSTANCES          "Inga instanser hittades\n"
+     IDS_INVALID_COMMAND       "Ogiltigt kommando eller ogiltiga argument: %ls\n"
+-    IDS_FLTMGR_NOT_LOADED     "Det går inte att lista filtren eftersom FltMgr inte är inläst\n"
++    IDS_FLTMGR_NOT_LOADED     "Drivrutinen FltMgr.sys är inte inläst\n"
+     IDS_ERROR_LOOKUP          "Det gick inte att hämta systemmeddelandet för 0x%08X (fel 0x%08X)\n"
+ END
+diff --git a/base/applications/fltmc/lang/tr-TR.rc b/base/applications/fltmc/lang/tr-TR.rc
+index cb6a8776998becab939c9e60478b64f2d5009bb5..ba580925782fdc656d553ece8ed51f77338a4aee 100644
+--- a/base/applications/fltmc/lang/tr-TR.rc
++++ b/base/applications/fltmc/lang/tr-TR.rc
+@@ -1,5 +1,6 @@
+ /* TRANSLATOR: 2016 Erdem Ersoy (eersoy93) (erdemersoy [at] erdemersoy [dot] net) */
+ /* Modified by Kundows contributors on 2026-12-21 (GPL, see COPYING). */
++/* Modified by Kundows contributors on 2026-12-22: shared FltMgr driver diagnostic. */
+ 
+ LANGUAGE LANG_TURKISH, SUBLANG_DEFAULT
+ 
+@@ -45,6 +46,6 @@
+     IDS_NO_VOLUMES            "Birim bulunamadı\n"
+     IDS_NO_INSTANCES          "Örnek bulunamadı\n"
+     IDS_INVALID_COMMAND       "Geçersiz komut veya bağımsız değişkenler: %ls\n"
+-    IDS_FLTMGR_NOT_LOADED     "FltMgr yüklü olmadığından süzgeçler listelenemiyor\n"
++    IDS_FLTMGR_NOT_LOADED     "FltMgr.sys sürücüsü yüklü değil\n"
+     IDS_ERROR_LOOKUP          "0x%08X için sistem iletisi alınamadı (hata 0x%08X)\n"
+ END
+diff --git a/base/applications/fltmc/lang/uk-UA.rc b/base/applications/fltmc/lang/uk-UA.rc
+index 14c5178df5c8b24387730758125e266a97253b1f..6d60497b02783cdfc63e024982be13fcdae24e52 100644
+--- a/base/applications/fltmc/lang/uk-UA.rc
++++ b/base/applications/fltmc/lang/uk-UA.rc
+@@ -1,4 +1,5 @@
+ /* Modified by Kundows contributors on 2026-12-21 (GPL, see COPYING). */
++/* Modified by Kundows contributors on 2026-12-22: shared FltMgr driver diagnostic. */
+ 
+ LANGUAGE LANG_UKRAINIAN, SUBLANG_DEFAULT
+ 
+@@ -44,6 +45,6 @@
+     IDS_NO_VOLUMES            "Томи не знайдено\n"
+     IDS_NO_INSTANCES          "Екземпляри не знайдено\n"
+     IDS_INVALID_COMMAND       "Неприпустима команда або аргументи: %ls\n"
+-    IDS_FLTMGR_NOT_LOADED     "Не вдалося вивести список фільтрів: драйвер FltMgr не завантажено\n"
++    IDS_FLTMGR_NOT_LOADED     "Драйвер FltMgr.sys не завантажено\n"
+     IDS_ERROR_LOOKUP          "Не вдалося отримати системне повідомлення для коду 0x%08X (помилка 0x%08X)\n"
+ END
+diff --git a/base/applications/fltmc/lang/zh-CN.rc b/base/applications/fltmc/lang/zh-CN.rc
+index 4a9b2d4a3bb2e5a4497e94dc8b5244a9bd2e25ff..58d95f9f6a1fda9663ff2194859262dba4056440 100644
+--- a/base/applications/fltmc/lang/zh-CN.rc
++++ b/base/applications/fltmc/lang/zh-CN.rc
+@@ -5,6 +5,7 @@
+  * TRANSLATORS: Copyright 2018 Li Keqing <forucial@icloud.com>
+  *              Copyright 2021 Wu Haotian <rigoligo03@gmail.com>
+  * MODIFIED:    2026-12-21 (Kundows) - Filter list errors.
++ * MODIFIED:    2026-12-22 (Kundows) - Share the FltMgr driver diagnostic.
+  */
+ 
+ /* Improved by Wu Haotian <rigoligo03@gmail.com> */
+@@ -53,6 +54,6 @@
+     IDS_NO_VOLUMES            "未找到卷\n"
+     IDS_NO_INSTANCES          "未找到实例\n"
+     IDS_INVALID_COMMAND       "命令或参数无效: %ls\n"
+-    IDS_FLTMGR_NOT_LOADED     "FltMgr 未加载，无法列出过滤驱动\n"
++    IDS_FLTMGR_NOT_LOADED     "FltMgr.sys 驱动程序未加载\n"
+     IDS_ERROR_LOOKUP          "无法获取 0x%08X 的系统消息（查询错误 0x%08X）\n"
+ END
+diff --git a/base/applications/fltmc/lang/zh-TW.rc b/base/applications/fltmc/lang/zh-TW.rc
+index 8ca6f385cf009134529ae51924971c19bd44978e..7ef547ea4f2d25258fcdc6b78690aa8d1d01d6c9 100644
+--- a/base/applications/fltmc/lang/zh-TW.rc
++++ b/base/applications/fltmc/lang/zh-TW.rc
+@@ -1,5 +1,6 @@
+ /* Chinese Traditional translation by Chan Chilung (eason066@gmail.com) 2020 */
+ /* Modified by Kundows contributors on 2026-12-21 (GPL, see COPYING). */
++/* Modified by Kundows contributors on 2026-12-22: shared FltMgr driver diagnostic. */
+ 
+ LANGUAGE LANG_CHINESE, SUBLANG_CHINESE_TRADITIONAL
+ 
+@@ -45,6 +46,6 @@
+     IDS_NO_VOLUMES            "找不到磁碟區\n"
+     IDS_NO_INSTANCES          "找不到執行個體\n"
+     IDS_INVALID_COMMAND       "命令或引數無效: %ls\n"
+-    IDS_FLTMGR_NOT_LOADED     "FltMgr 尚未載入，無法列出篩選器\n"
++    IDS_FLTMGR_NOT_LOADED     "FltMgr.sys 驅動程式尚未載入\n"
+     IDS_ERROR_LOOKUP          "無法取得 0x%08X 的系統訊息（查詢錯誤 0x%08X）\n"
+ END
