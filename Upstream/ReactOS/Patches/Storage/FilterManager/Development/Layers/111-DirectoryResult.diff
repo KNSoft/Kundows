@@ -1,0 +1,172 @@
+diff --git a/drivers/filters/fltmgr/InstanceContext.c b/drivers/filters/fltmgr/InstanceContext.c
+index bd2824b31f94cddef9325a9715d1a2eaf453bb3b..2628f28e6f5fc85c1db9539a0599129d1b6f21ee 100644
+--- a/drivers/filters/fltmgr/InstanceContext.c
++++ b/drivers/filters/fltmgr/InstanceContext.c
+@@ -7,6 +7,7 @@
+  * 2026-12-22 Kundows contributors: Initialize bucket locks and guard pool tags.
+  * 2026-12-22 Kundows contributors: Select a size row and back empty contexts.
+  * 2026-12-22 Kundows contributors: Query native capabilities on proven FSD opens.
++ * 2026-12-22 Kundows contributors: Validate early FltIsDirectory results.
+  *
+  * Permission is hereby granted, free of charge, to any person obtaining a copy
+  * of this software and associated documentation files (the "Software"), to deal
+@@ -773,28 +774,79 @@
+     return *Stream ? STATUS_SUCCESS : STATUS_NOT_SUPPORTED;
+ }
+ 
+-#ifdef FLTMGR_NATIVE_FAT_VOLUME
++/* The caller keeps a successful ordinary open and a live instance through
++ * return. A pointer reference alone does not prevent cleanup or detach. */
++_IRQL_requires_max_(APC_LEVEL)
+ static NTSTATUS
+-CheckDirectoryOpen(PFLT_INSTANCE Instance, PFILE_OBJECT FileObject)
+-{
+-    PFSRTL_ADVANCED_FCB_HEADER Stream;
++CheckDirectoryOpen(PFLT_INSTANCE Instance, PFILE_OBJECT FileObject, _Out_ PBOOLEAN NeedsQuery)
++{
++    const FSRTL_ADVANCED_FCB_HEADER *Header;
+     PFLT_VOLUME Volume = Instance->Volume;
+-    NTSTATUS Status;
+-
+-    if (!IsStreamOpen(FileObject))
++    ULONG Flags = FileObject->Flags;
++    NTSTATUS Status = STATUS_SUCCESS;
++
++    *NeedsQuery = FALSE;
++    if ((Flags & (FO_HANDLE_CREATED | FO_STREAM_FILE | FO_FILE_OBJECT_HAS_EXTENSION)) != FO_HANDLE_CREATED)
+         return STATUS_NOT_SUPPORTED;
+-    if (FlagOn(FileObject->Flags, FO_CLEANUP_COMPLETE))
++    if (FlagOn(Flags, FO_CLEANUP_COMPLETE))
+         return STATUS_FILE_CLOSED;
+-    if ((FileObject->Flags & (FO_SYNCHRONOUS_IO | FO_ALERTABLE_IO |
+-                              FO_FILE_OBJECT_HAS_EXTENSION)) != FO_SYNCHRONOUS_IO)
++
++    /* Read the pageable header after the registration and VPB locks drop.
++     * The pin's FsRtlIsPagingFile compares MM's registered FO pointers;
++     * 26100 tests the public bit FastFAT sets before MM publication. */
++    Header = ContextHeaderForQuery(FileObject);
++    if (!Header || !FlagOn(Header->Flags, FSRTL_FLAG_ADVANCED_HEADER))
+         return STATUS_NOT_SUPPORTED;
++    if (FlagOn(Header->Flags2, FSRTL_FLAG2_IS_PAGING_FILE))
++    {
++        /* Paging FCBs need not support stream contexts. */
++        if (FlagOn(Flags, FO_VOLUME_OPEN) || !FileObject->SectionObjectPointer)
++            return STATUS_NOT_SUPPORTED;
++    }
++    else if (!FlagOn(Header->Flags2, FSRTL_FLAG2_SUPPORTS_FILTER_CONTEXTS))
++        return STATUS_NOT_SUPPORTED;
++    else if (FlagOn(Flags, FO_VOLUME_OPEN))
++    {
++        /* Only the stream-capable path has the volume shortcut. Require
++         * the I/O manager's tag and FatOpenVolume's open state together. */
++        if (!FlagOn(Flags, FO_NO_INTERMEDIATE_BUFFERING) || !FileObject->SectionObjectPointer)
++            return STATUS_NOT_SUPPORTED;
++    }
++    else
++    {
++#ifndef FLTMGR_NATIVE_FAT_VOLUME
++        return STATUS_NOT_SUPPORTED;
++#else
++        if (KeGetCurrentIrql() != PASSIVE_LEVEL || KeAreAllApcsDisabled() || IoGetTopLevelIrp())
++            return STATUS_INVALID_DEVICE_STATE;
++        if (!IsStreamOpen(FileObject) ||
++            (Flags & (FO_SYNCHRONOUS_IO | FO_ALERTABLE_IO)) != FO_SYNCHRONOUS_IO)
++            return STATUS_NOT_SUPPORTED;
++        *NeedsQuery = TRUE;
++#endif
++    }
+ 
+     KeEnterCriticalRegion();
+     ExAcquireResourceSharedLite(&FilterListLock, TRUE);
++#ifdef FLTMGR_NATIVE_FAT_VOLUME
+     Status = FltpCheckDirectoryVolume(Volume);
++#endif
+     if (NT_SUCCESS(Status))
+-        Status = CheckStreamInstance(Instance, FileObject, &Stream);
+-    if (NT_SUCCESS(Status))
++    {
++        /* ChangeMembership clears instance flags only on publication.
++         * Check both parents and the current mount even without I/O. */
++        if (FlagOn(Instance->Base.Flags | Instance->Filter->Base.Flags | Volume->Base.Flags,
++                   FLT_OBFL_DRAINING | FLT_OBFL_ZOMBIED))
++            Status = STATUS_FLT_DELETING_OBJECT;
++        else if (Instance->Flags || Instance->Filter->Frame != Volume->Frame ||
++                 Volume->Frame != FltpDiskFrame() || !Volume->DeviceObject ||
++                 !Volume->DeviceObject->DeviceExtension || !StreamVolumeMatches(Volume, FileObject))
++            Status = STATUS_NOT_SUPPORTED;
++        else if (FlagOn(FileObject->Flags, FO_CLEANUP_COMPLETE))
++            Status = STATUS_FILE_CLOSED;
++    }
++#ifdef FLTMGR_NATIVE_FAT_VOLUME
++    if (NT_SUCCESS(Status) && *NeedsQuery)
+     {
+         /* The ordinary pin I/O owner routes this VPB-backed open to this
+          * frame. No top-device hints, untracked stack or raw/removable lane. */
+@@ -804,10 +856,10 @@
+         else if (FlagOn(Volume->DiskDeviceObject->Flags, DO_VERIFY_VOLUME))
+             Status = STATUS_VERIFY_REQUIRED;
+     }
++#endif
+     UnlockStreamContexts();
+     return Status;
+ }
+-#endif
+ 
+ _IRQL_requires_max_(APC_LEVEL)
+ NTSTATUS FLTAPI
+@@ -818,20 +870,25 @@
+ #ifdef FLTMGR_NATIVE_FAT_VOLUME
+     FILE_STANDARD_INFORMATION Info = {0};
+     ULONG Returned = 0;
++#endif
++    BOOLEAN NeedsQuery;
+     NTSTATUS Status;
+-#endif
+-
+-    if (!FileObject || !Instance || !IsDirectory)
+-        return STATUS_INVALID_PARAMETER;
+-#ifndef FLTMGR_NATIVE_FAT_VOLUME
+-    return STATUS_NOT_SUPPORTED;
+-#else
+-    /* Caller owns an open, referenced FO (not merely a post-cleanup
+-     * pointer reference) and a live instance borrow/reference. */
+-    if (KeGetCurrentIrql() != PASSIVE_LEVEL || KeAreAllApcsDisabled() || IoGetTopLevelIrp())
++
++    if (!IsDirectory)
++        return STATUS_INVALID_PARAMETER;
++    *IsDirectory = FALSE;
++    if (!FileObject || !Instance)
++        return STATUS_INVALID_PARAMETER;
++    if (!FileObject->FsContext)
++        return STATUS_INVALID_PARAMETER_1;
++    if (KeGetCurrentIrql() > APC_LEVEL)
+         return STATUS_INVALID_DEVICE_STATE;
+-    Status = CheckDirectoryOpen(Instance, FileObject);
+-    if (!NT_SUCCESS(Status))
++    if (!FlagOn(Instance->Base.Flags, FLT_OBFL_TYPE_INSTANCE) || !Instance->Filter || !Instance->Volume)
++        return STATUS_INVALID_PARAMETER;
++
++    Status = CheckDirectoryOpen(Instance, FileObject, &NeedsQuery);
++#ifdef FLTMGR_NATIVE_FAT_VOLUME
++    if (!NT_SUCCESS(Status) || !NeedsQuery)
+         return Status;
+     /* No recursive acquisition of the pin's non-recursive FO lock. A
+      * later contender is serialized by the I/O manager, not by FltMgr. */
+@@ -850,11 +907,14 @@
+ 
+     /* No list/resource lock crossed the I/O. Do not publish a result if
+      * the logical binding or the open ceased to qualify during it. */
+-    Status = CheckDirectoryOpen(Instance, FileObject);
++    Status = CheckDirectoryOpen(Instance, FileObject, &NeedsQuery);
+     if (NT_SUCCESS(Status))
+-        *IsDirectory = Info.Directory;
++    {
++        if (!NeedsQuery) return STATUS_NOT_SUPPORTED;
++        *IsDirectory = Info.Directory != FALSE;
++    }
++#endif
+     return Status;
+-#endif
+ }
+ 
+ static VOID

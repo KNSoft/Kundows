@@ -1,6 +1,6 @@
 # Filter Manager — NT 5.2 development
 
-**108 source layers.** `fltmgr.sys` and `fltlib.dll` target `NTDDI_WS03SP1`.
+**112 source layers.** `fltmgr.sys` and `fltlib.dll` target `NTDDI_WS03SP1`.
 `DLL_EXPORT_VERSION=0x600` sets the export level, not the target OS.
 
 **Layer 71 — `fltmc filters` (default).** `fltmgr.sys` and `fltmc.exe` **must come from the same build**.
@@ -152,6 +152,25 @@ the corresponding change. First resets new cursors before lookup; legacy searche
   `FltSupportsStreamContexts` (`@158`) and `FltSupportsStreamHandleContexts` (`@162`) both test the
   FCB flag `FSRTL_FLAG2_SUPPORTS_FILTER_CONTEXTS`. `FltSupportsFileContexts` still needs the V1+ slot
   absent on SP1 FastFAT. A positive query does not guarantee that FltMgr can set a context.
+- **Layer 109.** `FltEnumerateInstanceInformationByVolumeName` (`@212`) and
+  `FltEnumerateInstanceInformationByDeviceObject` (`@213`) support classes 0–2 on published Native FAT
+  volumes in one frame. Public declarations require `FLT_MGR_WIN8`; exports require `0x600+`.
+  Device lookup requires FltMgr directly atop the FastFAT volume. Native names and devices allow
+  IRQL ≤ `APC_LEVEL`; drive letters require `PASSIVE_LEVEL` with special APCs enabled.
+  Both calls count only instances they can reference and preserve `BytesReturned` on an index miss.
+  Name lookup skips retiring volumes. Type 2 FIND still clears the count first and preserves
+  `STATUS_FLT_DELETING_OBJECT` if only retiring matches remain.
+- **Layer 110.** Redirected `fltmc` output uses the system OEM code page. The CLI still converts
+  lone LF to CRLF and preserves the first output error.
+- **Layer 111.** `FltIsDirectory` (`@171`) clears the result first. Keep a successful FastFAT open and a live
+  matching instance throughout. Only eligible paging file and volume opens return FALSE without a query (≤ `APC_LEVEL`).
+  A running system needs Native FAT ON to publish volumes and instances. With OFF, only a host model can test these paths.
+  Ordinary queries require Native FAT ON, `PASSIVE_LEVEL`, special APCs enabled, no top-level IRP and a synchronous,
+  nonalertable, buffered open. FltMgr accepts only a full `STATUS_SUCCESS` reply and rechecks the open and binding.
+- **Layer 112.** `FltAllocateFileLock` and `FltFreeFileLock` (`@214`/`@215`, ≤ `APC_LEVEL`) use FsRtl.
+  Allocation returns NULL for a non-NULL completion callback or on failure. The pinned FsRtl stores
+  `UnlockRoutine` but does not call it. Synchronize access and drain all requests before freeing
+  each allocated lock once. `FltProcessFileLock` is not exported.
 
 **Do not distribute layers 087–089 separately.**
 
@@ -213,7 +232,7 @@ its QueryTeardown callback prevents Start. With ON, its original INF (`Flags=1`)
 
 ## System `fltmc`
 
-**Layer 104 usage.** For later packages, follow the [reviews for each added layer](Development/ReviewIndex.md).
+**Layer 110 usage.** For later packages, follow the [reviews for each added layer](Development/ReviewIndex.md).
 When switching packages, use the new build's `fltmc.exe` with its matching `fltlib.dll` and `fltmgr.sys`.
 
 Start FltMgr on demand with `sc.exe start FltMgr` if stopped. For load, unload, attach and detach,
@@ -235,8 +254,9 @@ must accept and call `FltUnregisterFilter`, which waits for references but does 
 
 - **Lists.** `0x80070103` on the final FindFirst prints an empty-list message; on FindNext it ends the list
   silently. A missing filter or volume in an instance query is an error.
-- **Output.** To avoid CRT truncation, the CLI uses `WriteConsoleW` when it can query the console mode
-  and BOM-less UTF-8 with CRLF for files and byte pipes. A write-only console (`>CON`) can garble text even on exit 0.
+- **Output.** `fltmc` uses `WriteConsoleW` only for character devices that pass `GetConsoleMode`.
+  Otherwise it writes `CP_OEMCP` bytes with `WriteFile`. Conversion can replace characters, and a
+  write-only console (`>CON`) may garble text if its output code page differs.
 - **Exit codes.** **0** for success, valid help or an empty list. Enumeration failures print a diagnostic
   and return **1** for `filters` but **0** for `volumes` and `instances`. Output errors (including invalid
   UTF-16 or a short write), unknown commands or help topics and display syntax errors return **1**.
@@ -252,7 +272,7 @@ or in a separate layer 70 checkout. Never stack options.
 
 ## Source identity
 
-ReactOS tree **`e88329746b0dc42fe51c11a7db9065fadc18530c`**.
+ReactOS tree **`926c58d6021117d6e6b44124af7b2e85177e2744`**.
 Kundows S `bcfeceb2b8d2def8737bce9ffb3c7e93756b2589`, ReactOS pin `4fbbefd614b218afd3f0cbf09aa32998ea3ad7a6`.
 For i386/amd64 the [single Series](../../Series.tsv) selects 18 rows through 005 and
 [one aggregate from 010](010-NativeDevelopment.patch). Never apply the archived diffs separately.
@@ -261,8 +281,8 @@ The [source ledger](Development/layers.json) records layer order, hashes and tre
 | Input | SHA-256 |
 | --- | --- |
 | Series | `c251607c93de00606a1771d4957b011525743f4302c40de21fa28b59bb5182ba` |
-| Aggregate | `b7e15b5fac59c2dafd4bd65dd143a8dcda5ad7b9052981f2c614fe11ca2a0c69` |
-| Layer lock | `40a0571875569b10433c91103d4e62ea806325d54a924df1b72d57cb3e4f7aea` |
+| Aggregate | `24414b1a673ed16da7d90a326fa9bd43dc182045b08d639ffd075199e8179b22` |
+| Layer lock | `892f63fc33b74b527cfd3a2d67c0cb130d817dc815154efcdd9e4ea78facd2a6` |
 
 [Scope, attribution, verification and updates](Development/STATUS.md) ·
 [Kundows MIT](Development/licenses/Kundows-MIT.txt) · [ReactOS COPYING](Development/licenses/ReactOS-COPYING).

@@ -1,0 +1,92 @@
+diff --git a/base/applications/fltmc/fltmc.cpp b/base/applications/fltmc/fltmc.cpp
+index 71e673c051212d05fa0ac278bef174fb7756db57..6e36bbf5a19b92360c27b659acff6db450a741d9 100644
+--- a/base/applications/fltmc/fltmc.cpp
++++ b/base/applications/fltmc/fltmc.cpp
+@@ -9,6 +9,7 @@
+ * MODIFIED:    2026-12-22 (Kundows) - Share altitude alignment for filters and instances.
+ * MODIFIED:    2026-12-22 (Kundows) - Align display and help command diagnostics and exit codes.
+ * MODIFIED:    2026-12-22 (Kundows) - Align system error lookup and the FltMgr driver diagnostic.
++* MODIFIED:    2026-12-22 (Kundows) - Detect consoles and use the OEM code page for redirected output.
+ */
+ 
+ // Please leave this temporary hack in place
+@@ -41,16 +42,19 @@
+     return HRESULT_FROM_WIN32(Error ? Error : ERROR_WRITE_FAULT);
+ }
+ 
+-/* Avoid the CRT text stream. Convert complete UTF-16 scalars and line
+- * endings in bounded blocks; redirected files and pipes get BOM-less UTF-8. */
++/* Normalize lone LF and keep CRLF and surrogate pairs in one block. */
+ static HRESULT
+-WriteText(DWORD Stream, PCWSTR Text)
++PrintMsg(HANDLE Output, PCWSTR Text)
+ {
+-    HANDLE Output = GetStdHandle(Stream);
+     if (!Output || Output == INVALID_HANDLE_VALUE)
+         return HRESULT_FROM_WIN32(ERROR_INVALID_HANDLE);
++
++    /* NUL and write-only consoles can both fail the mode probe. A console
++     * may then interpret OEM bytes in a different output code page. */
++    const DWORD Type = GetFileType(Output) & ~(DWORD)FILE_TYPE_REMOTE;
+     DWORD Mode;
+-    BOOL Console = GetConsoleMode(Output, &Mode);
++    const bool Console = Type == FILE_TYPE_CHAR && GetConsoleMode(Output, &Mode);
++
+     while (*Text)
+     {
+         WCHAR Block[512];
+@@ -82,11 +86,16 @@
+         }
+         else
+         {
++            /* Keep the system default mappings, including substitution. Three
++             * bytes per UTF-16 unit cover both DBCS and UTF-8 OEM settings. */
+             CHAR Bytes[3 * _countof(Block)];
+-            int Size = WideCharToMultiByte(CP_UTF8, 0, Block, Count, Bytes, sizeof(Bytes), NULL, NULL);
++            const int Size = WideCharToMultiByte(CP_OEMCP, 0, Block, Count,
++                                                 Bytes, sizeof(Bytes), NULL, NULL);
+             if (!Size)
+                 return WriteError();
+-            Count = Size;
++            Count = (DWORD)Size;
++            if (Count > sizeof(Bytes))
++                return HRESULT_FROM_WIN32(ERROR_INVALID_DATA);
+             if (!WriteFile(Output, Bytes, Count, &Written, NULL))
+                 return WriteError();
+         }
+@@ -117,7 +126,7 @@
+     }
+     HRESULT hr = StringCchVPrintfW(Text, Length + 1, Format, Args);
+     if (SUCCEEDED(hr))
+-        hr = wcslen(Text) == (size_t)Length ? WriteText(STD_OUTPUT_HANDLE, Text) : E_FAIL;
++        hr = wcslen(Text) == (size_t)Length ? PrintMsg(GetStdHandle(STD_OUTPUT_HANDLE), Text) : E_FAIL;
+     if (Text != Local)
+         HeapFree(GetProcessHeap(), 0, Text);
+     return hr;
+@@ -163,7 +172,7 @@
+     /* Let the system map HRESULTs and reject missing inserts. */
+     WCHAR Buffer[256];
+     if (FormatMessageW(FORMAT_MESSAGE_FROM_SYSTEM, NULL, ErrorCode, 0, Buffer, _countof(Buffer), NULL))
+-        OutputStatus = WriteText(STD_OUTPUT_HANDLE, Buffer);
++        OutputStatus = PrintMsg(GetStdHandle(STD_OUTPUT_HANDLE), Buffer);
+     else
+     {
+         const DWORD Error = GetLastError();
+@@ -908,7 +917,7 @@
+ 
+ int wmain(int argc, WCHAR *argv[])
+ {
+-    OutputStatus = WriteText(STD_OUTPUT_HANDLE, L"\n");
++    OutputStatus = PrintMsg(GetStdHandle(STD_OUTPUT_HANDLE), L"\n");
+     int Result = SUCCEEDED(OutputStatus) ? Run(argc, argv) : 1;
+     if (SUCCEEDED(OutputStatus))
+         return Result;
+@@ -918,6 +927,7 @@
+                                         : L"fltmc: Output failed.";
+     WCHAR Error[128];
+     HRESULT hr = StringCchPrintfW(Error, _countof(Error), L"%ls (0x%08X)\n", Reason, (UINT)OutputStatus);
+-    WriteText(STD_ERROR_HANDLE, SUCCEEDED(hr) ? Error : Reason);
++    /* Reporting to stderr is best effort; preserve the first output error. */
++    (void)PrintMsg(GetStdHandle(STD_ERROR_HANDLE), SUCCEEDED(hr) ? Error : Reason);
+     return 1;
+ }

@@ -1302,6 +1302,62 @@
       "file": "Layers/108-StreamSupport.diff",
       "review_file": "Reviews/108-StreamSupport.md",
       "bytes": 14253
+    },
+    {
+      "origin": "InstanceSources.patch",
+      "before_tree": "e88329746b0dc42fe51c11a7db9065fadc18530c",
+      "after_tree": "ff529e730cd93d27ae5b4d77e7c870ffb73af4d0",
+      "sha256": "90c051a2d87555efcb3ead5fe34e4987fb14ba7abbc01376bcdf0f4687bd7027",
+      "review": "InstanceSources.md",
+      "review_sha256": "c3966da333cfca13ebc1b80c34a361080fb6ee086768103d04db2906a7f99ad0",
+      "credit": "RoutineAddress.c.in: Copyright (c) 2026 Kundows contributors, MIT. ReactOS FltMgr Dispatch.c, Filter.c and Volume.c (Ged Murphy, gedmurphy@reactos.org), VolumeName.c, fltmgr.spec and fltmgrint.h: GPL per ReactOS COPYING. ReactOS DDK fltkernel.h (Amine Khaldi, amine.khaldi@reactos.org): public domain. Instance enumeration by volume name and device object, shared Type 2 lookup, declarations and exports by Kundows contributors, 2026-12-22",
+      "scope": "仅 NT 5.2 SP1 开发源码独立静审，MSVC i386/AMD64。本件仅接 108-StreamSupport。单框架已发布 NativeFat，按卷名或直接挂在 FAT VDO 上的本栈顶枚举类 0–2，不遍历外来 DO。同名跳过退役卷，盘符限 PASSIVE_LEVEL 且特殊 APC 可用。新 DDI 无行保留字节哨兵，旧 Type 2 IOCTL 先清零、保留退役状态。FLT_MGR_WIN8 声明，卷名 @212、设备 @213 按 0x600+ 导出。原录仍列旧树，仅复用双架构串行宿主对同一摘体的通过结果。未编跑新整树，无产品编链或客测结论",
+      "order": 109,
+      "file": "Layers/109-InstanceSources.diff",
+      "review_file": "Reviews/109-InstanceSources.md",
+      "bytes": 21357
+    },
+    {
+      "origin": "PrintMsg.patch",
+      "before_tree": "ff529e730cd93d27ae5b4d77e7c870ffb73af4d0",
+      "after_tree": "d08c197e730b7e456231ec455858f7302258d21b",
+      "sha256": "d25ccbd979b1826bff53b727ddd57dfdecdf4e4c0dcf9e289bfddd1652306f8b",
+      "review": "PrintMsg.md",
+      "review_sha256": "ad796bf551be4f50fe9cf94e78191b517dcedc91fbbb19caaae930a8eebbd588",
+      "credit": "ReactOS fltmc.cpp: Copyright 2016 Ged Murphy (gedmurphy@gmail.com), GPL per ReactOS COPYING. Prior modification notices retained. Console detection and OEM code page for redirected output by Kundows, 2026-12-22",
+      "scope": "仅 NT 5.2 SP1 开发源码独立静审，MSVC i386/AMD64。本件仅接 109-InstanceSources。fltmc 控制台用 WriteConsoleW，重定向用 CP_OEMCP；保留三倍字节缓冲、CRLF 规范化和首错处理。宿主每架构单体 100 例、整 CLI 130 例通过。CLI 实测 CP936 转码，资源、管理器回复及输出写入用桩。仅复用相同 CLI 源码的单体及整 CLI 宿主结果，不覆盖驱动或 108 初始化。未编跑新整树，无产品编链或客测结论",
+      "order": 110,
+      "file": "Layers/110-PrintMsg.diff",
+      "review_file": "Reviews/110-PrintMsg.md",
+      "bytes": 4184
+    },
+    {
+      "origin": "DirectoryResult.patch",
+      "before_tree": "d08c197e730b7e456231ec455858f7302258d21b",
+      "after_tree": "b10dbfb75e4007693073a84c11eb262430528d8d",
+      "sha256": "ea158741abb75d038b01f06e07184ff3b755119e6e11b10e7a68327ce440a141",
+      "review": "DirectoryResult.md",
+      "review_sha256": "77409f9c8cdcd1ff89f714198870db8e96df2ebf25c586780d9722c87d1c2f57",
+      "credit": "InstanceContext.c: Copyright (c) 2026 Kundows contributors, MIT. Prior modification notices retained. Validation of early FltIsDirectory results by Kundows contributors, 2026-12-22",
+      "scope": "仅 NT 5.2 SP1 开发源码独立静审，MSVC i386/AMD64。本件仅接 110-PrintMsg。FltIsDirectory 限调用方持有的成功 FastFAT 打开和存活实例，先清输出。原生 FAT OFF/ON 均可在最高 APC_LEVEL 对符合条件的分页文件及卷打开免查询返回假。普通查询仅 ON，限 PASSIVE_LEVEL 同步缓冲打开，完整成功回复经复核才发布布尔结果。既有桌面串行摘体四配置各验矩阵 8,192 次，ON 各另验 287 次回复及 20 次变更。无 111 整树产品编链、内核或客体实测结论",
+      "order": 111,
+      "file": "Layers/111-DirectoryResult.diff",
+      "review_file": "Reviews/111-DirectoryResult.md",
+      "bytes": 7188
+    },
+    {
+      "origin": "FileLockPool.patch",
+      "before_tree": "b10dbfb75e4007693073a84c11eb262430528d8d",
+      "after_tree": "926c58d6021117d6e6b44124af7b2e85177e2744",
+      "sha256": "ab4846ae1cf133e1ce5eeedc3b5e97483f7250a8090a9e8b27fb062624cf3962",
+      "review": "FileLockPool.md",
+      "review_sha256": "4474badb4512029a49433858e8c4a960fd737a43adaec089fbc9ed4cccf04b92",
+      "credit": "ReactOS FltMgr Lib.c (Ged Murphy, gedmurphy@reactos.org) and fltmgr.spec: GPL per ReactOS COPYING. Prior modification notices retained. File lock allocation, release and exports by Kundows contributors, 2026-12-22",
+      "scope": "仅 NT 5.2 SP1 开发源码独立静审，MSVC i386/AMD64。本件仅接 111-DirectoryResult。FltAllocateFileLock @214、FltFreeFileLock @215 无版本门，最高 APC_LEVEL。完成回调为空时委托 FsRtl 分配，非空返回 NULL。固定源码保存 UnlockRoutine，未见调用。仅复用双架构相同摘体的串行宿主结果，每架构 16 次分配、8 次释放，限空锁或空私有状态，不覆盖非空清表或待决 IRP 重试。未编跑新整树，无产品编链或客测结论",
+      "order": 112,
+      "file": "Layers/112-FileLockPool.diff",
+      "review_file": "Reviews/112-FileLockPool.md",
+      "bytes": 2347
     }
   ]
 }

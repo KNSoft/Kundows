@@ -1,0 +1,60 @@
+diff --git a/drivers/filters/fltmgr/Lib.c b/drivers/filters/fltmgr/Lib.c
+index 42b205d37763ce9d2c792ca7482e60c10b327bf6..7206b37204d3042510cdc0995e718ae5ebe58c18 100644
+--- a/drivers/filters/fltmgr/Lib.c
++++ b/drivers/filters/fltmgr/Lib.c
+@@ -9,6 +9,7 @@
+ * MODIFIED:        2026-12-22, Kundows contributors: FltParseFileName: retained the final component buffer for empty names
+ * MODIFIED:        2026-12-22, Kundows contributors: delegate caller-owned file lock setup and teardown to FsRtl
+ * MODIFIED:        2026-12-22, Kundows contributors: delegate oplock setup, teardown and queries to FsRtl
++* MODIFIED:        2026-12-22, Kundows contributors: delegate file lock allocation and release to FsRtl
+ */
+ 
+ /* INCLUDES ******************************************************************/
+@@ -171,6 +172,35 @@
+     FsRtlUninitializeFileLock(FileLock);
+ }
+ 
++_Must_inspect_result_
++_IRQL_requires_max_(APC_LEVEL)
++PFILE_LOCK
++FLTAPI
++FltAllocateFileLock(
++    _In_opt_ PFLT_COMPLETE_LOCK_CALLBACK_DATA_ROUTINE CompleteLockCallbackDataRoutine,
++    _In_opt_ PUNLOCK_ROUTINE UnlockRoutine)
++{
++    PAGED_CODE();
++
++    /* FIXME: FsRtl passes a PIRP, with NULL Context on retry or cancellation.
++     * FltMgr must retain each IRP's original FLT_CALLBACK_DATA and Context
++     * until completion. */
++    if (CompleteLockCallbackDataRoutine)
++        return NULL;
++
++    return FsRtlAllocateFileLock(NULL, UnlockRoutine);
++}
++
++_IRQL_requires_max_(APC_LEVEL)
++VOID
++FLTAPI
++FltFreeFileLock(
++    _In_ PFILE_LOCK FileLock)
++{
++    PAGED_CODE();
++    FsRtlFreeFileLock(FileLock);
++}
++
+ _IRQL_requires_max_(APC_LEVEL)
+ VOID
+ FLTAPI
+diff --git a/drivers/filters/fltmgr/fltmgr.spec b/drivers/filters/fltmgr/fltmgr.spec
+index 65e507f0ec9d802f6c74aab8bee3e9d4a1d75cf2..abd2add8bf7c56844d7de9369e4b8fad11063595 100644
+--- a/drivers/filters/fltmgr/fltmgr.spec
++++ b/drivers/filters/fltmgr/fltmgr.spec
+@@ -160,3 +160,7 @@
+ # 2026-12-22 Kundows contributors: backport the two Win8 instance sources.
+ 212 stdcall -version=0x600+ FltEnumerateInstanceInformationByVolumeName(ptr long long ptr long ptr)
+ 213 stdcall -version=0x600+ FltEnumerateInstanceInformationByDeviceObject(ptr long long ptr long ptr)
++
++# 2026-12-22 Kundows contributors: export file lock allocation and release.
++214 stdcall FltAllocateFileLock(ptr ptr)
++215 stdcall FltFreeFileLock(ptr)

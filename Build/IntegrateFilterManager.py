@@ -463,6 +463,10 @@ def query_layer(rows):
         ("FileOpen.patch", "90808e81b5f474d49756ee4ac91c3f9730744880"),
         ("ContextSizes.patch", "00b66f7e048c7081654ec3286255651cb766be87"),
         ("StreamSupport.patch", "e88329746b0dc42fe51c11a7db9065fadc18530c"),
+        ("InstanceSources.patch", "ff529e730cd93d27ae5b4d77e7c870ffb73af4d0"),
+        ("PrintMsg.patch", "d08c197e730b7e456231ec455858f7302258d21b"),
+        ("DirectoryResult.patch", "b10dbfb75e4007693073a84c11eb262430528d8d"),
+        ("FileLockPool.patch", "926c58d6021117d6e6b44124af7b2e85177e2744"),
     )
     layer, before = 70, "a625574ba4f6af25b437f12b0eedde3b9d7286fa"
     for row, (origin, after) in zip(rows[70:], series):
@@ -493,6 +497,8 @@ python -IB ../Opt/Overlay/Build/IntegrateFilterManager.py --repo . verify
 [Use the new overlay](Development/STATUS.md) only on a fresh S checkout with ReactOS at the pin.
 """ if len(rows) == 70 else ""
     usage_layer = 70
+    output = """To avoid CRT truncation, the CLI uses `WriteConsoleW` when it can query the console mode
+  and BOM-less UTF-8 with CRLF for files and byte pipes. A write-only console (`>CON`) can garble text even on exit 0."""
     exit_codes = """**0** success, help or empty list; **1** operation or output error (including invalid UTF-16
   or a short write); **2** syntax error."""
     query = ""
@@ -737,6 +743,37 @@ the corresponding change. First resets new cursors before lookup; legacy searche
   FCB flag `FSRTL_FLAG2_SUPPORTS_FILTER_CONTEXTS`. `FltSupportsFileContexts` still needs the V1+ slot
   absent on SP1 FastFAT. A positive query does not guarantee that FltMgr can set a context.
 """
+        if layer >= 109:
+            query += """- **Layer 109.** `FltEnumerateInstanceInformationByVolumeName` (`@212`) and
+  `FltEnumerateInstanceInformationByDeviceObject` (`@213`) support classes 0–2 on published Native FAT
+  volumes in one frame. Public declarations require `FLT_MGR_WIN8`; exports require `0x600+`.
+  Device lookup requires FltMgr directly atop the FastFAT volume. Native names and devices allow
+  IRQL ≤ `APC_LEVEL`; drive letters require `PASSIVE_LEVEL` with special APCs enabled.
+  Both calls count only instances they can reference and preserve `BytesReturned` on an index miss.
+  Name lookup skips retiring volumes. Type 2 FIND still clears the count first and preserves
+  `STATUS_FLT_DELETING_OBJECT` if only retiring matches remain.
+"""
+        if layer >= 110:
+            query += """- **Layer 110.** Redirected `fltmc` output uses the system OEM code page. The CLI still converts
+  lone LF to CRLF and preserves the first output error.
+"""
+            usage_layer = 110
+            output = """`fltmc` uses `WriteConsoleW` only for character devices that pass `GetConsoleMode`.
+  Otherwise it writes `CP_OEMCP` bytes with `WriteFile`. Conversion can replace characters, and a
+  write-only console (`>CON`) may garble text if its output code page differs."""
+        if layer >= 111:
+            query += """- **Layer 111.** `FltIsDirectory` (`@171`) clears the result first. Keep a successful FastFAT open and a live
+  matching instance throughout. Only eligible paging file and volume opens return FALSE without a query (≤ `APC_LEVEL`).
+  A running system needs Native FAT ON to publish volumes and instances. With OFF, only a host model can test these paths.
+  Ordinary queries require Native FAT ON, `PASSIVE_LEVEL`, special APCs enabled, no top-level IRP and a synchronous,
+  nonalertable, buffered open. FltMgr accepts only a full `STATUS_SUCCESS` reply and rechecks the open and binding.
+"""
+        if layer >= 112:
+            query += """- **Layer 112.** `FltAllocateFileLock` and `FltFreeFileLock` (`@214`/`@215`, ≤ `APC_LEVEL`) use FsRtl.
+  Allocation returns NULL for a non-NULL completion callback or on failure. The pinned FsRtl stores
+  `UnlockRoutine` but does not call it. Synchronize access and drain all requests before freeing
+  each allocated lock once. `FltProcessFileLock` is not exported.
+"""
         if layer >= 87:
             query += "\n**Do not distribute layers 087–089 separately.**\n"
         option = """
@@ -829,8 +866,7 @@ must accept and call `FltUnregisterFilter`, which waits for references but does 
 
 - **Lists.** `0x80070103` on the final FindFirst prints an empty-list message; on FindNext it ends the list
   silently. A missing filter or volume in an instance query is an error.
-- **Output.** To avoid CRT truncation, the CLI uses `WriteConsoleW` when it can query the console mode
-  and BOM-less UTF-8 with CRLF for files and byte pipes. A write-only console (`>CON`) can garble text even on exit 0.
+- **Output.** {output}
 - **Exit codes.** {exit_codes}
 
 ## Reproduce
