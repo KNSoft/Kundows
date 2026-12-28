@@ -469,6 +469,7 @@ def query_layer(rows):
         ("FileLockPool.patch", "926c58d6021117d6e6b44124af7b2e85177e2744"),
         ("FileVolumeQuery.patch", "d8c1c18ca08978b6a752d22a83e63968aeba00bf"),
         ("CallbackDataEx.patch", "bfbaf7bb5b709e94a26af2e6a33aade05ef7b343"),
+        ("FileStandardQuery.patch", "02501a2916364d7baff5a9fe355c9f0df608f400"),
     )
     layer, before = 70, "a625574ba4f6af25b437f12b0eedde3b9d7286fa"
     for row, (origin, after) in zip(rows[70:], series):
@@ -804,6 +805,24 @@ the corresponding change. First resets new cursors before lookup; legacy searche
   `STATUS_INSUFFICIENT_RESOURCES`; owner allocation failure also frees the IRP. With exclusive access to
   the idle CBD, reuse resets the private IRP via `IoReuseIrp` and free releases it via `IoFreeIrp`.
   FltMgr never sends this IRP and does not guarantee `IoAllocateIrpEx` low-memory behavior.
+"""
+        if layer >= 115:
+            query += """- **Layer 115.** `FltQueryInformationFile` (project `@218`, no version gate) uses the public
+  six-parameter Windows ABI. Windows supports multiple classes; here only `FileStandardInformation`
+  (class 5, 24 bytes) is available. Native FAT OFF returns `STATUS_NOT_SUPPORTED` with outputs untouched.
+  With Native FAT ON, layer 113's checks apply: `PASSIVE_LEVEL`, special APCs enabled, no top-level IRP
+  and distinct writable outputs. Hold a live matching instance and keep the existing FastFAT open stable.
+  Only ordinary files and directories opened for synchronous, nonalertable, buffered I/O qualify.
+  Other classes yield `STATUS_NOT_SUPPORTED`. A busy file object yields `STATUS_DEVICE_BUSY`.
+  A short buffer yields `STATUS_INFO_LENGTH_MISMATCH`. Bytes beyond the first 24 stay untouched.
+  `IoQueryFileInformation` requests 24 bytes through the full stack without instance targeting or
+  generated I/O callbacks. FltMgr copies the record only after `STATUS_SUCCESS` with exactly 24 bytes
+  and a successful recheck of the open and binding. Any other `NT_SUCCESS` reply yields
+  `STATUS_INFO_LENGTH_MISMATCH`. Optional `LengthReturned` reports the count even on error or failed
+  recheck. Preflight failures and `STATUS_INSUFFICIENT_RESOURCES` with an internal count of `MAXULONG`
+  (including IRP allocation failure) preserve both outputs.
+  This query and `FltIsDirectory` use 8-byte-aligned local buffers. On the pinned kernel, IRP allocation
+  failure or an inline error can leave `FileObject->Event` cleared.
 """
         if layer >= 87:
             query += "\n**Do not distribute layers 087–089 separately.**\n"

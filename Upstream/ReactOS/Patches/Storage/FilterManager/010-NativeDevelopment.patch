@@ -1,6 +1,6 @@
-Kundows Filter Manager development: original layers 19-114 (from 010).
+Kundows Filter Manager development: original layers 19-115 (from 010).
 Before: 337c3ec5e0cd84ebd1a6f1e437c6ecb4ba5aebed
-After: bfbaf7bb5b709e94a26af2e6a33aade05ef7b343
+After: 02501a2916364d7baff5a9fe355c9f0df608f400
 Source, credits and licenses: README.md and Development/; use only via Series.tsv.
 
 diff --git a/CMakeLists.txt b/CMakeLists.txt
@@ -9244,10 +9244,10 @@ index 0000000000000000000000000000000000000000..a2cf31b5fee52f41714f018c2e5403ef
 +}
 diff --git a/drivers/filters/fltmgr/InstanceContext.c b/drivers/filters/fltmgr/InstanceContext.c
 new file mode 100644
-index 0000000000000000000000000000000000000000..8cb2e634654fd96d39243a13c5b1952fad85f97c
+index 0000000000000000000000000000000000000000..78e8e8a4fdf3148e8030cb0c80dd043bfedc5e89
 --- /dev/null
 +++ b/drivers/filters/fltmgr/InstanceContext.c
-@@ -0,0 +1,1858 @@
+@@ -0,0 +1,1935 @@
 +/*
 + * Instance, volume, stream and stream-handle contexts.
 + * Copyright (c) 2026 Kundows contributors
@@ -9259,6 +9259,7 @@ index 0000000000000000000000000000000000000000..8cb2e634654fd96d39243a13c5b1952f
 + * 2026-12-22 Kundows contributors: Query native capabilities on proven FSD opens.
 + * 2026-12-22 Kundows contributors: Validate early FltIsDirectory results.
 + * 2026-12-28 Kundows contributors: Query fixed volume information on existing FastFAT opens.
++ * 2026-12-28 Kundows contributors: Add FltQueryInformationFile and align the FltIsDirectory buffer.
 + *
 + * Permission is hereby granted, free of charge, to any person obtaining a copy
 + * of this software and associated documentation files (the "Software"), to deal
@@ -10119,7 +10120,7 @@ index 0000000000000000000000000000000000000000..8cb2e634654fd96d39243a13c5b1952f
 +               _Out_ PBOOLEAN IsDirectory)
 +{
 +#ifdef FLTMGR_NATIVE_FAT_VOLUME
-+    FILE_STANDARD_INFORMATION Info = {0};
++    DECLSPEC_ALIGN(8) FILE_STANDARD_INFORMATION Info = {0};
 +    ULONG Returned = 0;
 +#endif
 +    BOOLEAN NeedsQuery;
@@ -10172,11 +10173,24 @@ index 0000000000000000000000000000000000000000..8cb2e634654fd96d39243a13c5b1952f
 +C_ASSERT(FileFsSizeInformation == 3 && sizeof(FILE_FS_SIZE_INFORMATION) == 24);
 +C_ASSERT(FileFsDeviceInformation == 4 && sizeof(FILE_FS_DEVICE_INFORMATION) == 8);
 +C_ASSERT(FileFsFullSizeInformation == 7 && sizeof(FILE_FS_FULL_SIZE_INFORMATION) == 32);
++C_ASSERT(FileStandardInformation == 5 && sizeof(FILE_STANDARD_INFORMATION) == 24);
++
++static NTSTATUS
++CheckQueryArguments(PFLT_INSTANCE Instance, PFILE_OBJECT FileObject, PVOID Information)
++{
++    if (KeGetCurrentIrql() != PASSIVE_LEVEL || KeAreAllApcsDisabled() || IoGetTopLevelIrp())
++        return STATUS_INVALID_DEVICE_STATE;
++    if (!Instance || !FileObject || !Information ||
++        !FlagOn(Instance->Base.Flags, FLT_OBFL_TYPE_INSTANCE) || !Instance->Filter || !Instance->Volume ||
++        FileObject->Type != IO_TYPE_FILE || FileObject->Size != sizeof(FILE_OBJECT))
++        return STATUS_INVALID_PARAMETER;
++    return STATUS_SUCCESS;
++}
 +
 +/* Exclude the private mount root and both FltIsDirectory shortcuts
 + * (paging file and volume). Only the ordinary synchronous open qualifies. */
 +static NTSTATUS
-+CheckVolumeQueryOpen(PFLT_INSTANCE Instance, PFILE_OBJECT FileObject)
++CheckQueryOpen(PFLT_INSTANCE Instance, PFILE_OBJECT FileObject)
 +{
 +    BOOLEAN NeedsQuery;
 +    NTSTATUS Status;
@@ -10188,11 +10202,56 @@ index 0000000000000000000000000000000000000000..8cb2e634654fd96d39243a13c5b1952f
 +        return Status;
 +    return NeedsQuery ? STATUS_SUCCESS : STATUS_NOT_SUPPORTED;
 +}
++
++static NTSTATUS
++PrepareInformationQuery(PFLT_INSTANCE Instance, PFILE_OBJECT FileObject,
++                        ULONG Length, ULONG Required)
++{
++    NTSTATUS Status;
++
++    if (Length < Required)
++        return STATUS_INFO_LENGTH_MISMATCH;
++
++    Status = CheckQueryOpen(Instance, FileObject);
++    if (!NT_SUCCESS(Status))
++        return Status;
++    /* Avoid recursive FO locking. The I/O manager serializes later contenders. */
++    if (ReadAcquire((volatile LONG *)&FileObject->Busy))
++        return STATUS_DEVICE_BUSY;
++    return STATUS_SUCCESS;
++}
++
++static NTSTATUS
++CompleteInformationQuery(PFLT_INSTANCE Instance, PFILE_OBJECT FileObject,
++                         NTSTATUS Status, ULONG Returned, PULONG LengthReturned,
++                         PVOID Destination, const VOID *Source, ULONG Required)
++{
++    /* IopQueryDeviceInformation leaves the count untouched only on IRP
++     * allocation failure. A completed resource error supplies a real count. */
++    if (Status == STATUS_INSUFFICIENT_RESOURCES && Returned == MAXULONG)
++        return Status;
++
++    if (Status == STATUS_SUCCESS && Returned == Required)
++    {
++        Status = CheckQueryOpen(Instance, FileObject);
++        if (Status == STATUS_SUCCESS)
++            RtlCopyMemory(Destination, Source, Required);
++    }
++    else if (NT_SUCCESS(Status))
++        Status = STATUS_INFO_LENGTH_MISMATCH;
++
++    /* Report the completed ULONG count even when the payload is withheld. */
++    if (LengthReturned)
++        *LengthReturned = Returned;
++    return Status;
++}
 +#endif
 +
-+/* The kernel caller keeps the instance and successful open live through
-+ * return and supplies distinct writable outputs. This native FastFAT subset
-+ * uses ordinary full-stack I/O; it does not implement generated I/O callbacks. */
++/* For both queries the kernel caller keeps a live instance and a successful
++ * buffered, synchronous, nonalertable FastFAT open stable through return.
++ * Writable outputs must not overlap each other or either object. The instance
++ * validates the binding only. Both calls traverse the full device stack
++ * without instance targeting or generated I/O callbacks. */
 +_Must_inspect_result_
 +_IRQL_requires_max_(PASSIVE_LEVEL)
 +NTSTATUS FLTAPI
@@ -10221,12 +10280,9 @@ index 0000000000000000000000000000000000000000..8cb2e634654fd96d39243a13c5b1952f
 +    ULONG Required, Returned = MAXULONG;
 +    NTSTATUS Status;
 +
-+    if (KeGetCurrentIrql() != PASSIVE_LEVEL || KeAreAllApcsDisabled() || IoGetTopLevelIrp())
-+        return STATUS_INVALID_DEVICE_STATE;
-+    if (!Instance || !FileObject || !FsInformation ||
-+        !FlagOn(Instance->Base.Flags, FLT_OBFL_TYPE_INSTANCE) || !Instance->Filter || !Instance->Volume ||
-+        FileObject->Type != IO_TYPE_FILE || FileObject->Size != sizeof(FILE_OBJECT))
-+        return STATUS_INVALID_PARAMETER;
++    Status = CheckQueryArguments(Instance, FileObject, FsInformation);
++    if (!NT_SUCCESS(Status))
++        return Status;
 +
 +    /* These fixed classes require zero additional access in the pin's
 +     * IopQueryFsOperationAccess. FastFAT writes each entire structure
@@ -10238,38 +10294,59 @@ index 0000000000000000000000000000000000000000..8cb2e634654fd96d39243a13c5b1952f
 +        case FileFsFullSizeInformation: Required = sizeof(Info.FullSize); break;
 +        default: return STATUS_NOT_SUPPORTED;
 +    }
-+    if (Length < Required)
-+        return STATUS_INFO_LENGTH_MISMATCH;
 +
-+    Status = CheckVolumeQueryOpen(Instance, FileObject);
++    Status = PrepareInformationQuery(Instance, FileObject, Length, Required);
 +    if (!NT_SUCCESS(Status))
 +        return Status;
-+    /* Avoid recursive FO locking. The I/O manager serializes later contenders. */
-+    if (ReadAcquire((volatile LONG *)&FileObject->Busy))
-+        return STATUS_DEVICE_BUSY;
 +
 +    /* All binding locks are released. Advertise only the selected member. */
 +    RtlZeroMemory(&Info, sizeof(Info));
 +    Status = IoQueryVolumeInformation(FileObject, FsInformationClass, Required, &Info, &Returned);
++    return CompleteInformationQuery(Instance, FileObject, Status, Returned, LengthReturned,
++                                    FsInformation, &Info, Required);
++#endif
++}
 +
-+    /* IopQueryDeviceInformation leaves the count untouched only on IRP
-+     * allocation failure. A completed resource error supplies a real count. */
-+    if (Status == STATUS_INSUFFICIENT_RESOURCES && Returned == MAXULONG)
++_Must_inspect_result_
++_IRQL_requires_max_(PASSIVE_LEVEL)
++NTSTATUS FLTAPI
++FltQueryInformationFile(_In_ PFLT_INSTANCE Instance,
++                        _In_ PFILE_OBJECT FileObject,
++                        _Out_writes_bytes_to_(Length,*LengthReturned) PVOID FileInformation,
++                        _In_ ULONG Length,
++                        _In_ FILE_INFORMATION_CLASS FileInformationClass,
++                        _Out_opt_ PULONG LengthReturned)
++{
++#ifndef FLTMGR_NATIVE_FAT_VOLUME
++    UNREFERENCED_PARAMETER(Instance);
++    UNREFERENCED_PARAMETER(FileObject);
++    UNREFERENCED_PARAMETER(FileInformation);
++    UNREFERENCED_PARAMETER(Length);
++    UNREFERENCED_PARAMETER(FileInformationClass);
++    UNREFERENCED_PARAMETER(LengthReturned);
++    return STATUS_NOT_SUPPORTED;
++#else
++    DECLSPEC_ALIGN(8) FILE_STANDARD_INFORMATION Info;
++    ULONG Returned = MAXULONG;
++    NTSTATUS Status;
++
++    Status = CheckQueryArguments(Instance, FileObject, FileInformation);
++    if (!NT_SUCCESS(Status))
 +        return Status;
 +
-+    if (Status == STATUS_SUCCESS && Returned == Required)
-+    {
-+        Status = CheckVolumeQueryOpen(Instance, FileObject);
-+        if (Status == STATUS_SUCCESS)
-+            RtlCopyMemory(FsInformation, &Info, Required);
-+    }
-+    else if (NT_SUCCESS(Status))
-+        Status = STATUS_INFO_LENGTH_MISMATCH;
++    /* IopQueryOperationAccess[5] is zero. FastFAT fills the entire record
++     * before subtracting its size from the remaining length. */
++    if (FileInformationClass != FileStandardInformation)
++        return STATUS_NOT_SUPPORTED;
 +
-+    /* Report the completed ULONG count even when the payload is withheld. */
-+    if (LengthReturned)
-+        *LengthReturned = Returned;
-+    return Status;
++    Status = PrepareInformationQuery(Instance, FileObject, Length, sizeof(Info));
++    if (!NT_SUCCESS(Status))
++        return Status;
++
++    RtlZeroMemory(&Info, sizeof(Info));
++    Status = IoQueryFileInformation(FileObject, FileStandardInformation, sizeof(Info), &Info, &Returned);
++    return CompleteInformationQuery(Instance, FileObject, Status, Returned, LengthReturned,
++                                    FileInformation, &Info, sizeof(Info));
 +#endif
 +}
 +
@@ -17119,7 +17196,7 @@ index 8f38dcbc10ddb8d37700823a40338904ad513130..d4ed4938f2dad8d1c0cf6b90fd522cb5
  NTSTATUS
  FltpGetBaseDeviceObjectName(_In_ PDEVICE_OBJECT DeviceObject,
 diff --git a/drivers/filters/fltmgr/fltmgr.spec b/drivers/filters/fltmgr/fltmgr.spec
-index ad99c6c40d811fc44a49af3d9c65da091cfe42ad..1723da4ee4c4eaed1a4bfdc62bdff10d7ee6e66b 100644
+index ad99c6c40d811fc44a49af3d9c65da091cfe42ad..690006581c397485c856a7b069c8787eb7886774 100644
 --- a/drivers/filters/fltmgr/fltmgr.spec
 +++ b/drivers/filters/fltmgr/fltmgr.spec
 @@ -1,15 +1,28 @@
@@ -17152,7 +17229,7 @@ index ad99c6c40d811fc44a49af3d9c65da091cfe42ad..1723da4ee4c4eaed1a4bfdc62bdff10d
   @ stdcall FltCloseClientPort(ptr ptr)
   @ stdcall FltClose(ptr)
   @ stdcall FltCreateFileEx(ptr ptr ptr ptr long ptr ptr ptr long long long long ptr long long)
-@@ -22,4 +35,138 @@
+@@ -22,4 +35,141 @@
   @ stdcall FltAttachVolume(ptr ptr ptr ptr)
   @ stdcall FltGetDestinationFileNameInformation(ptr ptr ptr ptr long long ptr)
   @ stdcall FltReleaseFileNameInformation(ptr)
@@ -17291,6 +17368,9 @@ index ad99c6c40d811fc44a49af3d9c65da091cfe42ad..1723da4ee4c4eaed1a4bfdc62bdff10d
 +
 +# 2026-12-28 Kundows contributors: export callback data allocation with optional IRP preallocation.
 +217 stdcall -version=0x600+ FltAllocateCallbackDataEx(ptr ptr long ptr)
++
++# 2026-12-28 Kundows contributors: query standard information on an existing file or directory.
++218 stdcall FltQueryInformationFile(ptr ptr ptr long long ptr)
 diff --git a/drivers/filters/fltmgr/fltmgrint.h b/drivers/filters/fltmgr/fltmgrint.h
 index f9eea36e32cf8f8fec16cdb88d412e52a1af374a..dfa2012620ef28282e87e1b5324f534402b7e731 100644
 --- a/drivers/filters/fltmgr/fltmgrint.h

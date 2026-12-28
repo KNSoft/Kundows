@@ -1,6 +1,6 @@
 # Filter Manager — NT 5.2 development
 
-**114 source layers.** `fltmgr.sys` and `fltlib.dll` target `NTDDI_WS03SP1`.
+**115 source layers.** `fltmgr.sys` and `fltlib.dll` target `NTDDI_WS03SP1`.
 `DLL_EXPORT_VERSION=0x600` sets the export level, not the target OS.
 
 **Layer 71 — `fltmc filters` (default).** `fltmgr.sys` and `fltmc.exe` **must come from the same build**.
@@ -195,6 +195,22 @@ the corresponding change. First resets new cursors before lookup; legacy searche
   `STATUS_INSUFFICIENT_RESOURCES`; owner allocation failure also frees the IRP. With exclusive access to
   the idle CBD, reuse resets the private IRP via `IoReuseIrp` and free releases it via `IoFreeIrp`.
   FltMgr never sends this IRP and does not guarantee `IoAllocateIrpEx` low-memory behavior.
+- **Layer 115.** `FltQueryInformationFile` (project `@218`, no version gate) uses the public
+  six-parameter Windows ABI. Windows supports multiple classes; here only `FileStandardInformation`
+  (class 5, 24 bytes) is available. Native FAT OFF returns `STATUS_NOT_SUPPORTED` with outputs untouched.
+  With Native FAT ON, layer 113's checks apply: `PASSIVE_LEVEL`, special APCs enabled, no top-level IRP
+  and distinct writable outputs. Hold a live matching instance and keep the existing FastFAT open stable.
+  Only ordinary files and directories opened for synchronous, nonalertable, buffered I/O qualify.
+  Other classes yield `STATUS_NOT_SUPPORTED`. A busy file object yields `STATUS_DEVICE_BUSY`.
+  A short buffer yields `STATUS_INFO_LENGTH_MISMATCH`. Bytes beyond the first 24 stay untouched.
+  `IoQueryFileInformation` requests 24 bytes through the full stack without instance targeting or
+  generated I/O callbacks. FltMgr copies the record only after `STATUS_SUCCESS` with exactly 24 bytes
+  and a successful recheck of the open and binding. Any other `NT_SUCCESS` reply yields
+  `STATUS_INFO_LENGTH_MISMATCH`. Optional `LengthReturned` reports the count even on error or failed
+  recheck. Preflight failures and `STATUS_INSUFFICIENT_RESOURCES` with an internal count of `MAXULONG`
+  (including IRP allocation failure) preserve both outputs.
+  This query and `FltIsDirectory` use 8-byte-aligned local buffers. On the pinned kernel, IRP allocation
+  failure or an inline error can leave `FileObject->Event` cleared.
 
 **Do not distribute layers 087–089 separately.**
 
@@ -296,7 +312,7 @@ or in a separate layer 70 checkout. Never stack options.
 
 ## Source identity
 
-ReactOS tree **`bfbaf7bb5b709e94a26af2e6a33aade05ef7b343`**.
+ReactOS tree **`02501a2916364d7baff5a9fe355c9f0df608f400`**.
 Kundows S `bcfeceb2b8d2def8737bce9ffb3c7e93756b2589`, ReactOS pin `4fbbefd614b218afd3f0cbf09aa32998ea3ad7a6`.
 For i386/amd64 the [single Series](../../Series.tsv) selects 18 rows through 005 and
 [one aggregate from 010](010-NativeDevelopment.patch). Never apply the archived diffs separately.
@@ -305,8 +321,8 @@ The [source ledger](Development/layers.json) records layer order, hashes and tre
 | Input | SHA-256 |
 | --- | --- |
 | Series | `c251607c93de00606a1771d4957b011525743f4302c40de21fa28b59bb5182ba` |
-| Aggregate | `ee5c47298b2bea422ca6b86066b65abaaca437de58b84917838838a3c39ea199` |
-| Layer lock | `7a96f492d43176c5fec066df7e1f9c8fbfe06a8abad61ff5ea0fc0d3323e1e8a` |
+| Aggregate | `aa0d3d2b5477746c6062cb064d327c59bf9f518db79b8a1294ab367baf33214e` |
+| Layer lock | `af245d5739f7533ad91ed54b81d8866d6f80180135c25185187b558265e97453` |
 
 [Scope, attribution, verification and updates](Development/STATUS.md) ·
 [Kundows MIT](Development/licenses/Kundows-MIT.txt) · [ReactOS COPYING](Development/licenses/ReactOS-COPYING).

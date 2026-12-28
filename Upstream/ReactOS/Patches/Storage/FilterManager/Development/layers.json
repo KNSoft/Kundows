@@ -1386,6 +1386,20 @@
       "file": "Layers/114-CallbackDataEx.diff",
       "review_file": "Reviews/114-CallbackDataEx.md",
       "bytes": 6305
+    },
+    {
+      "origin": "FileStandardQuery.patch",
+      "before_tree": "bfbaf7bb5b709e94a26af2e6a33aade05ef7b343",
+      "after_tree": "02501a2916364d7baff5a9fe355c9f0df608f400",
+      "sha256": "0dff3557948cd45f0584e3198c302d2a6e5e6448c6e29226c4fefaa325977444",
+      "review": "FileStandardQuery.md",
+      "review_sha256": "d7108665b2a943d70549055e28fa4b9731e7aba32bc27cfea513f052eef26833",
+      "credit": "InstanceContext.c: Copyright (c) 2026 Kundows contributors, MIT. Full license, disclaimer and prior modification notices retained. ReactOS FltMgr fltmgr.spec: GPL per ReactOS COPYING, prior notices retained. FltQueryInformationFile @218, shared query helpers and FltIsDirectory buffer alignment by Kundows contributors, 2026-12-28.",
+      "scope": "仅 NT 5.2 SP1（WS03 SP1）开发源码独立静审，MSVC i386/AMD64。接 114-CallbackDataEx。FltQueryInformationFile @218 无版本门。原生 FAT OFF 返回 STATUS_NOT_SUPPORTED；ON 仅普通同步非警醒缓冲 FastFAT 打开，限类 5、24 字节。与 FltIsDirectory 均显式 8 字节对齐。全栈 I/O，严格成功、计数吻合且复查通过才复制。Busy 与绑定为瞬时检查，FO 事件可能保持清除，资源错误有 MAXULONG 哨兵歧义。仅复用摘体一致的宿主实录；114 组包未完成，未实链 115 驱动、客测或合入。",
+      "order": 115,
+      "file": "Layers/115-FileStandardQuery.diff",
+      "review_file": "Reviews/115-FileStandardQuery.md",
+      "bytes": 9597
     }
   ]
 }
