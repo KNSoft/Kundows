@@ -1,6 +1,6 @@
 # Filter Manager — NT 5.2 development
 
-**112 source layers.** `fltmgr.sys` and `fltlib.dll` target `NTDDI_WS03SP1`.
+**114 source layers.** `fltmgr.sys` and `fltlib.dll` target `NTDDI_WS03SP1`.
 `DLL_EXPORT_VERSION=0x600` sets the export level, not the target OS.
 
 **Layer 71 — `fltmc filters` (default).** `fltmgr.sys` and `fltmc.exe` **must come from the same build**.
@@ -132,7 +132,7 @@ the corresponding change. First resets new cursors before lookup; legacy searche
   is not loaded (17 languages). `instances -f`, `load` and `unload` use ordinary error reporting.
 - **Layer 105.** `FltAllocateCallbackData`, `FltReuseCallbackData` and `FltFreeCallbackData`
   (`@209`–`@211`) manage generated callback data (CBD). On Windows, separate calls submit I/O.
-  Here the CBD has no IRP or requestor thread. There is no submission path or I/O callback delivery.
+  An ordinary CBD has no IRP or requestor thread. There is no submission path or I/O callback delivery.
   Keep the instance and optional file object alive. Only the allocating filter may reuse or free
   its idle CBD. Both operations free the manager-owned MDL chain. Reuse clears both IOPB targets.
 - **Layer 106.** Windows can direct opens below an instance. Here `FltCreateFile` and `FltCreateFileEx`
@@ -171,6 +171,30 @@ the corresponding change. First resets new cursors before lookup; legacy searche
   Allocation returns NULL for a non-NULL completion callback or on failure. The pinned FsRtl stores
   `UnlockRoutine` but does not call it. Synchronize access and drain all requests before freeing
   each allocated lock once. `FltProcessFileLock` is not exported.
+- **Layer 113.** `FltQueryVolumeInformationFile` (project `@216`, no version gate) supports only
+  `FileFsSizeInformation` (3, 24 bytes), `FileFsDeviceInformation` (4, 8 bytes) and
+  `FileFsFullSizeInformation` (7, 32 bytes). Other classes and Native FAT OFF yield `STATUS_NOT_SUPPORTED`.
+  ON requires `PASSIVE_LEVEL`, special APCs enabled and no top-level IRP (`STATUS_INVALID_DEVICE_STATE`
+  otherwise). Supply distinct writable outputs. A missing required pointer yields `STATUS_INVALID_PARAMETER`.
+  Hold a live matching instance and a stable, successful FastFAT open (ordinary, synchronous, nonalertable,
+  buffered). Exclude the private mount root, paging files and volume opens. A busy file object yields
+  `STATUS_DEVICE_BUSY`. FltMgr calls `IoQueryVolumeInformation` on the full stack for exactly the class size.
+  It copies from its 8-byte-aligned local buffer only after exact-size `STATUS_SUCCESS` and a successful recheck of the
+  open and binding. A short caller buffer or any other `NT_SUCCESS` reply yields `STATUS_INFO_LENGTH_MISMATCH`.
+  Optional `LengthReturned` reports the completed count even on error or failed recheck. Preflight failures
+  and IRP allocation failure (`STATUS_INSUFFICIENT_RESOURCES` with the internal count still `MAXULONG`)
+  leave it untouched.
+- **Layer 114.** `FltAllocateCallbackDataEx` (project `@217`, `0x600+`, IRQL ≤ `APC_LEVEL`) clears
+  the output first. Its public declaration requires `FLT_MGR_WIN7`. Only `Flags` bit 0 matters.
+  With it clear, Ex follows the ordinary `FltAllocateCallbackData` path (zero flags, no IRP). Both paths
+  borrow the instance and optional file object until free and leave `Thread` NULL.
+  With bit 0 set (`FLT_ALLOCATE_CALLBACK_DATA_PREALLOCATE_ALL_MEMORY`), Native FAT OFF returns
+  `STATUS_NOT_SUPPORTED`. With ON, a NULL or wrong-type instance yields `STATUS_INVALID_PARAMETER`.
+  A missing volume or device, or device `StackSize` outside 1–126, yields `STATUS_INVALID_DEVICE_STATE`.
+  `IoAllocateIrp(StackSize, FALSE)` precedes nonpaged owner allocation. Either failure returns
+  `STATUS_INSUFFICIENT_RESOURCES`; owner allocation failure also frees the IRP. With exclusive access to
+  the idle CBD, reuse resets the private IRP via `IoReuseIrp` and free releases it via `IoFreeIrp`.
+  FltMgr never sends this IRP and does not guarantee `IoAllocateIrpEx` low-memory behavior.
 
 **Do not distribute layers 087–089 separately.**
 
@@ -272,7 +296,7 @@ or in a separate layer 70 checkout. Never stack options.
 
 ## Source identity
 
-ReactOS tree **`926c58d6021117d6e6b44124af7b2e85177e2744`**.
+ReactOS tree **`bfbaf7bb5b709e94a26af2e6a33aade05ef7b343`**.
 Kundows S `bcfeceb2b8d2def8737bce9ffb3c7e93756b2589`, ReactOS pin `4fbbefd614b218afd3f0cbf09aa32998ea3ad7a6`.
 For i386/amd64 the [single Series](../../Series.tsv) selects 18 rows through 005 and
 [one aggregate from 010](010-NativeDevelopment.patch). Never apply the archived diffs separately.
@@ -281,8 +305,8 @@ The [source ledger](Development/layers.json) records layer order, hashes and tre
 | Input | SHA-256 |
 | --- | --- |
 | Series | `c251607c93de00606a1771d4957b011525743f4302c40de21fa28b59bb5182ba` |
-| Aggregate | `24414b1a673ed16da7d90a326fa9bd43dc182045b08d639ffd075199e8179b22` |
-| Layer lock | `892f63fc33b74b527cfd3a2d67c0cb130d817dc815154efcdd9e4ea78facd2a6` |
+| Aggregate | `ee5c47298b2bea422ca6b86066b65abaaca437de58b84917838838a3c39ea199` |
+| Layer lock | `7a96f492d43176c5fec066df7e1f9c8fbfe06a8abad61ff5ea0fc0d3323e1e8a` |
 
 [Scope, attribution, verification and updates](Development/STATUS.md) ·
 [Kundows MIT](Development/licenses/Kundows-MIT.txt) · [ReactOS COPYING](Development/licenses/ReactOS-COPYING).

@@ -1358,6 +1358,34 @@
       "file": "Layers/112-FileLockPool.diff",
       "review_file": "Reviews/112-FileLockPool.md",
       "bytes": 2347
+    },
+    {
+      "origin": "FileVolumeQuery.patch",
+      "before_tree": "926c58d6021117d6e6b44124af7b2e85177e2744",
+      "after_tree": "d8c1c18ca08978b6a752d22a83e63968aeba00bf",
+      "sha256": "055033a6663c0089bc4f7a54948b16859a799dfa17ba66f93fa22241ccd59a1a",
+      "review": "FileVolumeQuery.md",
+      "review_sha256": "277e581406367ec0b15bdcdeda30ea89b050ce019091456f953ed67886d6fe56",
+      "credit": "InstanceContext.c: Copyright (c) 2026 Kundows contributors, MIT. Full license, disclaimer and 2026-12-21/22 notices retained. ReactOS FltMgr fltmgr.spec: GPL per ReactOS COPYING, prior modification notices retained. Fixed FastFAT volume queries on existing file objects and export @216 by Kundows contributors, 2026-12-28.",
+      "scope": "仅 NT 5.2 SP1 开发源码独立静审，MSVC i386/AMD64。112 接修订版 FltQueryVolumeInformationFile @216。原生 FAT OFF 返回 STATUS_NOT_SUPPORTED；ON 仅已发布同帧 FastFAT 的普通同步缓冲打开，限类 3/4/7。显式 8 字节对齐，经 IoQueryVolumeInformation 走全栈，严格成功且复查通过才复制。未实现专用 IRP、实例定向或生成 I/O 回调；同步错误计数可为零，资源错误有 MAXULONG 哨兵歧义。只复核 Host4 串行桩实录，旧失败不追认；未编链整树或客测。",
+      "order": 113,
+      "file": "Layers/113-FileVolumeQuery.diff",
+      "review_file": "Reviews/113-FileVolumeQuery.md",
+      "bytes": 6012
+    },
+    {
+      "origin": "CallbackDataEx.patch",
+      "before_tree": "d8c1c18ca08978b6a752d22a83e63968aeba00bf",
+      "after_tree": "bfbaf7bb5b709e94a26af2e6a33aade05ef7b343",
+      "sha256": "eb20cddc63b9ab494a9c3c909385d2320c074d57a2bd90d53bf25ad48ed6883b",
+      "review": "CallbackDataEx.md",
+      "review_sha256": "89fbc95fffb0084a644589932793c74b49f112915f1548412ecc5c04a9299ec0",
+      "credit": "CreateOwner.c and RoutineAddress.c.in: Copyright (c) 2026 Kundows contributors, MIT. Kundows MIT Dispatcher adaptation and prior modification notices retained. ReactOS FltMgr fltmgr.spec: GPL per ReactOS COPYING. Optional private IRP, fallback declaration and export by Kundows contributors, 2026-12-28",
+      "scope": "仅 NT 5.2 SP1 开发源码独立静审，MSVC i386/AMD64。仅接新 113-FileVolumeQuery。FltAllocateCallbackDataEx @217 限 0x600+。只检查 Flags 位 0，未置位沿用普通分配，置位时原生 FAT ON 仅预分配私有空闲 IRP，OFF 返回 STATUS_NOT_SUPPORTED。不保证后续低内存 I/O 成功，未实现发送或回调。仅复用摘体和布局逐字节相同的旧链宿主结果。未编跑新整树，未实链或客测",
+      "order": 114,
+      "file": "Layers/114-CallbackDataEx.diff",
+      "review_file": "Reviews/114-CallbackDataEx.md",
+      "bytes": 6305
     }
   ]
 }

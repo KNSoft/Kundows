@@ -467,6 +467,8 @@ def query_layer(rows):
         ("PrintMsg.patch", "d08c197e730b7e456231ec455858f7302258d21b"),
         ("DirectoryResult.patch", "b10dbfb75e4007693073a84c11eb262430528d8d"),
         ("FileLockPool.patch", "926c58d6021117d6e6b44124af7b2e85177e2744"),
+        ("FileVolumeQuery.patch", "d8c1c18ca08978b6a752d22a83e63968aeba00bf"),
+        ("CallbackDataEx.patch", "bfbaf7bb5b709e94a26af2e6a33aade05ef7b343"),
     )
     layer, before = 70, "a625574ba4f6af25b437f12b0eedde3b9d7286fa"
     for row, (origin, after) in zip(rows[70:], series):
@@ -714,9 +716,10 @@ the corresponding change. First resets new cursors before lookup; legacy searche
 """
             usage_layer = 104
         if layer >= 105:
-            query += """- **Layer 105.** `FltAllocateCallbackData`, `FltReuseCallbackData` and `FltFreeCallbackData`
+            cbd = "Here the CBD" if layer < 114 else "An ordinary CBD"
+            query += f"""- **Layer 105.** `FltAllocateCallbackData`, `FltReuseCallbackData` and `FltFreeCallbackData`
   (`@209`–`@211`) manage generated callback data (CBD). On Windows, separate calls submit I/O.
-  Here the CBD has no IRP or requestor thread. There is no submission path or I/O callback delivery.
+  {cbd} has no IRP or requestor thread. There is no submission path or I/O callback delivery.
   Keep the instance and optional file object alive. Only the allocating filter may reuse or free
   its idle CBD. Both operations free the manager-owned MDL chain. Reuse clears both IOPB targets.
 """
@@ -773,6 +776,34 @@ the corresponding change. First resets new cursors before lookup; legacy searche
   Allocation returns NULL for a non-NULL completion callback or on failure. The pinned FsRtl stores
   `UnlockRoutine` but does not call it. Synchronize access and drain all requests before freeing
   each allocated lock once. `FltProcessFileLock` is not exported.
+"""
+        if layer >= 113:
+            query += """- **Layer 113.** `FltQueryVolumeInformationFile` (project `@216`, no version gate) supports only
+  `FileFsSizeInformation` (3, 24 bytes), `FileFsDeviceInformation` (4, 8 bytes) and
+  `FileFsFullSizeInformation` (7, 32 bytes). Other classes and Native FAT OFF yield `STATUS_NOT_SUPPORTED`.
+  ON requires `PASSIVE_LEVEL`, special APCs enabled and no top-level IRP (`STATUS_INVALID_DEVICE_STATE`
+  otherwise). Supply distinct writable outputs. A missing required pointer yields `STATUS_INVALID_PARAMETER`.
+  Hold a live matching instance and a stable, successful FastFAT open (ordinary, synchronous, nonalertable,
+  buffered). Exclude the private mount root, paging files and volume opens. A busy file object yields
+  `STATUS_DEVICE_BUSY`. FltMgr calls `IoQueryVolumeInformation` on the full stack for exactly the class size.
+  It copies from its 8-byte-aligned local buffer only after exact-size `STATUS_SUCCESS` and a successful recheck of the
+  open and binding. A short caller buffer or any other `NT_SUCCESS` reply yields `STATUS_INFO_LENGTH_MISMATCH`.
+  Optional `LengthReturned` reports the completed count even on error or failed recheck. Preflight failures
+  and IRP allocation failure (`STATUS_INSUFFICIENT_RESOURCES` with the internal count still `MAXULONG`)
+  leave it untouched.
+"""
+        if layer >= 114:
+            query += """- **Layer 114.** `FltAllocateCallbackDataEx` (project `@217`, `0x600+`, IRQL ≤ `APC_LEVEL`) clears
+  the output first. Its public declaration requires `FLT_MGR_WIN7`. Only `Flags` bit 0 matters.
+  With it clear, Ex follows the ordinary `FltAllocateCallbackData` path (zero flags, no IRP). Both paths
+  borrow the instance and optional file object until free and leave `Thread` NULL.
+  With bit 0 set (`FLT_ALLOCATE_CALLBACK_DATA_PREALLOCATE_ALL_MEMORY`), Native FAT OFF returns
+  `STATUS_NOT_SUPPORTED`. With ON, a NULL or wrong-type instance yields `STATUS_INVALID_PARAMETER`.
+  A missing volume or device, or device `StackSize` outside 1–126, yields `STATUS_INVALID_DEVICE_STATE`.
+  `IoAllocateIrp(StackSize, FALSE)` precedes nonpaged owner allocation. Either failure returns
+  `STATUS_INSUFFICIENT_RESOURCES`; owner allocation failure also frees the IRP. With exclusive access to
+  the idle CBD, reuse resets the private IRP via `IoReuseIrp` and free releases it via `IoFreeIrp`.
+  FltMgr never sends this IRP and does not guarantee `IoAllocateIrpEx` low-memory behavior.
 """
         if layer >= 87:
             query += "\n**Do not distribute layers 087–089 separately.**\n"

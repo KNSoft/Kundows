@@ -1,0 +1,135 @@
+diff --git a/drivers/filters/fltmgr/InstanceContext.c b/drivers/filters/fltmgr/InstanceContext.c
+index 2628f28e6f5fc85c1db9539a0599129d1b6f21ee..8cb2e634654fd96d39243a13c5b1952fad85f97c 100644
+--- a/drivers/filters/fltmgr/InstanceContext.c
++++ b/drivers/filters/fltmgr/InstanceContext.c
+@@ -8,6 +8,7 @@
+  * 2026-12-22 Kundows contributors: Select a size row and back empty contexts.
+  * 2026-12-22 Kundows contributors: Query native capabilities on proven FSD opens.
+  * 2026-12-22 Kundows contributors: Validate early FltIsDirectory results.
++ * 2026-12-28 Kundows contributors: Query fixed volume information on existing FastFAT opens.
+  *
+  * Permission is hereby granted, free of charge, to any person obtaining a copy
+  * of this software and associated documentation files (the "Software"), to deal
+@@ -917,6 +918,111 @@
+     return Status;
+ }
+ 
++#ifdef FLTMGR_NATIVE_FAT_VOLUME
++C_ASSERT(FileFsSizeInformation == 3 && sizeof(FILE_FS_SIZE_INFORMATION) == 24);
++C_ASSERT(FileFsDeviceInformation == 4 && sizeof(FILE_FS_DEVICE_INFORMATION) == 8);
++C_ASSERT(FileFsFullSizeInformation == 7 && sizeof(FILE_FS_FULL_SIZE_INFORMATION) == 32);
++
++/* Exclude the private mount root and both FltIsDirectory shortcuts
++ * (paging file and volume). Only the ordinary synchronous open qualifies. */
++static NTSTATUS
++CheckVolumeQueryOpen(PFLT_INSTANCE Instance, PFILE_OBJECT FileObject)
++{
++    BOOLEAN NeedsQuery;
++    NTSTATUS Status;
++
++    if (FlagOn(FileObject->Flags, ROS_FO_MOUNTED_FAT_ROOT))
++        return STATUS_NOT_SUPPORTED;
++    Status = CheckDirectoryOpen(Instance, FileObject, &NeedsQuery);
++    if (!NT_SUCCESS(Status))
++        return Status;
++    return NeedsQuery ? STATUS_SUCCESS : STATUS_NOT_SUPPORTED;
++}
++#endif
++
++/* The kernel caller keeps the instance and successful open live through
++ * return and supplies distinct writable outputs. This native FastFAT subset
++ * uses ordinary full-stack I/O; it does not implement generated I/O callbacks. */
++_Must_inspect_result_
++_IRQL_requires_max_(PASSIVE_LEVEL)
++NTSTATUS FLTAPI
++FltQueryVolumeInformationFile(_In_ PFLT_INSTANCE Instance,
++                              _In_ PFILE_OBJECT FileObject,
++                              _Out_writes_bytes_to_(Length,*LengthReturned) PVOID FsInformation,
++                              _In_ ULONG Length,
++                              _In_ FS_INFORMATION_CLASS FsInformationClass,
++                              _Out_opt_ PULONG LengthReturned)
++{
++#ifndef FLTMGR_NATIVE_FAT_VOLUME
++    UNREFERENCED_PARAMETER(Instance);
++    UNREFERENCED_PARAMETER(FileObject);
++    UNREFERENCED_PARAMETER(FsInformation);
++    UNREFERENCED_PARAMETER(Length);
++    UNREFERENCED_PARAMETER(FsInformationClass);
++    UNREFERENCED_PARAMETER(LengthReturned);
++    return STATUS_NOT_SUPPORTED;
++#else
++    union DECLSPEC_ALIGN(8)
++    {
++        FILE_FS_SIZE_INFORMATION Size;
++        FILE_FS_DEVICE_INFORMATION Device;
++        FILE_FS_FULL_SIZE_INFORMATION FullSize;
++    } Info;
++    ULONG Required, Returned = MAXULONG;
++    NTSTATUS Status;
++
++    if (KeGetCurrentIrql() != PASSIVE_LEVEL || KeAreAllApcsDisabled() || IoGetTopLevelIrp())
++        return STATUS_INVALID_DEVICE_STATE;
++    if (!Instance || !FileObject || !FsInformation ||
++        !FlagOn(Instance->Base.Flags, FLT_OBFL_TYPE_INSTANCE) || !Instance->Filter || !Instance->Volume ||
++        FileObject->Type != IO_TYPE_FILE || FileObject->Size != sizeof(FILE_OBJECT))
++        return STATUS_INVALID_PARAMETER;
++
++    /* These fixed classes require zero additional access in the pin's
++     * IopQueryFsOperationAccess. FastFAT writes each entire structure
++     * before subtracting its size, so enforce the minimum locally. */
++    switch (FsInformationClass)
++    {
++        case FileFsSizeInformation:     Required = sizeof(Info.Size); break;
++        case FileFsDeviceInformation:   Required = sizeof(Info.Device); break;
++        case FileFsFullSizeInformation: Required = sizeof(Info.FullSize); break;
++        default: return STATUS_NOT_SUPPORTED;
++    }
++    if (Length < Required)
++        return STATUS_INFO_LENGTH_MISMATCH;
++
++    Status = CheckVolumeQueryOpen(Instance, FileObject);
++    if (!NT_SUCCESS(Status))
++        return Status;
++    /* Avoid recursive FO locking. The I/O manager serializes later contenders. */
++    if (ReadAcquire((volatile LONG *)&FileObject->Busy))
++        return STATUS_DEVICE_BUSY;
++
++    /* All binding locks are released. Advertise only the selected member. */
++    RtlZeroMemory(&Info, sizeof(Info));
++    Status = IoQueryVolumeInformation(FileObject, FsInformationClass, Required, &Info, &Returned);
++
++    /* IopQueryDeviceInformation leaves the count untouched only on IRP
++     * allocation failure. A completed resource error supplies a real count. */
++    if (Status == STATUS_INSUFFICIENT_RESOURCES && Returned == MAXULONG)
++        return Status;
++
++    if (Status == STATUS_SUCCESS && Returned == Required)
++    {
++        Status = CheckVolumeQueryOpen(Instance, FileObject);
++        if (Status == STATUS_SUCCESS)
++            RtlCopyMemory(FsInformation, &Info, Required);
++    }
++    else if (NT_SUCCESS(Status))
++        Status = STATUS_INFO_LENGTH_MISMATCH;
++
++    /* Report the completed ULONG count even when the payload is withheld. */
++    if (LengthReturned)
++        *LengthReturned = Returned;
++    return Status;
++#endif
++}
++
+ static VOID
+ UntrackStreamLink(_Inout_ PFLTP_STREAM_LINK Link)
+ {
+diff --git a/drivers/filters/fltmgr/fltmgr.spec b/drivers/filters/fltmgr/fltmgr.spec
+index abd2add8bf7c56844d7de9369e4b8fad11063595..96637e5c130a8c6f98d0e441fa30f7ec6ca9d10e 100644
+--- a/drivers/filters/fltmgr/fltmgr.spec
++++ b/drivers/filters/fltmgr/fltmgr.spec
+@@ -164,3 +164,6 @@
+ # 2026-12-22 Kundows contributors: export file lock allocation and release.
+ 214 stdcall FltAllocateFileLock(ptr ptr)
+ 215 stdcall FltFreeFileLock(ptr)
++
++# 2026-12-28 Kundows contributors: query volume information on an existing file object.
++216 stdcall FltQueryVolumeInformationFile(ptr ptr ptr long long ptr)

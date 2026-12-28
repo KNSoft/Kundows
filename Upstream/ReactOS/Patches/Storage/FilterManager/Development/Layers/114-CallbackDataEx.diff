@@ -1,0 +1,169 @@
+diff --git a/drivers/filters/fltmgr/CreateOwner.c b/drivers/filters/fltmgr/CreateOwner.c
+index a1346117030c1cce0ceb5f1e2b8892f0567c339b..d7212ce1ee7323566893846a32d192045fd0317b 100644
+--- a/drivers/filters/fltmgr/CreateOwner.c
++++ b/drivers/filters/fltmgr/CreateOwner.c
+@@ -214,9 +214,15 @@
+ }
+ 
+ /* 2026-12-22 Kundows contributors: lifetime of generated callback data.
+- * The initiating pair is borrowed for the life of the allocation. This
+- * owner has no IRP, completion window or CREATE subscription. */
++ * The initiating pair is borrowed for the life of the allocation.
++ * 2026-12-28 Kundows contributors: optionally own a private, idle IRP.
++ * There is no completion window or CREATE subscription. */
+ #define TAG_GENERATED_CBD 'ciMF'
++
++#if !FLT_MGR_WIN7
++typedef ULONG FLT_ALLOCATE_CALLBACK_DATA_FLAGS;
++#define FLT_ALLOCATE_CALLBACK_DATA_PREALLOCATE_ALL_MEMORY 0x00000001
++#endif
+ 
+ typedef struct _FLTP_GENERATED_CBD
+ {
+@@ -224,6 +230,8 @@
+     PFILE_OBJECT FileObject;
+     FLTP_CREATE_CBD Callback;
+     FLT_IO_PARAMETER_BLOCK Block;
++    /* Non-NULL represents the Windows private ownership bit (0x01000000). */
++    PIRP OwnedIrp;
+ } FLTP_GENERATED_CBD;
+ 
+ static VOID
+@@ -243,30 +251,77 @@
+     Data->RequestorMode = KernelMode;
+ }
+ 
++/* IoSizeOfIrp returns a USHORT. */
++C_ASSERT(sizeof(IRP) + (MAXCHAR - 1) * sizeof(IO_STACK_LOCATION) <= MAXUSHORT);
++
+ _Must_inspect_result_
+ _IRQL_requires_max_(APC_LEVEL)
+ NTSTATUS FLTAPI
+-FltAllocateCallbackData(_In_ PFLT_INSTANCE Instance,
+-                        _In_opt_ PFILE_OBJECT FileObject,
+-                        _Outptr_ PFLT_CALLBACK_DATA *RetNewCallbackData)
++FltAllocateCallbackDataEx(_In_ PFLT_INSTANCE Instance,
++                          _In_opt_ PFILE_OBJECT FileObject,
++                          _In_ FLT_ALLOCATE_CALLBACK_DATA_FLAGS Flags,
++                          _Outptr_ PFLT_CALLBACK_DATA *RetNewCallbackData)
+ {
+     FLTP_GENERATED_CBD *Owner;
++    PIRP Irp = NULL;
+ 
+-    PAGED_CODE();
+     *RetNewCallbackData = NULL;
++    PAGED_CODE();
++    if (FlagOn(Flags, FLT_ALLOCATE_CALLBACK_DATA_PREALLOCATE_ALL_MEMORY))
++    {
++#ifndef FLTMGR_NATIVE_FAT_VOLUME
++        return STATUS_NOT_SUPPORTED; /* No live volume instance in this build. */
++#else
++        PFLT_VOLUME Volume;
++        CCHAR StackSize;
++
++        /* The caller's live instance pins the volume and its frame device. */
++        if (!Instance || !FlagOn(Instance->Base.Flags, FLT_OBFL_TYPE_INSTANCE))
++            return STATUS_INVALID_PARAMETER;
++        Volume = Instance->Volume;
++        if (!Volume || !Volume->DeviceObject)
++            return STATUS_INVALID_DEVICE_STATE;
++
++        /* IoInitializeIrp stores StackCount + 1 in the signed CurrentLocation byte. */
++        StackSize = Volume->DeviceObject->StackSize;
++        if (StackSize <= 0 || StackSize >= MAXCHAR)
++            return STATUS_INVALID_DEVICE_STATE;
++
++        /* This kernel lacks IoAllocateIrpEx. The private IRP is never sent. */
++        Irp = IoAllocateIrp(StackSize, FALSE);
++        if (!Irp)
++            return STATUS_INSUFFICIENT_RESOURCES;
++#endif
++    }
++
+     FLT_ASSERT(Instance != NULL);
+     Owner = ExAllocatePoolWithTag(NonPagedPool, sizeof(*Owner), TAG_GENERATED_CBD);
+     if (!Owner)
++    {
++        if (Irp)
++            IoFreeIrp(Irp);
+         return STATUS_INSUFFICIENT_RESOURCES;
++    }
+ 
+     Owner->InitiatingInstance = Instance;
+     Owner->FileObject = FileObject;
++    Owner->OwnedIrp = Irp;
+     Owner->Callback.Query = NULL;
+     ResetGeneratedData(Owner);
+     *RetNewCallbackData = &Owner->Callback.Data;
+     return STATUS_SUCCESS;
+ }
+ 
++_Must_inspect_result_
++_IRQL_requires_max_(APC_LEVEL)
++NTSTATUS FLTAPI
++FltAllocateCallbackData(_In_ PFLT_INSTANCE Instance,
++                        _In_opt_ PFILE_OBJECT FileObject,
++                        _Outptr_ PFLT_CALLBACK_DATA *RetNewCallbackData)
++{
++    return FltAllocateCallbackDataEx(Instance, FileObject, 0, RetNewCallbackData);
++}
++
+ /* Reuse and free require exclusive handback of the allocating filter's
+  * own idle CBD. Only the manager-owned chain in the current IOPB is in
+  * scope; there is no borrowed, swapped or in-flight buffer protocol here. */
+@@ -300,6 +355,8 @@
+ 
+     PAGED_CODE();
+     FltpFreeCallbackDataMdlChain(CallbackData);
++    if (Owner->OwnedIrp)
++        IoReuseIrp(Owner->OwnedIrp, STATUS_SUCCESS);
+     ResetGeneratedData(Owner);
+ }
+ 
+@@ -310,6 +367,8 @@
+     FLTP_GENERATED_CBD *Owner = CONTAINING_RECORD(CallbackData, FLTP_GENERATED_CBD, Callback.Data);
+ 
+     FltpFreeCallbackDataMdlChain(CallbackData);
++    if (Owner->OwnedIrp)
++        IoFreeIrp(Owner->OwnedIrp);
+     ExFreePoolWithTag(Owner, TAG_GENERATED_CBD);
+ }
+ 
+diff --git a/drivers/filters/fltmgr/RoutineAddress.c.in b/drivers/filters/fltmgr/RoutineAddress.c.in
+index f9edc1cff518afeef8348cfd7a17b3f670a66165..660c5a92849af45bcffd1950a6e0487bc80e53f3 100644
+--- a/drivers/filters/fltmgr/RoutineAddress.c.in
++++ b/drivers/filters/fltmgr/RoutineAddress.c.in
+@@ -59,8 +59,21 @@
+     _In_ PFLT_CALLBACK_DATA CallbackData);
+ #endif
+ 
+-/* The Win7 declaration is hidden on Vista as well as WS03 SP1. */
++/* The Win7 declarations are hidden on Vista as well as WS03 SP1. */
+ #if !FLT_MGR_WIN7
++/* 2026-12-28 Kundows contributors: declare the 0x600 export without the driver PCH. */
++typedef ULONG FLT_ALLOCATE_CALLBACK_DATA_FLAGS;
++
++_Must_inspect_result_
++_IRQL_requires_max_(APC_LEVEL)
++NTSTATUS
++FLTAPI
++FltAllocateCallbackDataEx(
++    _In_ PFLT_INSTANCE Instance,
++    _In_opt_ PFILE_OBJECT FileObject,
++    _In_ FLT_ALLOCATE_CALLBACK_DATA_FLAGS Flags,
++    _Outptr_ PFLT_CALLBACK_DATA *RetNewCallbackData);
++
+ _Must_inspect_result_
+ _IRQL_requires_max_(APC_LEVEL)
+ NTSTATUS
+diff --git a/drivers/filters/fltmgr/fltmgr.spec b/drivers/filters/fltmgr/fltmgr.spec
+index 96637e5c130a8c6f98d0e441fa30f7ec6ca9d10e..1723da4ee4c4eaed1a4bfdc62bdff10d7ee6e66b 100644
+--- a/drivers/filters/fltmgr/fltmgr.spec
++++ b/drivers/filters/fltmgr/fltmgr.spec
+@@ -167,3 +167,6 @@
+ 
+ # 2026-12-28 Kundows contributors: query volume information on an existing file object.
+ 216 stdcall FltQueryVolumeInformationFile(ptr ptr ptr long long ptr)
++
++# 2026-12-28 Kundows contributors: export callback data allocation with optional IRP preallocation.
++217 stdcall -version=0x600+ FltAllocateCallbackDataEx(ptr ptr long ptr)
