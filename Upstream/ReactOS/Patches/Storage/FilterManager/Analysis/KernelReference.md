@@ -2,6 +2,8 @@
 
 Registration publishes a minifilter; start offers it volumes; an instance represents a successful attachment to one volume. These are three different events. In particular, zero instances does not mean that a filter is absent. `sfilter.sys` is a legacy driver sample, not a prerequisite for registration or query.
 
+For I/O dispatch, see [Windows callbacks and guest measurements](WindowsIo.md) and [Kundows integration with FastFAT](FastFatIo.md).
+
 ## Which binaries?
 
 The static study used IDA disassembly, decompilation, imports and cross-references, read through `ida-pro-mcp` 1.0.0. Both IDA input hashes matched the on-disk **AMD64** images from Windows 11 Enterprise 26H2, OS build **26300.9974**. Both PE fixed file versions were **10.0.26100.9974**. The localized `fltMgr.sys` version string reported a different revision; identify the input by its file hash and CodeView record.
