@@ -115,7 +115,10 @@
 
 * **可复用黑箱**：同一 SDK/WDK 编译的探针和 mini 二进制、同一卷与输入，分别启动只装一种提供者的系统。先证明空盘普通 Setup、系统盘 PE/加载路径、按需启停，再跑 [PAIR、AGG、UNLOAD][qa]、长度/独立句柄短缓冲重试、竞争 STOP。100 单测要比 Windows 原生/WOW64 和 ROS 15 项的字节/字符容量、空映射与不存在的区别；应用私有 DLL 过关后再验 CAB 安装的系统 DLL。R3 可在原生 Windows manager 上交叉验证，不能借此给 ROS R0 打分。对未实现的类/功能如实报不支持及全量 failures/incomplete。
 * **不可原样当黑箱的部分**：`fltmgrreg_drv` 包含私有 `fltmgrint.h`；提取 C 函数的宿主夹具、检查 ROS 表/锁/调试打印的断言不限定新实现的布局。VQ/FC110 的 WDK 回调与普通用户打开可原封重用；FC110 原评分还要求 manager 的 lower/gen 串口见证。换内部实现时保留独立的客户端输出与相同语义的下层见证，标明诊断适配，不能把自己合成的事件算作下层完成。
-* **实际外部 mini 是最后一道独立检验**：[ClawSandbox 工单](../Tests/ClawSandbox/README.md)固定 `17a64e8cadac2ca925a1a1305977de0a69b218db` 的原 amd64 SYS `ad2a4e27e63b9e4ed28292b9f9d5140b9b09c8ee2ebb2c1e1ce853dbe32f2704` 与同批 CLI/DLL。先比实装 PE（19 个 Flt、20 个内核硬导入），再实跑 install/start，有首错就在该阶段停记。RC1 + 090 是 **14/19**，带 080 的组合静态为 **15/19**；都不是产品已注册。只有新开 Full 查到产品、系统卷命名实例 `ClawSandbox Instance`/`370131` 可查、真实 `tracked` 消息得到工作 PID 后，才能以相同权限的普通网关测允许/拒绝写与读回字节，对比无过滤器盘；再查公开卸载、端口清理、行消失、可重载。[Windows 对照](ClawSandbox.md)有正常安全策略下的签名门槛及**无**过滤器工作负载结果；未获符合要求的签名件不能声称 Windows 产品 I/O 通过。不得通过改产品、换成自写 mini 或返回成功的占位导出来满足此标准。
+* **第三方兼容性**：仍须支持未经修改的第三方 minifilter。当前以[微软原版 Ctx](FastFatIo.md) 为重点，用 NullFilter 核验控制面。在 FastFAT 上须用真实 I/O 分别核验回调、名称查询和上下文生命周期。
+* **原版 ClawSandbox 退出本次验收（2026-12-31）。** 该驱动依赖 NT 6 及后续版本引入的多项内核导出，ReactOS 暂未提供。停止 ClawSandbox 专项工作，不为此专门补充内核导出。此项不计通过，也不阻塞交付。
+
+  [ClawSandbox 工单](../Tests/ClawSandbox/README.md)保留供历史复核，样品为 `17a64e8cadac2ca925a1a1305977de0a69b218db` 的原 amd64 SYS `ad2a4e27e63b9e4ed28292b9f9d5140b9b09c8ee2ebb2c1e1ce853dbe32f2704` 与同批 CLI/DLL。[RC1 和 RC1 + 090](ClawSandboxGuest.md) 均因 FltMgr 缺名在 `DriverEntry` 前加载失败。FltMgr 导入名静态匹配数：RC1 + 090 为 **14/19**，带 080 的组合为 **15/19**；[后续 Layer 70 离线比对](DeliveryAcceptance.md#layer-70--oem-build-and-setup)为 **19/19**，但原 SYS 向 MP 内核导入的 20 个名字中仍有 4 个缺少对应导出。[Windows 对照](ClawSandbox.md)记录了客户端状态和签名核验；未加载该驱动，未验证其文件 I/O。
 
 ## 来源与许可边界
 

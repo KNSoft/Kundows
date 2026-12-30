@@ -1,5 +1,7 @@
 # 用自有 ClawSandbox 样品复核安装与首次加载
 
+> **2026-12-31 更新：** 原版 ClawSandbox 已[退出本次验收](../../Analysis/ImplementationStrategy.md#验收可以复用到什么程度)，专项工作已停止。以下步骤仅供历史复核。
+
 本工单对应[Windows 样品与签名记录](../../Analysis/ClawSandbox.md)和[RC1 客体首错](../../Analysis/ClawSandboxGuest.md)。需要使用者自己的外部源码及可丢弃的已安装 x64 测试客体。历史 RC1 的结果只与文中标识的系统和客户端字节对应；使用其他映像时单独记录结果。
 
 1. **从干净的外部检出构建。** 在安装了 C++ 工具和 WDK 的 VS 开发命令提示符中，以新建的外部工作副本根目录为当前目录，使用指定提交的原方案：
