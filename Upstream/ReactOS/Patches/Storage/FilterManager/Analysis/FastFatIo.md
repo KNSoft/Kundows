@@ -1,75 +1,76 @@
 # FastFAT 上的 Filter Manager：从一次打开到最后一次关闭
 
-> 前半篇对照 115、Dev50、Dev53。“开发版”和下表缺口均截至 Dev53。后续差异见 [Dev56 补记](#dev56-补记) 及其后各节。
+打开 `\d\a.txt`，在同目录改名为 `b.txt` 后关闭。按微软 Ctx 源码，改名成功后应更新流和本次打开的名称，文件上下文仍记旧名。**原版 Ctx 未运行。** 115 缺 `FltGetFileContext`、`FltSetFileContext` 两个导入名；开发版虽补名，仍拒绝活动操作注册，SET 仍透传。
 
-功能分支提交 `a0d177cac3b2025e0e26ae5dc8742c446800d568` 的第 [115 层](../Development/Reviews/115-FileStandardQuery.md) 对应 ReactOS 树 `02501a2916364d7baff5a9fe355c9f0df608f400`。
-Dev50、Dev53 从 115 累计，未入分支，复核须另备快照。前 50 件按 Dev50 源码定位，末三件按补丁名定位。
-源码在 `drivers/filters/fltmgr`、`ntoskrnl/io/iomgr`、`ntoskrnl/fsrtl`、`drivers/filesystems/fastfat`。宿主 AMD64 `10.0.26100.9974` 的行为见 [Windows I/O 流程](WindowsIo.md)。
+* **正式分支 `8fd0210b` 止于 [115](../Development/Reviews/115-FileStandardQuery.md)**。开发包取自 `a0d177cac3b2025e0e26ae5dc8742c446800d568` 的 115 源码，ReactOS 根 `02501a2916364d7baff5a9fe355c9f0df608f400`。
+* **开发版指累计 Dev68 源码，未合入。** 管理器对象证据截至 Dev64。Dev67 扩展[已有文件上的卷查询](#已有文件或目录上的六参查询)，Dev68 接入[三参卷打开](#三参打开卷)；两者不能串用。Dev65–68 未编译。
 
-打开 `\d\a.txt`，在同一目录改名为 `b.txt` 后关闭。原版 Ctx 给哪些上下文换名？**三版公开注册都拒绝 Ctx 的操作表**，115 还缺 `FltGetFileContext`、`FltSetFileContext` 两个导入名。以下区分源码路径和样例预期。
-
-| 原请求 | 115 的调用点 | 开发版增加了什么 | Ctx 还缺什么 |
-| --- | --- | --- | --- |
-| CREATE | `FltpCreate` 会尝试选层；无订阅就转发 | 按主码选层，成功 post 可借尚未建柄的打开 | 公开注册无法产生订阅 |
-| SET_INFORMATION | Basic、EOF 有内核交接，管理器透传 | 同目录单叶改名也可交接；另有同步发送、回卷例程 | 无执行这些例程的派发者，改名 post 查名未接 |
-| CLEANUP | `IopCloseFile` 走普通栈 | 记录真实末柄；可单独构造 pre 快照 | 无私有 CLEANUP 交接、客户调用或 STREAM 借用 |
-| CLOSE | `IopDeleteFile` 发送，完成后清文件对象（FO）的容器 | Dev53 可在下发前摘柄槽；另有 pre 快照 | 发送路径未用快照；无客户调用或 STREAM 借用 |
+源码在 `drivers/filters/fltmgr`、`ntoskrnl/io/iomgr`、`ntoskrnl/fsrtl`、`drivers/filesystems/fastfat`。行号默认按 Dev68，历史坐标另标。`@` 为项目导出序号，`#` 为 [Windows 序号](WindowsIo.md)；私有同名例程按各自源码或映像解释。
 
 ## 先有卷和实例，才有可选的层
 
-Native FAT 默认 **OFF**：可以管理被动过滤器，不发布原生卷。ON 限单帧、固定本地非热插拔分区、当前已挂载的 FastFAT，管理器须独占直连卷设备。
-115 `Interface.c:DriverEntry` 注册文件系统通知，`DiskSource.c` 记住控制设备。`NativeVolume.c` 枚举同驱动的卷，`ReplayVolume` 用 `IoRosOpenMountedFatRoot` 受保护地只读打开根，核对存储设备、卷设备和当前卷参数块（VPB）。
-`VolumeDetach.c` 经 `IoRosAttachNativeFatVolume` 建立直连，根流上的 FsRtl 上下文通知撤销；`DiskLifecycle.c` 发布卷、向过滤器提供实例。入口和允许自动附加的 Start 扫描已挂卷，不保证持续发现或截住触发挂载的首个 CREATE。
+Native FAT 默认 **OFF**：可管理被动过滤器，不发布原生卷。ON 限单帧、本地固定非热插拔分区、已挂载 FastFAT，管理器独占直连卷设备。
 
-原版样例的 [操作和上下文表][tables] 有四行 `SKIP_PAGING_IO`：CREATE、SET 有 pre/post，CLEANUP、CLOSE 仅 pre；四种定长上下文共用 `CtxContextCleanup`，无 VOLUME 和名称提供者。
-[DriverEntry](https://github.com/microsoft/Windows-driver-samples/blob/bc620750290b6bd463a8168ade5e54255ab9cac7/filesys/miniFilter/ctx/CtxInit.c#L273-L291) 先注册再 `FltStartFiltering`，启动失败则注销。三份源码的注册检查均见 `Filter.c:61–169,313–415`：
+115 `Interface.c:DriverEntry` 登记文件系统通知，`DiskSource.c` 记控制设备。`NativeVolume.c` 枚举同驱动卷，`ReplayVolume` 经 `IoRosOpenMountedFatRoot` 受保护地只读打开根，核存储设备、卷设备和当前卷参数块（VPB）。`VolumeDetach.c` 经 `IoRosAttachNativeFatVolume` 直连，根流上的 FsRtl 上下文通知撤销；`DiskLifecycle.c` 发布卷、提供实例。入口和允许自动附加的 Start 扫描已挂卷，不保证持续发现或截住触发挂载的首个 CREATE。
 
-* `FltpCaptureRegistration` 要求 `FLT_REGISTRATION` 2.00、2.02、2.03 的尺寸在 i386 恰为 48/56/60 B，AMD64 为 88/104/112 B。Flags 限 0/1；扩展版三项名称回调及新增尾槽须空，OFF 时扩展版上下文表也须空。
-* 操作表为 NULL 或首项 END 才归为空表；首项为 CREATE 即 `STATUS_NOT_SUPPORTED`，仅 post 也一样。拒绝发生在 `FltpHoldOperations` 复制非分页表、查重主码和缓存 SET 行之前。
-* 开发版 `DiskLifecycle.c:ActiveFixedLifecycle` 只放宽内部 Start/Attach 资格：须有默认实例、磁盘源、无名称回调；操作限上述四主码的非空子集，标志限低四位；上下文限样例四类的非空子集，每项 1–65535 B。它不能让注册走到复制表这一步。
+Ctx 的[操作和上下文表][tables]有四行 `SKIP_PAGING_IO`：CREATE、SET 有 pre/post，CLEANUP、CLOSE 仅 pre。四种定长上下文共用 `CtxContextCleanup`，无 VOLUME 或名称提供者。[DriverEntry](https://github.com/microsoft/Windows-driver-samples/blob/bc620750290b6bd463a8168ade5e54255ab9cac7/filesys/miniFilter/ctx/CtxInit.c#L273-L291) 先注册再 `FltStartFiltering`，启动失败则注销。查 `Filter.c:61–169,313–415`：
 
-**原版 Ctx 的调用 ABI**：微软源码固定在 `bc620750290b6bd463a8168ade5e54255ab9cac7`。已核 WDK AMD64 Release 的四个 COFF 对象，共 39 处 `Flt*` 调用，外部导入涉及 15 个 FltMgr 符号和 10 个内核符号。`FLT_REGISTRATION` 为 `0x0203` / 112 B，上下文掩码 `0x1E`，INSTANCE、FILE、STREAM、STREAMHANDLE 分别为 32、16、40、24 B。这批对象不能证明原版 `Ctx.sys` 能链接、装载。
+* `FltpCaptureRegistration` 要求 `FLT_REGISTRATION` 2.00/2.02/2.03 在 i386 恰为 48/56/60 B、AMD64 为 88/104/112 B。Flags 限 0/1；扩展版三项名称回调和新增尾槽须空，OFF 时扩展版上下文表也须空。
+* **`:139–141` 拒绝活动表**：仅 NULL 或首项 END 归空。首项 CREATE 即 `STATUS_NOT_SUPPORTED`，仅 post 也一样。此时 `FltpHoldOperations` 尚未复制非分页表、查重主码或缓存 SET 行。
+* 开发版 `DiskLifecycle.c:ActiveFixedLifecycle` 只放宽内部 Start/Attach 资格。须有默认实例、磁盘源，无名称回调；操作限上述四主码的非空子集，标志限低四位；上下文限样例四类的非空子集，每项 1–65535 B。注册仍先被拒。
 
-**Start 成功可有零个实例**，还要查卷发布和 Setup 结果。`Filter.c:GetFilterAltitude` 先读 `Parameters\Instances`，键不存在才试 `Instances`。[样例 INF](https://github.com/microsoft/Windows-driver-samples/blob/bc620750290b6bd463a8168ade5e54255ab9cac7/filesys/miniFilter/ctx/ctx.inf#L53-L132) 设默认实例 Ctx，高度 370070，Flags=0（`0x1` 禁自动、`0x2` 禁手动）。
-[CtxInstanceSetup](https://github.com/microsoft/Windows-driver-samples/blob/bc620750290b6bd463a8168ade5e54255ab9cac7/filesys/miniFilter/ctx/CtxInit.c#L754-L885) 申请非分页 INSTANCE，两次调 `FltGetVolumeName`：先取 `STATUS_BUFFER_TOO_SMALL` 和设备名的字节数，再按计数字符串取名（115 `Volume.c:821–865`；Dev50、Dev53 从 `Volume.c:1377` 起）。KEEP 安装后仍释放分配引用，槽另持一份。
+**样例 ABI**：微软源码固定在 `bc620750290b6bd463a8168ade5e54255ab9cac7`。WDK AMD64 Release 四个 COFF 对象有 39 处 `Flt*` 调用，涉及 15 个 FltMgr 和 10 个内核导入名。注册为 `0x0203` / 112 B，上下文掩码 `0x1E`，INSTANCE、FILE、STREAM、STREAMHANDLE 分别 32、16、40、24 B。对象记录不能证明 `Ctx.sys` 能链接、装载。
+
+**Start 成功可有零个实例**。还要核卷发布和 Setup。`Filter.c:GetFilterAltitude` 先读 `Parameters\Instances`，键不存在才试 `Instances`。[样例 INF](https://github.com/microsoft/Windows-driver-samples/blob/bc620750290b6bd463a8168ade5e54255ab9cac7/filesys/miniFilter/ctx/ctx.inf#L53-L132) 设默认实例 Ctx，高度 370070，Flags=0（`0x1` 禁自动、`0x2` 禁手动）。
+
+[CtxInstanceSetup](https://github.com/microsoft/Windows-driver-samples/blob/bc620750290b6bd463a8168ade5e54255ab9cac7/filesys/miniFilter/ctx/CtxInit.c#L754-L885) 申请非分页 INSTANCE。`CtxInit.c:775,811` 两次调 `FltGetVolumeName`（`@17`，Windows `#152`）：先传 NULL 得 `STATUS_BUFFER_TOO_SMALL` 和设备名的字节数，再按此长度取名。KEEP 安装成功后槽另持一份，分配引用仍要释放。
+
+**只余 1 B 时怎样处理**：115 `Volume.c:821–865` 与 Dev64 `:1377`、Dev68 `:1517–1566` 均按 `DeviceName.Length` 计长，不含 NUL，成功也写非空的 `BufferSizeNeeded`。115 直接调 `RtlCopyUnicodeString`，本树 `sdk/lib/rtl/unicode.c:2291–2294` 只要有余量就写一个 WCHAR。开发版先把临时目标容量向下取偶，余 0 或 1 B 均不补零，避免越界。
 
 ## 打开：原线程如何取回一个完成中的 IRP
 
-`iomgr/file.c:IopParseDevice` 构造 CREATE 请求包（IRP），解析栈仍保有 FO、安全上下文和打开所需的引用。`Interface.c:FltpCreate` 在磁盘帧调用 `CreateOwner.c:FltpDispatchOwnedCreate`。
-`CreateInput` 只收原线程、UserMode、PASSIVE、特殊 APC 可用、无顶层 IRP 的普通同步非警醒非目录打开，限 OPEN/CREATE/OPEN_IF，无 EA、相对 FO 或已有句柄。单看一个相似 IRP 不能确立来源。
-`DiskLifecycle.c:FltpSnapshotCreate` 在同一段列表共享锁内按高度从高到低计数、填充。115 的 `CreateOperation` 只看首行且要求零标志；开发版查到 CREATE 或 END，非分页普通打开可选 `SKIP_PAGING_IO`，`SKIP_NON_DASD_IO`（`0x4`）跳过。无人订阅时返回 `STATUS_NOT_FOUND`，原包透传。
+`iomgr/file.c:IopParseDevice` 构造 CREATE 请求包（IRP），解析栈保有文件对象（FO）、安全上下文和打开引用。`Interface.c:FltpCreate` 在磁盘帧调 `CreateOwner.c:FltpDispatchOwnedCreate`。`CreateInput` 只收原线程、UserMode、PASSIVE、特殊 APC 可用、无顶层 IRP 的普通同步非警醒非目录打开，限 OPEN/CREATE/OPEN_IF，无 EA、相对 FO 或已有句柄。IRP 外形不足以认定来源。
 
-**有订阅才会执行以下步骤**（Dev50 `CreateOwner.c:639–889,1258–1390`）：
+`DiskLifecycle.c:FltpSnapshotCreate` 持列表共享锁，按高度从高到低计数、填充。115 `CreateOperation` 只看首行且要求零标志；开发版查到 CREATE 或 END，普通非分页打开可选 `SKIP_PAGING_IO`，遇 `SKIP_NON_DASD_IO`（`0x4`）跳过。无订阅返 `STATUS_NOT_FOUND`，原包透传。
 
-1. 快照持帧的 `DiskCreateOwners` 和各实例的 `CreateOwners`，覆盖等待和回卷。每次普通回调另取 `CreateCalls`，调用一返回就还，使退役通知有机会归还挂起请求。列表锁不跨回调、下发或等待。
-2. `Descend` 为每层准备独立的回调数据（CBD）、I/O 参数块（IOPB）和入层副本。pre 标记 Dirty 后，合法的创建方式、属性、共享模式和分配大小修改传给下层；拒绝换 FO、实例、安全上下文或改低 24 位选项。每层 post 重见自己的入层值。
-3. NO_CALLBACK 不登记 post；WITH_CALLBACK、直接 SYNCHRONIZE 保存本层 `CompletionContext`，仅 post 行用 NULL。pre COMPLETE 停止下传，只允许本地失败，逆序调用先前已登记的 post，不能凭空造出成功打开。
-4. pre PENDING / post MORE_PROCESSING_REQUIRED 把 CBD 交给客户。`FltCompletePendedPreOperation` / `FltCompletePendedPostOperation` 只接受活窗口内首个匹配回复；早到可先存，迟到由原线程在锁外等。发送前可检查取消，客户未归还时不能抢回 CBD。
-5. `SendCreate` 只发一次。`CaptureLower` 置事件并返 `STATUS_MORE_PROCESSING_REQUIRED`，暂时截住内核完成。即使下层同步返回或发送后发生取消，原线程也须等到下层完成事件再读 `Irp->IoStatus`。
-6. `RunPosts` 从低到高交付。开发版允许在 `NT_SUCCESS` 判定不变时直接修改 I/O 状态块（IOSB），不要求 Dirty；禁止写入 PENDING 或跨越 `STATUS_REPARSE`、`STATUS_REPARSE_OBJECT`。准入已撤时等 TeardownStart 返回，给 draining 副本清理，忽略其结果且不许挂起。
-7. 原线程写回最终 IOSB，调用一次 `IoCompleteRequest` 恢复完成，归还快照；顶层没有报 pending。解析器随后仍可失败，post 看到下层成功并不保证调用者拿到句柄。
+**以下须先有订阅**（Dev64 `CreateOwner.c:777–944,1549–1677`；Dev68 `:881,970,1817,1893`）。各层共用回调数据（CBD），切换 I/O 参数块（IOPB）。
+
+1. 快照持帧的 `DiskCreateOwners`、各实例的 `CreateOwners`，覆盖等待和回卷。普通回调另取 `CreateCalls`，退出即还，让退役通知有机会归还挂起请求。列表锁不跨回调、下发或等待。
+2. `Descend` 在第 0 槽初始化一次 CBD、工作 IOPB 和回复锁，首层跳过也沿用。每层浅拷贝入参。pre 标 Dirty 才提交创建方式、属性、共享和分配大小的合法修改；拒换 FO、实例、安全上下文或改低 24 位选项。决定后清 Dirty。
+3. NO_CALLBACK 放行；WITH_CALLBACK、直接 SYNCHRONIZE 登记 post 和 `CompletionContext`，仅 post 行用 NULL。pre COMPLETE 只能给本地失败。截停或拒绝改参后仍逆序交付已登记的 post。
+4. pre PENDING 或 post MORE_PROCESSING_REQUIRED 时，`FltCompletePendedPreOperation` 或 `FltCompletePendedPostOperation` 只收本轮首个匹配回复。早答暂存；回调退出并还 `CreateCalls` 后原线程在同锁下确认，迟答在锁外等。同址跨轮迟答无法辨认，交还后须停用 CBD。
+5. `SendCreate` 只发一次。`CaptureLower` 置事件、返 `STATUS_MORE_PROCESSING_REQUIRED`，截住内核完成。即使内联返回或发后取消，原线程也等下层完成事件再读 `Irp->IoStatus`。
+6. `RunPosts` 只导入一次终态。普通 post 见本层入参的可写副本和当前 I/O 状态块（IOSB）。改 IOSB 无需 Dirty；仅 `NT_SUCCESS` 分类不变、未写 PENDING 且前后均非 `STATUS_REPARSE`、`STATUS_REPARSE_OBJECT` 才接纳，否则整块回滚。post 间保留 Dirty。
+7. 原线程写回最终 IOSB，调一次 `IoCompleteRequest` 恢复完成，归还快照。顶层未报 pending。解析器仍可失败，post 见成功不保证客户拿到句柄。
+
+**退役时的 post**：已有本地终态或下层完成，且该层失去普通准入，才持 `CreateOwners` 等 `CreateStartDone`，由 `DrainCompletionNode` 清理一次。Dev58 起给独立副本：CBD `Flags=0xC0000`，`STATUS_FLT_POST_OPERATION_CLEANUP / 0`，`Thread=NULL`，无原 IRP 或 `Query` 绑定，IOPB 内指针仍属借用。保留完成上下文，第四参为 `1`，忽略修改和返回值，不能挂起。Ctx 虽忽略第四参，`operations.c:113` 仍因状态跳过查名。已进普通 post 不再补发，未实现下层完成前主动排空。
 
 ### 为何 post-CREATE 能先于句柄查名
 
-[CtxPreCreate](https://github.com/microsoft/Windows-driver-samples/blob/bc620750290b6bd463a8168ade5e54255ab9cac7/filesys/miniFilter/ctx/operations.c#L39-L143) 返回 WITH_CALLBACK，post 见 `NT_SUCCESS` 才以 `NORMALIZED | QUERY_DEFAULT` 查名。此时 `FO_HANDLE_CREATED` 尚未置位，普通带柄查询不适用。
-开发版 `CreateOwner.c:RecordLowerOpen` 只记录实际下发、完成为 `STATUS_SUCCESS` 且全宽 `Information` 为 `FILE_OPENED` 或 `FILE_CREATED` 的打开。客户改写成功不能补造这一记录。
-`ValidPostCreateOpen` 等只允许当前线程最内层、尚在调用且未回交的普通 post 借用这次打开。核原进程、实例、IRP、IOPB、两份 IOSB、FO、文件和打开控制块（FCB/CCB）、挂载和取消；查名还须原 CBD。内层请求遮住外层，查名中不得重借，已观察到结果失配后改回也无效。
-同一借用期允许无柄 FILE、STREAM、STREAMHANDLE 的 Get/Set，不开放按目标 Delete。`FltpGetPostCreateHandleList` 还需新内核导出 `FsRtlRosGetFatHandleListForCreate`；Unsafe 查名没有这份借用。
+[CtxPreCreate](https://github.com/microsoft/Windows-driver-samples/blob/bc620750290b6bd463a8168ade5e54255ab9cac7/filesys/miniFilter/ctx/operations.c#L39-L143) 返回 WITH_CALLBACK，post 见 `NT_SUCCESS` 才用 `NORMALIZED | QUERY_DEFAULT` 查名。此时未置 `FO_HANDLE_CREATED`，不能走带柄查询。
 
-115 `Misc.c` 中 `FltGetFileNameInformation`、Unsafe、目的名获取均返 `STATUS_NOT_IMPLEMENTED`，Release 为空；`FltParseFileNameInformation`（`@194`）只能拆已有记录。开发版仍无目的名查询，普通及 Unsafe 的受理范围见 Dev50 `Misc.c:238–327`：
+* `CreateOwner.c:RecordLowerOpen` 只认真实下发的打开：`STATUS_SUCCESS` 且全宽 `Information` 为 `FILE_OPENED` 或 `FILE_CREATED`。客户不能补造。
+* `ValidPostCreateOpen` 等只准原线程最内层未回交的普通 post 借用。核原进程、实例、IRP、IOPB、双 IOSB、FO、文件和打开控制块（FCB/CCB）、挂载及取消。查名还须原 CBD。内层遮住外层，查名中不得重借。
+* 同一 post 暂改 `Information` 只影响当次借用，改回且其余条件满足即可再借。若 `RunPosts` 在下一普通 post 开始前发现已接纳的 `Final` 偏离原结果，就清除 `OpenedForNames`，此后改回也无效（`:1855–1857,1875–1887`）。
+* 借用期可无柄 Get/Set FILE、STREAM、STREAMHANDLE，不开放按目标 Delete。`FltpGetPostCreateHandleList` 还需内核新导出 `FsRtlRosGetFatHandleListForCreate`。Unsafe 查名无此借用。
 
-* 仅 NORMALIZED，配 DEFAULT/CACHE_ONLY/FILESYSTEM_ONLY/ALWAYS_ALLOW_CACHE_LOOKUP（合值 `0x101/0x201/0x301/0x401`），可加 DO_NOT_CACHE。没有缓存，合格的仅查缓存请求返回 `STATUS_FLT_NAME_CACHE_MISS`。拒绝 CLEANUP、CLOSE 和 draining 的 CBD。
-* Dev50 `InstanceContext.c:1558–1797` 对稳定的带柄打开走 `IoQueryFileInformation` 全栈；无柄 post 在原线程另建 IRP，复验原下层、排除会被跳过的下层 QUERY 回调和名称提供者后直发 FastFAT。两路都只查类 48，不回退到类 9，也不能改调只收定长类的 `@218`。
-* 115 的 FastFAT（`fileinfo.c:581–591,1579–1659`）将类 48 放在 Vista 条件内。类 9（`FileNameInformation`）向 `FatQueryNameInfo` 传 `FALSE`；若有长名且 CCB 记录以短名打开，可将末段换成短名，不能把结果原样当作规范名。
-* 开发版为原生 SP1 补类 48 入口，调用 `FatQueryNameInfo(..., TRUE, ...)`。先给 512 B，头 4 B 报卷内名总字节数 N。仅 `STATUS_BUFFER_OVERFLOW` 且恰填满、N 为偶数且大于 508、前缀和总长合法，才按 `4+N` 重试一次；再溢出返 `STATUS_RETRY`。
-* 成功须实收 `4+N` 和合法绝对卷内名；拼接卷设备名，复验绑定后交付独立的分页名称对象。总长至多 65534 B，不能假定尾零。成功取得或用 `FltReferenceFileNameInformation`（开发版 `@221`）增引一次，各配一次 `FltReleaseFileNameInformation`。
+**共享 CBD 后的误拒**：115 至 Dev56 普通 CREATE 为 `0x1 → 0x80001`。Dev57 据 Windows 宿主 `ED4B–ED57/68BF` 和客体 FAT16 记录补 `SYSTEM_BUFFER`，无 EA 也为 `0x9 → 0x80009`，IRP 标志仍为 `0x884`。Dev63 共享 CBD 后，下层 post 留 Dirty 可使上层见 `0x80080009`，精确比较误拒无柄查名（`STATUS_FLT_INVALID_NAME_REQUEST`）和三类上下文借用。Dev64 仅在 `ValidPostCreateOpen` 比较时屏蔽 bit 31，客户仍见 Dirty，其余检查保留。
 
-**构名缓冲与查名结果分开管理**。Dev53 `NameControl.patch` 在 ON/OFF 增加 `FltCheckAndGrowNameControl`，只给管理器登记且独占使用的活对象扩容。`NewSize` 是总字节数，另留 2 B；内嵌 254 B 时请求 252 不动，254 则扩为 `max(0x400, NewSize+0x202)` 即 1024 B。
-只复制 `Length` 字节，失败保留原缓冲，公开容量封顶 `0xfffe`，请求 `0xffff` 返 `STATUS_NAME_TOO_LONG`。外部结构容量够可原样成功，需扩容则返 `STATUS_INVALID_PARAMETER`。`FltpInitNameControl`/`FltpCleanupNameControl` 暂无生产调用，尚未给 `GenerateFileName` 提供缓冲。
+### 规范名和缓冲区
+
+115 `Misc.c` 的 `FltGetFileNameInformation`、Unsafe、目的名查询均返 `STATUS_NOT_IMPLEMENTED`，Release 为空；`FltParseFileNameInformation`（`@194`）只能拆已有记录。开发版仍无目的名查询，普通及 Unsafe 入口见 Dev64 `Misc.c:238–354`：
+
+* 仅 NORMALIZED 配 DEFAULT/CACHE_ONLY/FILESYSTEM_ONLY/ALWAYS_ALLOW_CACHE_LOOKUP（`0x101/0x201/0x301/0x401`），可加 DO_NOT_CACHE。无缓存，合格的仅查缓存请求返 `STATUS_FLT_NAME_CACHE_MISS`。拒绝 CLEANUP、CLOSE 和 draining 的 CBD。
+* 稳定带柄打开经 `IoQueryFileInformation` 走全栈；无柄 post 由原线程另建 IRP，复核下层，排除会跳过的 QUERY 回调和名称提供者后直发 FastFAT。只查类 48，不回退类 9，也不能用 `@218`。
+* 115 FastFAT `fileinfo.c:581–591,1579–1659` 把类 48 放在 Vista 条件内。类 9（`FileNameInformation`）向 `FatQueryNameInfo` 传 `FALSE`，有长名且 CCB 记短名打开时可把末段换成短名，不能直接当规范名。
+* 开发版为原生 SP1 补类 48，调 `FatQueryNameInfo(..., TRUE, ...)`。先给 512 B，头 4 B 报卷内名总字节数 N。仅 `STATUS_BUFFER_OVERFLOW` 且恰填满、N 为偶数且大于 508、前缀与总长合法才按 `4+N` 重试一次；再溢出返 `STATUS_RETRY`。
+* 成功须实收 `4+N` 和合法绝对卷内名；拼卷设备名，复验绑定后交付独立分页对象。总长至多 65534 B，不保证尾零。取得或 `FltReferenceFileNameInformation`（开发版 `@221`）增引一次，各配一次 `FltReleaseFileNameInformation`。
+
+**构名缓冲**：Dev53 起 ON/OFF 均有 `FltCheckAndGrowNameControl`，仅给管理器登记、独占使用的活对象扩容。`NewSize` 是总字节数，另留 2 B；内嵌 254 B 时请求 252 不动，254 则扩为 `max(0x400, NewSize+0x202)` 即 1024 B。只复制 `Length` 字节；失败保留原缓冲，公开容量封顶 `0xfffe`，请求 `0xffff` 返 `STATUS_NAME_TOO_LONG`。外部结构容量够可原样成功，需扩容返 `STATUS_INVALID_PARAMETER`。`FltpInitNameControl`/`FltpCleanupNameControl` 暂无生产调用，尚未给 `GenerateFileName` 提供缓冲。
 
 ## 查到名字后，谁拥有哪一份状态
 
-[CtxPostCreate](https://github.com/microsoft/Windows-driver-samples/blob/bc620750290b6bd463a8168ade5e54255ab9cac7/filesys/miniFilter/ctx/operations.c#L175-L401) 先查找或创建 STREAM，在资源锁内增加 CreateCount、更新名称；再替换本 FO 的 STREAMHANDLE 并写名；最后用 `Name.Length - Stream.Length` 查找或创建 FILE。这里没有实际调用 Parse。退出时释放名称，对取得的上下文逐一调用 `FltReleaseContext`；辅助操作失败不改原 I/O 结果。
+[CtxPostCreate](https://github.com/microsoft/Windows-driver-samples/blob/bc620750290b6bd463a8168ade5e54255ab9cac7/filesys/miniFilter/ctx/operations.c#L175-L401) 先查找或创建 STREAM，在资源锁内增加 CreateCount、更新名称；再替换本 FO 的 STREAMHANDLE 并写名；最后以 `Name.Length - Stream.Length` 查找或创建 FILE。这里未调 Parse。退出时释放名称，逐一 `FltReleaseContext`；辅助操作失败不改原 I/O 结果。
 
 | 上下文 | 查找键和存储位置（`InstanceContext.c`） | 自动解除关联的边界 |
 | --- | --- | --- |
@@ -79,137 +80,189 @@ Native FAT 默认 **OFF**：可以管理被动过滤器，不发布原生卷。O
 | FILE | 115 无存储；开发版在单流 FastFAT 同一张表用 `&Instance->DiskStreamLinks` 作不同 OwnerId | 随流或实例清退；不随单次关闭消失 |
 | STREAMHANDLE | 实例 + FO，内核私有 FO 上下文容器（FOCX）内的表 | 本 FO 的 CLOSE 或实例清退；复制句柄仍是同一 FO |
 
-FILE 是模拟槽。`FltSupportsFileContexts` 查 V1 及以上的原生指针；开发版 `FltSupportsFileContextsEx` 有合格实例才可能回退到 V0 模拟。返回真仍需注册、匹配打开和空闲资源。开发版 FILE 的 Get/Set/Delete 分别为 `@111/240/220`，SupportsEx 为 `@258`（`0x600+`）。
+**支持查询不分配槽**。`FltSupportsStreamContexts`（`@158`）和 `FltSupportsStreamHandleContexts`（`@162`）同查流头 `Flags2 & 0x02`（`InstanceContext.c:825,2809`；Windows `#259/#260`）。FastFAT 对分页文件清此位（`strucsup.c:1513`）。能存取还须注册、匹配打开和资源。
 
-* `FltAllocateContext`（`@96`）给客户一份引用。非分页头记引用、归属和清理函数，分页载荷另配。开发版 ON 对大于 65535 B 的请求先报 `STATUS_INVALID_BUFFER_SIZE`、保留有效输出槽原值，普通非分页池的定长载荷显式清零；不可推及 Ctx 的三个分页类型。
-* [FILE][filekeep]、[STREAM][streamkeep] 的 Get 命中即增引，只在 `STATUS_NOT_FOUND` 且允许创建时分配。KEEP 成功多一份槽引用；竞争输家得 `STATUS_FLT_CONTEXT_ALREADY_DEFINED`，请求旧值才增引，样例释放新值、接用旧值。[柄槽 REPLACE][replace] 转交旧槽引用，客户用完释放；不接收则由管理器在锁外释放。
-* 115 的 `Used` 阻止重装。开发版仍链接的对象优先报 `STATUS_FLT_CONTEXT_ALREADY_LINKED`；对未设置对象调 `FltDeleteContext` 不耗掉它。完全解绑且客户仍持引用时，可重装到同一过滤器的合格槽。摘槽不消费客户手中的引用。
-* 旧链接只归还自己持有的引用，延迟工作项不得清除新归属。FsRtl 回收或高 IRQL 末次归还可经 `CriticalWorkQueue`；分页对象的客户须在 ≤ APC_LEVEL 释放。末引用才触发一次 [Ctx 清理][cleanup]，释放名称、资源，再释放存储和过滤器保护。
+`FltSupportsFileContexts` 查 V1 以上的原生指针（含 V1）；开发版 `FltSupportsFileContextsEx`（`@258`，`0x600+`）有合格实例才可能回退到 V0 模拟。开发版 FILE 的 Get/Set/Delete 分别为 `@111/240/220`。
+
+* `FltAllocateContext`（`@96`）给客户一份引用。非分页头记引用、归属和清理函数，分页载荷另配。开发版 ON 对大于 65535 B 的请求先报 `STATUS_INVALID_BUFFER_SIZE`、保留有效输出槽原值；普通非分页池定长载荷显式清零，不能推及 Ctx 三个分页类型。
+* [FILE][filekeep]、[STREAM][streamkeep] 的 Get 命中即增引，仅 `STATUS_NOT_FOUND` 且允许创建才分配。KEEP 成功多一份槽引用；竞争输家得 `STATUS_FLT_CONTEXT_ALREADY_DEFINED`，请求旧值才增引，样例释放新值、接用旧值。[柄槽 REPLACE][replace] 转交旧槽引用，不接收则由管理器锁外释放。
+* 115 的 `Used` 阻止重装。开发版仍链接时优先报 `STATUS_FLT_CONTEXT_ALREADY_LINKED`；`FltDeleteContext` 不消耗未设置对象。完全解绑且仍持引用时可重装到同一过滤器的合格槽。摘槽不消费客户引用。
+* 旧链接只还自己的引用，延迟工作项不得清除新归属。FsRtl 回收或高 IRQL 末次归还可经 `CriticalWorkQueue`；分页对象须在 ≤ APC_LEVEL 释放。末引用触发一次 [Ctx 清理][cleanup]，释放名称、资源，再释放存储和过滤器保护。
 
 复验须检查实际内容。[文件名分配失败分支](https://github.com/microsoft/Windows-driver-samples/blob/bc620750290b6bd463a8168ade5e54255ab9cac7/filesys/miniFilter/ctx/context.c#L270-L279) 仍可返回 `STATUS_SUCCESS`；增加计数或替换柄槽后，后续步骤也可能失败。只看 CREATE 的返回码会漏掉部分更新。
 
 ## 同目录改名：同步 post 的结果从哪里来
 
-[CtxPreSetInfo](https://github.com/microsoft/Windows-driver-samples/blob/bc620750290b6bd463a8168ade5e54255ab9cac7/filesys/miniFilter/ctx/operations.c#L649-L739) 只为 Rename/RenameEx 返回 `FLT_PREOP_SYNCHRONIZE`，要求原线程、IRQL ≤ APC_LEVEL 的 post。[成功的 post][setpost] 先取 INSTANCE，再查当前名，更新已有 STREAM、替换本 FO 的 STREAMHANDLE；FILE 只取不改。
-FastFAT `fileinfo.c:FatSetRenameInfo` 可等待 oplock，并在重建名称时丢弃 FCB 的 `FullFileName`；`FatQueryNameInfo` 必要时重建它。请求中的目标叶名不能代替完成后重新查询的名称，同名成功也不证明发生了改名。
+[CtxPreSetInfo](https://github.com/microsoft/Windows-driver-samples/blob/bc620750290b6bd463a8168ade5e54255ab9cac7/filesys/miniFilter/ctx/operations.c#L649-L739) 只为 Rename/RenameEx 返回 `FLT_PREOP_SYNCHRONIZE`，要求原线程、IRQL ≤ APC_LEVEL 的 post。[成功的 post][setpost] 取 INSTANCE、查当前名、更新已有 STREAM、替换本 FO 的 STREAMHANDLE；FILE 只取不改。
 
-**已有调用路径**：115 `iomgr/iofunc.c:IopTryNativeReadSet` 只在 `NtReadFile` 的普通 IRP 路径及 `NtSetInformationFile` 的 Basic（40 B）、EOF（8 B）路径尝试交接。开发版加 `FileRenameInformation`（类 10），不含 RenameEx。
-开发版 `nativefatreadset.h:RosNativeFatIsRenameLeaf` 核捕获缓冲：单叶 1–255 个 WCHAR，无父目标、根句柄、斜杠、冒号、NUL、`.` 或 `..`，替换标志合法且一致。最终语义仍由 FastFAT 判断。
-I/O 管理器（IOP）持原同步 FO 锁和引用，核原线程、顶槽、VPB 及独占直连关系，推进一层，调用 `FromProducer(Frame, Irp, File, Lower, SourceMajor)`。未选中走普通路径；一旦交接，哪怕失败或 pending 也不重发。
-Dev50 `Interface.c:292–317` 的 `FltpDispatchNativeReadSet` 实际调用 `FltpForwardReadSet(Lower, Irp, NULL)`，跳过当前栈位下传，没有订户或完成例程。普通派发、`Busy` 或栈字段不能证明来自这个五参入口。
+FastFAT `fileinfo.c:FatSetRenameInfo` 可等 oplock，重建名称时丢弃 FCB 的 `FullFileName`；`FatQueryNameInfo` 按需重建。目标叶名不能代替完成后查到的名称，同名成功也不证明发生了改名。
 
-**Dev50 的 SET 例程尚无上层调用者**（`DiskLifecycle.c:1547–2354`、`ReadSetCompletion.c`）：
+**SET 实际仍透传**。115 `iomgr/iofunc.c:IopTryNativeReadSet` 只在 `NtReadFile` 普通 IRP 路径及 `NtSetInformationFile` 的 Basic（40 B）、EOF（8 B）路径尝试交接。开发版加 `FileRenameInformation`（类 10），不含 RenameEx。
 
-1. `FltpBuildSetLayers` 保留原始快照；一份共享 CBD 和工作 IOPB 贯穿各层。pre 的初始标志为 `0x9`，进入 post 时按位或入 `0x80000`。`SetFile` 四指针宽的前缀整体复制，`ParentOfTarget` 与源 FO 分开，`InfoBuffer` 指向原 `SystemBuffer`。各层另存浅拷贝、相关对象和完成上下文。
-2. 上层以 FO A、参数 P 进入，置 Dirty 改成 B/Q；下层 pre/post 见 B/Q，上层 post 仍见 A/P。未标脏、文件为空或实例被改时回退目标 FO，其他浅参数仍可能可见；管理器不替客户引用新目标。`FltpFinishSetPre` 在每层 pre 结束时记录差异并清 Dirty，`FltpFinishSetPost` 不逐层清 Dirty。
-3. 指针不变也能原地换名，故另存原字节 `[0, FIELD_OFFSET(FILE_RENAME_INFORMATION, FileName)+FileNameLength)`，不取尾部填充。每次 pre 决定和发送前比较。发现改动不能照发原包，也没有改参下传路径。
-4. `FltpFinishSetPre` 对 COMPLETE 只回卷先前层。若此时状态为 PENDING、−1 或 `STATUS_REPARSE`，清整份 IOSB 再置 `STATUS_INVALID_PARAMETER`；普通 post 的非法编辑回滚到该层进入前的整份 IOSB，合法结果连同全宽 Information 传给上层。
-5. `CreateOwner.c` 的 `FltpOpenSetReply`、`FltpReturnSetReply`、`FltpJoinSetReply` 区分直接返回与挂起回交；挂起时，首个匹配回复和调用返回都齐了才取回 CBD。只有直接 SYNCHRONIZE 能作同步承诺，WITH_CALLBACK、仅 post 或挂起后回复都不能补作承诺。
-6. 原线程保有 IOP 的 FO 锁，释放管理锁和 `SetCalls`、退出临界区。`FltpSendSetRename` 复验后才经 `FltpSendSynchronousSet` 下发，完成例程截住 IRP。等待被中断可尝试取消，仍须等到 `STATUS_WAIT_0` 才读取 IOSB；内联完成也要等。
-7. `FltpCheckSetRenameResult` 只认真实下层 `STATUS_SUCCESS`，还要核取消、原目标和全宽结果；观察到失配后不得恢复。它与 `FltpPushSetNameScope` 都未接入查名。已发即使失败也要逆序结清 post，由 `FltpResumeSetRename` 恢复完成一次；未发不能自动透传。
+1. `nativefatreadset.h:RosNativeFatIsRenameLeaf` 核捕获缓冲：单叶 1–255 个 WCHAR，无父目标、根句柄、斜杠、冒号、NUL、`.` 或 `..`，替换标志合法且一致。最终由 FastFAT 裁决。
+2. I/O 管理器（IOP）持同步 FO 锁和引用，核原线程、顶槽、VPB 和独占直连，推进一层，调 `FromProducer(Frame, Irp, File, Lower, SourceMajor)`。未选中走普通路径；交接后失败或 pending 也不重发。
+3. `Interface.c:330–352` 的 `FltpDispatchNativeReadSet` 匹配后调 `FltpForwardReadSet(Lower, Irp, NULL)`，跳过当前栈位，无订阅、无完成钩。Dev60 只修订头注释：后三参仅在转发或完成前有效。普通派发、`Busy` 和栈字段不能证明五参来源。
 
-`FltpCommitPendingSet` 标记原包挂起，`FltpSendRetainedSet` 可在完成时继续或保留原包，也都缺执行者。客户交还 CBD 不能决定 IRP 是否已报 pending。承诺同步前须保证原线程能处理 APC 重入、取消、未发收尾和退役竞态；下层或客户不归还会一直等。改名时 FO 正忙，不能套用要求空闲 FO 的带柄查询。
+### 同步承诺前，一次能处理哪一层
+
+Dev66（5EA8）的 `FltpRunFirstSetPre`、`FltpJoinFirstSetPre` 只处理一个改名 pre 的决定和交还（Dev66 `CreateOwner.c:1455,1552`；Dev68 `:1459,1556`）。**常规派发没有调用它们。** 须为同次五参原栈，`FltpBuildSetLayers` 成功、`Rename.Top` 有效、未发包且未承诺同步。调用方要预留独立非分页记录、专用 System 线程及独立回交者，保住原包、打开、FO 锁、缓冲和替换目标，排除 APC 重入与并发收尾。
+
+1. 原线程在 PASSIVE 逐层尝试。`FltpEnterSetCall` 拒绝仅推进 `Call.Next`，尾层全跳过时 `NextPre` 可小于层数。仅 post 行由 Prepare 登记 NULL 上下文。调 pre 前开回复窗口，压空作用域遮住外层 CREATE、SET post 和结束 pre，不授予查名或 STREAM 借用。出栈成功才还 `SetCalls`。
+2. `FltpFinishSetPre` 接纳直接决定。仅直接 SYNCHRONIZE（`5`）且登记 post 才承诺原线程同步回卷。WITH 要普通 post；COMPLETE 只回卷先前层。仅 `STATUS_SUCCESS`、Ready 或 Skipped 且 `Next < Count` 才可继续。
+3. PENDING 的早答只暂存。还 `SetCalls` 后登记挂起，撤销同步发送资格、清 `Top`，一次 `FltpCommitPendingSet` 标挂并移交原包和 Lower。`Publish` 须一次成功、无等待且不内联续办；原方随即返 `STATUS_PENDING`，不再碰记录或包。指定线程独占接收，等到 `STATUS_WAIT_0` 并在同锁下闭窗才用首答。交还不能补作同步承诺，事件也不证明回交者已退栈。
+
+**Join 只结束本层**。挂起后答 WITH/NULL 仍须普通 post。旧 `FltpOpenSetReply`、`FltpReturnSetReply`、`FltpJoinSetReply` 和名称作用域入口仍要求原线程及已有同步承诺。尚缺发布、后继分派、拒绝收尾、取消仲裁及排空保证。若回交也靠等答线程，或 TeardownStart 早于挂起登记且无人另答，等待可能无法结束。
+
+### 改参、下发和查名的限制
+
+* `FltpBuildSetLayers` 留原快照。共享 CBD 初值 `0x9`，进入 post 时加 `0x80000`。整体复制 `SetFile` 四指针宽前缀；`ParentOfTarget` 与源 FO 分开，`InfoBuffer` 指原 `SystemBuffer`。每层另存浅入参、关联对象和完成上下文。上层 A/P 标脏改 B/Q，下层可见 B/Q，上层 post 仍见 A/P。未标脏、FO 为空或实例被改则恢复目标 FO，其他浅参数仍可能改变。管理器不代引新目标。
+* 另存 `[0, FIELD_OFFSET(FILE_RENAME_INFORMATION, FileName)+FileNameLength)`，逐次决定和发送前比对。pre 记差异后清 Dirty，post 间保留。5EA8 见 Dirty、IOPB 或有效字节变化即停，既有承诺、post 和 COMPLETE 结果仍须处理。挂起须事先保证参数不变：若换等长缓冲或原地 A→B 后挂起，标挂时原线程已无读权，Join 才能发现，改回还可能漏检。
+* COMPLETE 状态为 PENDING、−1 或 `STATUS_REPARSE` 时清整份 IOSB 再置 `STATUS_INVALID_PARAMETER`。普通 post 非法编辑回滚整块，合法结果连同全宽 `Information` 上传。
+* 同步发送须原线程保留 IOP 的 FO 锁，先还 `SetCalls`、放管理锁、退出临界区。`FltpSendSetRename` 复验后经 `FltpSendSynchronousSet` 下发，完成例程截住 IRP。中断可尝试取消，内联完成也等到 `STATUS_WAIT_0` 才读 IOSB。已发失败也逆序结清 post，再由 `FltpResumeSetRename` 恢复一次；未发不能自动透传。`FltpSendRetainedSet` 另可保留原包。
+* Dev56 起 `Misc.c` 可转 `FltpTryPostRenameName`。`FltpCheckSetRenameResult` 要求真实下层 `STATUS_SUCCESS`，复核取消、原目标和全宽结果；发现失配即置 `Revoked`，改回无效。改名时 FO 忙，原线程须另发类 48 以免重锁；普通 post 的 `SetCalls` 又禁跨下发或等待，不能临时归还再取。此冲突未解。
 
 ## 清理和关闭：句柄、文件对象和流何时结束
 
 [CtxPreCleanup 和 CtxPreClose](https://github.com/microsoft/Windows-driver-samples/blob/bc620750290b6bd463a8168ade5e54255ab9cac7/filesys/miniFilter/ctx/operations.c#L405-L645) 只取已有 STREAM，分别在锁内增加 CleanupCount、CloseCount，释放引用并返回 NO_CALLBACK。末柄、末次 FO 解引用和拆流可能相隔很久。
 
-1. **末柄**：`IopCloseFile` 发送 CLEANUP。开发版从 `ObpCloseHandleTableEntry` 取得 `ExDestroyHandle` 的实际结果，文件关闭方法还须核递减前进程及系统句柄数均为 1。建柄回滚、删除时补送 CLEANUP、单独的 `FO_HANDLE_CREATED` 均不能证明正常末柄。
-2. **末指针**：`IopDeleteFile` 扣 VPB 引用后发送 CLOSE。115 在下层完成后才由 `FsRtlPTeardownPerFileObjectContexts` 清 FO 表。Dev53 令合格的柄槽提前失效，FO 对容器的引用仍留到完成后。
-3. **拆流**：115 FastFAT `close.c:228–271,1131` 可延迟关闭；到 `FatDeleteFcb` 才由 `strucsup.c:2055` 调 `FsRtlTeardownPerStreamContexts`。未被显式删除或实例清退的 STREAM、开发版模拟 FILE 此时才脱链，载荷还要等最后一份引用。
+1. **末柄**：`IopCloseFile` 发 CLEANUP。开发版从 `ObpCloseHandleTableEntry` 取 `ExDestroyHandle` 实际结果，核递减前进程、系统句柄数均为 1。建柄回滚、删除时补送或单见 `FO_HANDLE_CREATED` 均不足。合格末柄持原 FO 锁交接，无需柄槽；仅 `IopLockFileObject` 精确返回 `STATUS_SUCCESS` 才配对解锁。
+2. **末指针**：`IopDeleteFile` 扣 VPB 引用后发 CLOSE。115 由 `FsRtlPTeardownPerFileObjectContexts` 在下层完成后清 FO 表。开发版可提前摘槽，FO 对容器的引用仍留到完成后。
+3. **拆流**：115 FastFAT `close.c:228–271,1131` 可延迟关闭；到 `FatDeleteFcb` 才由 `strucsup.c:2055` 调 `FsRtlTeardownPerStreamContexts`。剩余 STREAM 和开发版模拟 FILE 此时脱链，载荷等末引用释放。
 
-Dev50 `fsrtl/filtrctx.c` 在无柄 post 首次成功发布 FOCX 时记 OPENED/CREATED（1/2）。`IopParseDevice` 核原解析成功且未重解析后记 Parsed（4），`IopCreateFile` 三次输出写完记 OutputsWritten（8），真实末柄记 LastEntry（16）。后两者可乱序；晚建表不能补记，写完也不证明用户读到句柄。
-Dev53 `IopClose.patch` 在删除期保护原设备。扣 VPB 引用前核零指针计数、事实恰为 `0x1D/0x1E`、表非空、已 CLEANUP 和当前挂载，扣后复核直连和栈深。仅合格的原 CLOSE 通过五参入口下发，不重引 FO，不读已可能复用的 HandleCount，不改投新卷。
-Dev50 已有的 `FltpUnlinkStreamHandleContextsForClose` 至此有了内核调用点。它在下发前摘本 FO 各实例的槽，表锁内摘下并自链确定唯一归还者，锁外排 `ReturnWork`；并发 Delete/detach 的输家只撤跟踪。此处不查名或借 FCB。公开注册仍不能产生所需的 post-CREATE 槽。
+**怎样证明是原 CLOSE**：`fsrtl/filtrctx.c` 在无柄 post 首次发布 FOCX 时记 OPENED/CREATED（1/2）。`IopParseDevice` 核成功且未重解析后记 Parsed（4），`IopCreateFile` 三次输出写完记 OutputsWritten（8），真实末柄记 LastEntry（16）。后两者可乱序；晚建表不能补记，写完不证明用户读到句柄。
 
-Dev53 `EndSnapshot.patch` 的 `FltpSnapshotCleanupClose` 只供原线程在下发前选择仅含 pre 的行，命中带 post 的行则拒绝整批。空订阅、早期绑定失败、填充时退役分别返 `STATUS_NOT_FOUND`、`STATUS_VOLUME_DISMOUNTED`、`STATUS_FLT_DELETING_OBJECT`，均不改 IRP。
-`FltpEnterCleanupCloseCall` 成功才配 `FltpLeaveCleanupCloseCall`，最后 `FltpReleaseCreate` 一次。Dev53 未接私有 CLEANUP 生产者、CLOSE 快照调用、客户执行或 pending 回交。删除中的 FO 不能沿用要求活打开和原 VPB 的普通 STREAM 查询。
+删除期先保护原设备。扣 VPB 引用前核零指针计数、标志恰为 `0x1D/0x1E`、表非空、已 CLEANUP 和当前挂载，扣后复核直连和栈深。仅合格原 CLOSE 经五参入口下发，不重引 FO，不读可能复用的 HandleCount，不改投新卷。
 
-**实例可先于文件退役**。115 `DiskLifecycle.c:184–232` 的被动路径在 TeardownStart 前清流和柄。开发版活动路径先撤成员，排空逐次 Calls → TeardownStart → 等 Owners 归还 → TeardownComplete → 排空通用工作项。
-普通实例引用可跨过 Complete。末引用归还后才清剩余 STREAM/FILE、STREAMHANDLE、INSTANCE 和父卷、过滤器引用；必要时由工作项收尾。快照维持对象寿命，不能阻止撤边或重挂。注销还须等过滤器保护归零才能释放操作表。
+**结束 pre**：Dev56 起 `Interface.c:296–342` 将合格 CLEANUP、CLOSE 交给 `FltpDispatchCleanupClose`。至多 APC_LEVEL 接收，仅 PASSIVE 尝试 `FltpSnapshotCleanupClose`。匹配主码后先拒未知位，再跳过 `SKIP_NON_DASD_IO` 行。其余只准 pre，带 post 或同类上下文有多种尺寸即拒整批（`DiskLifecycle.c:148–151,2581–2589`）。空订阅、绑定早失、填充时退役分别返 `STATUS_NOT_FOUND`、`STATUS_VOLUME_DISMOUNTED`、`STATUS_FLT_DELETING_OBJECT`，不改原包。
 
-## 定长查询与跨组件约定
+* 有快照才由 `FltpPerformPreCallbacksWorker` 逐层准入，成功 Enter 才配 Leave。共享 CBD `Flags=1`，原线程、模式、IOSB、栈标志、主次码及 IRP 标志取原包，参数清零。每轮恢复固定输入；PENDING 时原线程等独立首答，不能凭取消抢回。
+* 有无快照，CLOSE 均在 pre 和回交结束后尝试摘本 FO 各实例的柄槽。表锁内摘下并自链，锁外排 `ReturnWork`，并发 Delete 或拆卸的输家只撤跟踪。公开注册仍无法建立所需的 post-CREATE 槽。
+* 还快照后只转发或本地完成一次。仅 `FLT_PREOP_COMPLETE`、空上下文、`STATUS_SUCCESS`、全宽 `Information=0` 可在原线程成功截停。跳过 FastFAT 后，清理、计数和回收责任仍须另证。
 
-115 `InstanceContext.c:929–1101` 的 `FltQueryInformationFile`（`@218`，六参，i386 `_FltQueryInformationFile@24`）只查 `FileStandardInformation`（类 5，24 B）。OFF 或其他类返 `STATUS_NOT_SUPPORTED`。ON 须持匹配实例和稳定的已建柄普通文件或目录，同步、非警醒、缓冲，PASSIVE、特殊 APC 可用、无顶层 IRP；Busy 返 `STATUS_DEVICE_BUSY`。
-`IoQueryFileInformation` 用 8 字节对齐的私有缓冲走全栈。仅 `STATUS_SUCCESS`、恰好 24 B 且复验打开及绑定成功才复制。短缓冲或其余非负完成返 `STATUS_INFO_LENGTH_MISMATCH`，警告、错误不复制。预检失败或资源不足且内部计数仍为 `MAXULONG` 时两项输出不动（与同值完成有歧义）；其余委托即使失败也按需写回计数。
+**何时还能 Get**：Dev61 起，真实末柄 pre-CLEANUP 或删除 pre-CLOSE 中，原线程最内层未答窗口可对本层实例和原 FO 调 `FltGetStreamContext`。FsRtl 查找前后复核 V0 流头、FCB/CCB、挂载及窗口，命中另得一份引用。删除中不重引 FO，不循已扣引用的 VPB 取卷。窗口不延续到挂起等待，不授予 Set、Delete 或查名；同流另一 FO 也不能代替。须排除未登记的同线程重入。
 
-开发版 `QueryGeneratedInformation` 实调 `CreateOwner.c:FltpPerformGeneratedQuery`。`@218` 支持文件类 5/6/7/14（标准/内部/EA/位置，24/8/4/8 B），`FltIsDirectory`（`@171`）的普通查询复用它；`FltQueryVolumeInformationFile`（`@216`）查卷类 3/4/7（24/8/32 B）。
-**文件类 7** 是 4 B 的 `FileEaInformation`，只查询 EA 大小信息。这里的 FastFAT 未启用实际 EA 获取，不能据此认定支持 `IRP_MJ_QUERY_EA`。
-管理器另分配 CBD、非分页缓冲和 IRP，确认发起实例以下没有应接收请求的 QUERY 回调，复核原目标后直发并等待。先按 `ULONG_PTR` 验长再截成公开 ULONG：AMD64 返回 `0x100000018` 可报 24 但不得复制。直发不取 IOP 文件锁，Busy 为零只是一瞬，位置查询须排除经任何句柄并发改变文件位置。
-这条内部路径没有开放通用 Perform。115 的 `@209–211` 只分配、复用、释放生成的 CBD；`FltAllocateCallbackDataEx`（`@217`）的预分配选项即使取得 IRP 也不发送。
+## 实例拆卸时，哪些请求仍能继续
 
-开发版 `sdk/include/reactos/drivers/nativefat.h` 约定直发查询的私有次码：post 名称 48→`C0`，文件 5/6/7/14→`D0/E0/B0/F0`，卷→`A0`（十六进制）。FastFAT `fatdata.c` 在原本要排硬错误 APC 处核完整请求形态，匹配才以原错误及零长度完成，避免发起方等待被阻塞的 APC。次码本身不能证明来源或权限。
-默认须**按名导入**。宿主 `FltQueryInformationFile` 为 `#201`，`#218` 对应项目 `@23 FltReleaseFileNameInformation`；`FltCheckAndGrowNameControl` 为 `#34`，Dev53 用 `@222`（`@34` 已是 `FltGetInstanceInformation`）。公开布局一致也须核私有头、内核导出和路由约定。
+手动控制请求和内核调用都走 `FltDetachVolume`。无 `InstanceQueryTeardown` 返 `STATUS_FLT_DO_NOT_DETACH`。询问另借 `Base.RundownRef`，锁外通知；获准且赢得摘链才负责拆卸，先还保护。转工作线程也等事件。[Windows 宿主](WindowsIo.md)的内核入口提交工作项后不等它完成。
 
-## Dev56 补记
+**标删、摘链后停止准入**（`DiskLifecycle.c:ChangeMembership`）。Dev56 在 TeardownStart 前等 Base 和逐次调用。若 A 的调用等同批 B 的 Start，先等 A 退出就会挡住 B。Dev62 起 Native ON、精确 SP1 的活动实例按以下顺序退役（`:347–394,1469–1475`）：
 
-Dev56 从 115 累计 56 件（树 `d6b52795f21aa6a155ca8d7dfb457f763ba44c36`），不叠加 Dev53。Dev56 至 Dev61 及下列独立候选均未合入分支、未运行。下文按各自父树静态复核，管理器对象编译另列。
+1. `StartTeardown` 等 Base，调可选 TeardownStart，返回或未登记即置 `CreateStartDone`。已准入回调仍可执行，甚至尚未进入客户。被动实例仍在 Start 前等 Calls。
+2. 同批先发完所有 Start。撤卷另等 `Edge->DiskCreateOwners`，包括其他拆卸方接管实例上的在途选择。各摘链者负责自己的通知，批间无全局顺序。
+3. `CompleteTeardown` 依次等 `CreateCalls`、`SetCalls`、`CreateOwners`、`SetOwners`，再通知 TeardownComplete。仅有 SET 行才初始化、等待两项 SET 保护。再等通用工作项并还所有者引用。
 
-**结束请求**：`IopCleanup.patch` 在真实末柄（递减前进程和系统句柄数为 `1/1`）持 FO 锁发送 CLEANUP，无需 STREAMHANDLE 槽。仅 `IopLockFileObject` 精确返回 `STATUS_SUCCESS` 才配对解锁。
-`EndPre.patch` 把合格的 CLEANUP、CLOSE 原包交 `FltpDispatchCleanupClose`（`Interface.c:296–324`）。有快照时，`FltpPerformPreCallbacksWorker` 用共享 CBD 逐层调 pre。遇 PENDING，原线程等独立执行者交还。最后一次 pre 及回交结束后仅 CLOSE 摘柄槽，归还快照后才转发或完成。
+115 被动路径在 Start 前清流和柄。开发版合格活动实例在 Complete 后仍可有引用；末引用才清剩余 STREAM/FILE、STREAMHANDLE、INSTANCE 和父卷、过滤器引用，必要时由工作项收尾。注销等过滤器保护归零才释放操作表。快照保住对象寿命，不能阻止撤边或重挂。
 
-**原包只处理一次**。`EndContract.patch`（Dev56 独立候选 2B64）仅修正 `nativefatreadset.h` 注释：后三参只在转发或完成前有效。拒接也转发一次，不得重发。仅合格的 CLEANUP、CLOSE 可由原 IOP 线程改作本地完成，须 `FLT_PREOP_COMPLETE`、空上下文、`STATUS_SUCCESS` 和 `Information=0`。此时跳过 FastFAT，清理或关闭责任仍须另证。
+## 已有文件或目录上的六参查询
 
-**关闭前取流**（`PreCloseStream.patch`，Dev56 独立候选 8D21）：仅在真实末柄 pre-CLEANUP 或删除 pre-CLOSE，原线程可在当前层回复窗口已开且未答时，对原 FO 同步调用 `FltGetStreamContext` 取 FastFAT V0 已有 STREAM。复验原 FCB/CCB，成功另得一份引用。删除中的 FO 不重引、不保留，不循已扣引用的 VPB 取卷。异线程、另一 FO 或交还后无此资格；不能推广到任意客户或未登记的同线程重入。
+`FltQueryInformationFile`（`@218`，Windows `#201`）和 `FltQueryVolumeInformationFile`（`@216`，Windows `#205`）依次取实例、已有 FO、缓冲、长度、各自的类和可选 `PULONG LengthReturned`。i386 为 `_FltQueryInformationFile@24`、`_FltQueryVolumeInformationFile@24`。**查卷信息用普通文件或目录的 FO。** FastFAT 从它找到卷控制块（VCB），验证根 DCB，按类填系统缓冲（`volinfo.c:317–428`）。
 
-**改名后查名**：`RenameName.patch` 为同步 post 提供查名例程。确认下层改名成功后，原线程另发 IRP 查类 48，避免 `IoQueryFileInformation` 重锁 FO。但 `SetCalls` 会跨越查询下发和等待，违反执行保护须先释放的约定。Dev56 的 SET 仍透传，未调用此例程。
+| 入口、主码 | 类别和引入范围 | 最短 / 下发字节数 |
+|---|---|---|
+| 文件 `@218`，`0x05` | 115 `FileStandardInformation`（5） | 24，定长 |
+| 同上，开发版另加 | `FileInternalInformation`（6）、`FileEaInformation`（7）、`FilePositionInformation`（14） | 8、4、8，定长 |
+| 卷 `@216`，`0x0A` | 115 `FileFsSizeInformation`（3）、`FileFsDeviceInformation`（4）、`FileFsFullSizeInformation`（7） | 24、8、32，定长 |
+| 同上，Dev67 起 | `FileFsVolumeInformation`（1） | 24 / `min(Length, 40)` |
+| 同上，Dev67 起 | `FileFsAttributeInformation`（5） | 16 / `min(Length, 22)` |
 
-**手动拆卸**：Dev56 的控制请求（`Dispatch.c:638`）和内核调用都走 `FltDetachVolume`（`DiskLifecycle.c:828–890,930–943,991–997`）。询问获准且摘链成功后同步执行两阶段，转工作线程也等事件。[Windows I/O 流程](WindowsIo.md) 中宿主内核入口排队成功后不等工作项。
+文件类 7 只查 EA 大小，未启用 `IRP_MJ_QUERY_EA`。`FltIsDirectory`（`@171`）实际查询用文件类 5，分页文件和卷的快捷分支不发包。
 
-Dev56 `StartTeardown` 在 TeardownStart 前等 `Base.RundownRef`、`CreateCalls` 及适用的 `SetCalls`，`CompleteTeardown` 在 TeardownComplete 前等相应 Owners。
+**准入**：OFF 或不支持的类返 `STATUS_NOT_SUPPORTED`。ON 先验 PASSIVE、特殊 APC 可用、无顶层 IRP，再验参数、类别、最短长度、打开和 Busy。过短返 `STATUS_INFO_LENGTH_MISMATCH`，足长才限幅。只收同步非警醒、缓冲、已建柄且未清理的普通打开，排除挂载私有根、分页文件、卷和扩展 FO。Busy 返 `STATUS_DEVICE_BUSY`（`InstanceContext.c:1000,1173–1217,1404–1463`）。
 
-`TeardownOrder.patch`（Dev56 独立候选 63A2）限 Native ON、WS03SP1 的活动表。先标删、摘链，Start 可与已获准的回调重叠。批内先发完 Start，再逐实例等正常调用（Calls）和选中借用（Owners）归还，才通知相应 Complete。`CreateStartDone` 只表示本实例 Start 已返回或未登记。`Base.RundownRef` 仍在 Start 前等，生成查询仍可阻塞 Start。没有主动排空完成节点。
+**115**（`InstanceContext.c:929–1101`）：用 8 字节对齐的私有缓冲按类长调 `IoQueryFileInformation` 或 `IoQueryVolumeInformation`，走全栈。仅 `STATUS_SUCCESS`、实收恰为类长且复验打开和绑定成功才复制。其余非负完成返错长，警告和错误不复制。预检失败或 `STATUS_INSUFFICIENT_RESOURCES` 且计数仍为 `MAXULONG` 时两项输出不动（与同值完成有歧义）；其余已委托请求失败也按需写计数。
 
-## Dev57 和 Dev58：普通 CREATE 与清理通知
+### 开发版怎样定向下发
 
-两份增量依次接在 Dev56 上，静态复核含有限模型检查，未编译或链接。下表比较 `FLT_CALLBACK_DATA.Flags`，与 IOPB 的 `IrpFlags` 分开。
+`QueryGeneratedInformation` 配新 CBD 和清零的非分页缓冲，调私有 `FltpPerformGeneratedQuery`。只有发布完成的合格实例才可发起。下方不得有应收 QUERY 的回调，名称提供者由发布条件排除。按原 FastFAT 栈深另配 IRP 直发，客户地址不下传。完成例程置事件、返 `STATUS_MORE_PROCESSING_REQUIRED`；提交后即使内联完成或异常展开，也等真正完成再取 IOSB、释放 IRP。等待成功只说明已收回请求（`CreateOwner.c:449–569`）。
 
-| 依据 | CREATE pre → post | 标志来源及影响 |
-| --- | --- | --- |
-| Windows AMD64 `10.0.26100.9974`（宿主静态） | `0x9` → `0x80009` | CREATE 即使无 EA，`FltpMoveIrpToCallbackData` 也置 `SYSTEM_BUFFER`（`0x8`，RVA `0xED4B–0xED57`）；post 在 `0x68BF` 再置 `0x80000`。 |
-| Windows 客体（FAT16 实测） | `0x9` → `0x80009` | 磁盘件 `10.0.26100.9278`。两次同步打开共 4 条 pre、4 条普通 post。`IrpFlags=0x884`，post 第四参均为 `0`。 |
-| 115 至 Dev56 | `0x1` → `0x80001` | `CreateOwner.c` 的 `InitializeLayer`、`RunPosts` 分别赋值。 |
-| Dev57（`CreateCbdFlags.patch`）及 Dev58 | `0x9` → `0x80009` | `Descend` 仅为 CREATE 补 `SYSTEM_BUFFER`，`RunPosts` 与 `ValidPostCreateOpen` 同步更新普通 post 标志和借用检查。原 IRP 不改，CLEANUP、CLOSE 的 pre 仍为 `0x1`。 |
+**硬错误怎样返回**：IOPB 次码保持 0，仅直发 IRP 用私有次码：post 查名 48→`C0`，文件 5/6/7/14→`D0/E0/B0/F0`，卷→`A0`（十六进制）。`nativefat.h:17,37–52` 让管理器和同版 FastFAT 同验卷类及长度。`fatdata.c:343–357,726–744` 另核原 IRP、上下文、线程、顶槽和完成条件；匹配时在原拟排硬错误 APC 处以原错、零长度完成，避免等被阻塞的 APC。次码不证明来源或权限。
 
-**Dev58（`CreateDrainCopy.patch`）** 只在本地已有终态或下层已完成后处理迟到的清理通知。`RunPosts` 逆序回卷时，若本层已订阅 post 而 `FltpEnterCreateCall` 失败，才等 `CreateStartDone`（TeardownStart 返回或未登记），再由 `DrainCompletionNode` 通知一次。没有提前排空活动完成节点。
+### 查询卷标和文件系统名
 
-清理副本从 Dev57 的 `0xC0009` 和当轮结果改为 `0xC0000` 和 `STATUS_FLT_POST_OPERATION_CLEANUP / 0`。`Thread=NULL`，无原 IRP 或 `Query` 绑定。IOPB 独立，内部指针仍属借用。通知保留本层 `CompletionContext`，第四参为 `1`。副本修改不回写，返回码被忽略，`PublishReply` 拒绝无绑定的交还。
+Dev67（29C6）只扩展 `@216`。两类按字节截断，**`STATUS_BUFFER_OVERFLOW` 警告也可能交付有效前缀**。令 N 为表中的实际下发长度，`Information` 为 N 减剩余字节数。
 
-**原版 Ctx**：`CtxPostCreate` 忽略第四参。清理状态未通过 `operations.c:113` 的 `NT_SUCCESS` 检查，跳过第 123 行查名。
+* **卷标，类 1**（`volinfo.c:623–658`）：先清 24 B，卷标却从偏移 18 开始。`VolumeLabelLength` 报全长 L，实收 `18 + min(L, N−18)`。L 是 0–22 的偶数：挂载最多转 11 个 OEM 字节，设置最多 11 个 WCHAR（`fsctrl.c:1423–1471`，`volinfo.c:1029–1066,1129–1142`）。上限由此得 40 B。核创建时间、`SupportsObjects` 和字节 17 为零；溢出须填满且 L 大于实拷卷标长度。
+* **文件系统名，类 5**（`volinfo.c:851–914`）：名从偏移 12 开始，`FAT` / `FAT32` 全长 6 / 10 B。`FileSystemNameLength` 报实拷 K，即 `min(全长, N−12)`，实收 `12+K`。核属性 `0x6` 或 `0x80006`、最大分量 12 或 255、名称等于 UTF-16LE `FAT32` 的前 K 字节。成功 K 只能是 6 或 10；溢出须填满且 K 小于 10。
 
-**普通 CREATE 共享 CBD**（`CreateSharedCbd.patch`，Dev58 独立候选 C492）：各层 pre 共用 CBD 和工作 IOPB，分别浅存入参。普通 post 沿用同一 CBD，`Iopb` 切到本层入参副本。同址不能辨认跨层迟答，每轮只可交还一次。
+| 复验输入 | 预期状态 | `Information` / 名称长度字段 |
+|---|---|---|
+| 空卷标，给 24 B | 成功 | 18 / 0 |
+| 8 B 卷标，给 25 B | 溢出，交付 7 B 卷标 | 25 / 8 |
+| FAT，给 18 B | 成功 | 18 / 6 |
+| FAT32，给 18 B | 溢出，同样只见 `FAT` | 18 / 6 |
+| FAT32，给 22 B 或更多 | 成功 | 22 / 10 |
 
-**C492 的失效条件**：pre 决策后清 Dirty，post 间不清。即使打开和 IOSB 不变，下层 post 留下 Dirty，上层就会见到 `0x80080009`，不满足 `ValidPostCreateOpen`（`CreateOwner.c:1297`）精确要求的 `0x80009`。无柄查名返回 `STATUS_FLT_INVALID_NAME_REQUEST`，FILE、STREAM、STREAMHANDLE 借用资格也随之丧失。
+**交付顺序**（`InstanceContext.c:1253–1389`）：
 
-**F9C2**（`CreatePostDirty.patch`，已静态复核）：在 C492 上独立修正一行。`ValidPostCreateOpen` 只在比较 `Flags` 时屏蔽 Dirty，`0x80009` 和 `0x80080009` 均可继续，其余校验全部保留。Dirty 仍对客户可见。恢复无柄借用资格不保证相应 DDI 调用成功。
+1. 未提交失败不写两项输出。已完成先按 `ULONG_PTR` 核 `Information`，再读所报范围内的字段。定长类只接受精确成功且等长；卷 1、5 只验精确成功或溢出。畸形成功、新类畸形溢出及其他非负完成转 `STATUS_INFO_LENGTH_MISMATCH`；其余警告、错误原样返回，不复制。
+2. 结构合格才缩为复制长度。重验 `CheckQueryOpen` 和原目标快照，失败返复验错误、不复制；通过则只复制 `Information` 字节，恢复 CBD 原状态，含溢出。尾部不动，不取偶、不补 NUL。
+3. 已完成且正常返回时最后按需写原计数低 32 位，无哨兵。终验失败也可有计数。FastFAT 用两个 `ULONG` 相减（`volinfo.c:293,414`），AMD64 高位非零的错长须用桩或注入。若下层报成功和 `0x100000018`，计数为 24，仍返错长，不复制。异常外传，输出无回滚。
 
-## Dev59：查询当时的取消状态
+### 生成查询与拆卸怎样交接
 
-`IoCancelQuery.patch`（B76A）直接接 Dev58，树 `3e108ff979fd6053d1390375f1902968c6a49f70`，通过静态复核。`Filter.c:136–141` 仍拒绝活动操作表，SET 仍透传。
+Dev64 普通生成查询一直持 Base，可能挡住 TeardownStart。Dev65（10F7，`Volume.c:831–882`；Dev68 `:832–883`）按不可变操作表选择保护，Dev67 两个新类沿用。范围含 `@218`、`@216` 和 `@171` 所用的文件类 5；类 48、post 查名、手动拆卸裁决另走原路径。
 
-`FltIsIoCanceled`（`CreateOwner.c:153–159,237–250`）在有效借用且绑定原 IRP 时，每次只读一次当时的 `Irp->Cancel` 字节，不发起取消。清理副本无 IRP 位；闲置生成的 CBD 有该位，但即使预分配或复用也无 `Query` 绑定。两者均返回 `FALSE`，不读包。闲置行为是项目约定，不能外推到 Windows。
+* 被动实例仍借 `Base.RundownRef`，Start 前等齐。有操作表且首项非 END 时，即使仅 post 或没有 CREATE、SET，也借 `CreateOwners`，Start 可早于发送、写回或清理，Complete 前须等归还。**活动分支仍受注册限制。** 手动裁决另借 Base，仍可能挡 Start。
+* 配 IRP 前在共享锁内依次取实例保护、`Edge->DiskCreateOwners` 和真实 Lower 引用。发送前及交付前对照实际保护地址、Edge、Lower、栈深和当前挂载，失败不改投。外层 `finally` 清 CBD、池，逆还 Lower、Edge、实际取得的 `InstanceRundown`；部分失败只还已取项。撤卷等完 Edge 时实例仍可能欠最后一份保护。
+* 直发不取 IOP 的 FO 锁，Busy 仅采样。位置查询须排除重复句柄等并发改位。客户须保活代码、线程、实例、实际打开、FO/FCB/CCB 和独立可写输出至返回或退栈。裸 FO 引用或 Complete 均不足。若 Start 持锁等工作者，工作者在 APC 中又等同一锁，即使下层完成也会互等。
 
-**SET 发出后禁止据此读原包**。即使下层已完成并汇合，传输约定也只交付结果副本，`CancelledAtJoin` 不能代替当前值。
+## 三参打开卷
 
-项目默认序号为 `@223 FltIsIoCanceled`，保留 `@165 FltDeleteStreamHandleContext`。两版 Windows 的 `FltIsIoCanceled` 均为 `#165`，按名一致，按序不同。按 `.spec` 静态复算，`0x600` 表共 136 名。
+Dev68 已重接 972A：`FltOpenVolume(Instance, VolumeHandle, VolumeFileObject)`，`fltmgr.spec:202` 新增 `@224`（i386 `_FltOpenVolume@12`）。**目前仅有源码证据。** OFF 通过基础检查后返 `STATUS_NOT_SUPPORTED`。ON 限稳定挂载、已发布被动实例、单帧独占直连，下方不得有活动表或名称提供者。见 `Object.c:572–695`、`Volume.c:980–1080`、`VolumeName.c:113–140`。
+
+1. 原线程持有效实例，PASSIVE、APC 可用，无顶层 IRP、待验证设备或同过滤器重入，余栈两验至少 `0x2000`。先清可用输出；柄槽必填，FO 槽可选，须独立可写。卷 `Flags & 1` 非零返 `STATUS_INVALID_PARAMETER`。另取实例 Base、Edge 的 `DiskCreateOwners`、存储栈顶和 Lower，前后核成员、VPB、序列号、设备和栈深。
+2. 按 `\Device\HarddiskVolume` 加十进制卷号的计数名，向 `IoCreateFileSpecifyDeviceObjectHint` 传真实 FastFAT 卷设备。访问 `0x100180`、共享 `7`、`FILE_OPEN`、选项 `0x20`。对象属性 `0x640` 比 Windows 的 `0x240` 多强制访问检查，按原主体核权；另传 `0x201`，DDI 合成 `0x301`。Windows 私有 `0x900` 仅供定位。原请求含写属性，排除直开设备；空剩余名经 `FatOpenVolume` 建 `UserVolumeOpen`。
+3. 内联扩展使内核提前结束共享记账。仅此同步和属性请求的八种剩余权限子集均无读写删占用，分享全开，首开须有合法空表。核内核柄、类型、精确授权、创建和 IOSB 双 `STATUS_SUCCESS`、`FILE_OPENED`、卷 FO 及原挂载后才交付。
+4. 失败按已得资源退引用、关私柄；只取柄时内部释放临时 FO。保护不随柄转交。客户关柄一次，若取 FO 再 `ObDereferenceObject` 一次。末柄 CLEANUP，末引用 CLOSE。前后复核不能冻结重挂，预检后遇 `VPB_LOCKED` 仍有设备计数未配对风险，不保证关闭失败补偿或完成时限。
+
+**为什么不能接着调 `@216`**：`@224` 得到带内联扩展的非缓冲卷 FO。即使类受支持、长度足够，`InstanceContext.c:1000–1001` 仍因扩展返 `STATUS_NOT_SUPPORTED`。普通 `FltCreateFile[Ex]` 仍拒卷。[Windows 五参查询](WindowsIo.md#打开卷和查询卷信息)另开临时卷柄；项目 `FltQueryVolumeInformation` 在 115、Dev68 均仅有声明（`fltkernel.h:1814`、`:1829`），没有导出。
+
+## 普通文件刷新
+
+115 与 Dev68 均无 `FltFlushBuffers` 或 `FltPerformSynchronousIo` 导出。`@209–211` 供分配、复用和释放 CBD，`FltAllocateCallbackDataEx`（`@217`）预配的 IRP 仅供闲置持有。与 [Windows 同步查询](WindowsIo.md#客户持有的同步查询)相比，私有执行器只认内部新包、空 Target、无 `OwnedIrp`、指定查询类长和非空缓冲；另配的 IRP 完成即释放。
+
+[普通刷新](WindowsIo.md#普通文件刷新)须另发主码 `0x09`、次码 `0`、无查询缓冲的请求。仍缺普通文件身份与授权、FO 串行化和防清理、下层回调及硬错误按原状态完成的保证。FastFAT `flush.c` 验 FCB，写回缓存，更新目录项、父目录并按需刷新 FAT，再向目标设备发同一 IRP。设备成功或 `STATUS_INVALID_DEVICE_REQUEST` 时恢复文件系统状态，其他失败保留下层结果。单独 `CcFlushCache` 覆盖不了全程，成功也不证明设备已持久化。
+
+## 跨组件兼容性
+
+**按名导入**。项目 `@177` 仍为 `FltGetContexts`，不能照搬 Windows `#177` 打开卷。`@165/204/205` 仍为 `FltDeleteStreamHandleContext`、`FltUninitializeFileLock`、`FltInitializeOplock`。宿主 `#218` 对应项目 `@23 FltReleaseFileNameInformation`。`FltCheckAndGrowNameControl` 为 `#34`、项目 `@222`，`@34` 已属 `FltGetInstanceInformation`。
+
+**取消状态**：Dev59 起 `FltIsIoCanceled` 用 `@223`（Windows `#165`）。仅在有效借用且绑定原包时读当前 `Irp->Cancel`，不发起取消。清理副本无 IRP 位；闲置生成 CBD 虽有该位，预配或复用后仍无 `Query` 绑定。两者均返 `FALSE`。SET 保存地址不授予读权；发送后原包由传送方独占，汇合后只交结果副本，`CancelledAtJoin` 不能代替当前值。
+
+**私有布局**（i386 / AMD64）：ON 的 `SET_REPLY` 从 Dev56 到 Dev64 仍为 92 / 168 B。加 `CancelByte` 后锁偏移从 56 / 112 移到 60 / 120，旧锁地址落在新指针上；`Window` 改单字节，移至 80 / 152。OFF 的 CREATE 层首也移动。Dev66 静算 SET 组含头上限 64 KiB，可容 809 / 475 层，选择快照另计；结束 pre 增加 `EndInstance` 后独立 Call 记录须 84 / 152 B。CREATE 受计数、指针宽度和实际分配限制。
 
 ## 如何复验，什么才算通过
 
-* **分支 115**：按 [构建说明](../README.md#build-and-check) 在独立检出运行 `python -IB Build/IntegrateFilterManager.py verify`，再依次 `Configure.cmd x64 Debug --native-fat`、`Build.cmd x64 Debug -OEM=Kundows`、`MakeISO.cmd x64 Debug`。Win32 同理。仅 Configure 接受该开关，省略即 OFF，含原缓存为 ON 的情形。
-* **成套条件**：MSVC i386/AMD64 分开核。FltMgr、FltLib 和 FastFAT 目标为 `NTDDI_WS03SP1`，配套内核为 `NTDDI_WS03SP4`；`DLL_EXPORT_VERSION=0x600` 只选导出级。内核、驱动、私有头和导入库须同树、同配置、同位宽，不能把开发版驱动配给缺少新导出的 115 内核。
-* **115 已有证据**：双架构 × OFF/ON 四版各 125 个导出名、218 槽、93 洞；每架构 `@218` 宿主串行桩的试例/委托/复制为 OFF `1441/0/0`、ON `2937/2180/722`。115 OEM ISO 已构建并安装到桌面。三者分别核导出、查询分支和安装，均未验收原版 Ctx。
-* **Dev50**（树 `2aea4b5b86f9d74e2db7be07d98cc6231a898d62`）：每架构 ON 24、OFF 22 次 CL，共 92 次（含 4 个 PCH），250 条警告，本批未链接。
-* **Dev53**（树 `b221f0b7ccd5dc33d813caeaaa730b62c17fefd4`）：53 件、32 文件、+6503/−752。历史 `Changes.zip` 的 SHA-256 为 `ecef9cc8aa9819caa7f08e6476073505e7617f7def53b4e52a0d7473a1c3a1c3`。
-  只在独立 115 副本首次 Configure 后、首次 Build 前复核。核摘要，按 `series` 1→53 各应用一次，逐件核前后树及精确上下文，不叠加 Dev50 或两份 `*.archive-only`。重配前按 53→1 撤回并核还原 115。原记录按 LF、CRLF 核 130 文件段、442 块。
-* **Dev56**：管理器 MSVC `/c` 独立复核覆盖 i386、AMD64 各自的 ON/OFF。92/92 次 CL 自然退出，返回码均为 0；0 错误，250 条警告与 Dev50 内容相同（16 条仅源行号移动）。四组合计新增 59 个过程，两组 ON 各新增 6 个跨单元未定义名，均在同组找到定义。内核 `file.c` 和 `fltmgr.spec` 仅核补丁索引，本批未链接。
-* **Dev61**（树 `79f140118b50da355c1d621059366d985467c685`）：从 115 累计 61 件，涉及 32 个文件、150 个文件段、538 块。LF 和 CRLF 均已正向重放、逆向还原。未编译、链接或运行，未合入分支。
-  第 60 件沿用 2B64 的注释修正。第 61 件将 8D21 重新定位到 Dev60，实际使用 `PreCloseStream.Dev60.patch`。63A2、C492、F9C2 均不在 Dev61。
+* **仅限 115**：按[构建说明](../README.md#build-and-check) 在独立检出依次运行 `python -IB Build/IntegrateFilterManager.py verify`、`Configure.cmd x64 Debug --native-fat`、`Build.cmd x64 Debug -OEM=Kundows`、`MakeISO.cmd x64 Debug`。Win32 同理。仅 Configure 接受该开关，省略即 OFF，即使旧缓存为 ON。
+* **配套条件**：MSVC i386/AMD64 分开核。FltMgr、FltLib、FastFAT 用 `NTDDI_WS03SP1`，内核用 `NTDDI_WS03SP4`；`DLL_EXPORT_VERSION=0x600` 只选导出级。OFF 须不定义 `FLTMGR_NATIVE_FAT_VOLUME`，定义为 0 仍算 ON。内核、驱动、私有头和导入库须同树、同配置、同位宽，115 内核缺开发版新导出。
+* **115 记录**：四版各 125 名、218 槽、93 洞。OEM ISO 已构建并安装到桌面。每架构 `@218` 宿主串行桩的用例/委托/复制数（OFF `1441/0/0`、ON `2937/2180/722`）来自源码断言，运行不输出统计（115 评审第 36–38 行）。
 
-**客户验收**：115 缺导入名，原版 Ctx 可能在 `DriverEntry` 前装载失败。注册拒绝来自源码检查，实际观察须先通过装载和初始化。逐项核同版链接、按名导入、装载、注册、实例发布；[旧客体记录](ImplementationStrategy.md) 和 COFF 分析不能替代下列运行验证。
+### 开发版证据
 
-* 单开 A 成功并确实改名后，预期 FILE 的完整名称仍以 `a.txt` 结尾，STREAM 和新柄上下文以 `b.txt` 结尾。按 CREATE/CLEANUP/CLOSE 顺序计数最终为 `1/1/1`。改名失败不应更新名称。
-* 双开须在改名前独立打开 A、B，确认不同 FO、同实例同 FCB、允许共享删除且下层实际改名成功。A 改名后，共享 FILE 仍记旧名，STREAM 记新名，A 的柄槽换新，B 的仍记旧名。等 A 的 CLOSE 完成再关 B，预期计数依次为 `2/1/1`、`2/2/2`。
-* 还应覆盖复制句柄、挂起早晚回交、分配失败、卸载与撤卷竞争；逐项核一次下发或本地完成、逆序 post、无重复归还、末引用清理且无遗留等待。删除或退役可早于清理回调，须分别记录。
+`Kundows-FilterManager-Dev68-115-ba87` 仅供本机重放和逆撤源码。上文 Win32、OFF 和构建步骤不适用。未授权发布、分发、重配、编链或运行。
+
+1. 在树外核 `SHA256SUMS`（SHA-256 `8358637823edbfdf20b6e8c6cb86f081f9d4b2219eb241c3637cdb03155fe053`），据表核 `Changes.zip` 和 `README.md`。按 `README.md:3–10` 核 ZIP 根清单（SHA-256 `bfd93abd158db3ef22bb8ae3707eab524c4978c0bddbae661ca156a1e8ebbbfd`）、CRC、成员顺序、根表 164 项、7 份子表各 2 项及内外说明一致。
+2. 按 `Kundows-FilterManager-Source-115-20261228` 独立恢复上述 115 和 OEM，核 `OEM/after-ReactOS.tsv` 和起始根，保留配置、锁文件、原 Series、010。仅限首次 `Configure.cmd x64 Debug --native-fat` 成功后、首次 Build 前。不用现用树或冻结 OEM 树，不混用其他包或散件，不与配置、构建并行。
+3. 在 `Upstream/ReactOS/Source` 只按根 `series`、`trees.tsv` 顺序重放 1–68 各一次，排除 9 件 `*.archive-only`，63 后必须紧接 64。逐件核序号、摘要、段块数、前后树和目录。去 `a/`、`b/` 后双路径须同名，核 `100644`、双侧完整 LF blob、绝对起行、计数、上下文及增删字节。工作件保持 CRLF。
+4. 不符即停并保留现场，禁偏移、模糊、跳件或重复。只逆撤已核连续前缀，逐件核后树、后像，交换双侧坐标、计数、索引和增删，再核前像、前树。经过 63 继续撤，最终按母表逐字节复原 115。
+
+* **Dev68 源码**：末树 `2ec2875f6398ac27632b345f176c3dbe1da1c6ef`。68 件、33 文件、169 段、605 块，LF、CRLF 均正放、逆撤。972A 重接只改 `Volume.c`、`fltmgrint.h` 的索引及前者一处块坐标。`0x600` 静算 136→137 名（`0x502` 为 121→122），旧序号保留，未核成品。
+* **Dev64 管理器对象**（旧记录）：四组 MSVC `/c` 共 92 次（含 4 个 PCH）均返 0，250 条警告。较 Dev56 仅 `DiskLifecycle`、`CreateOwner`、ON 的 `InstanceContext` 执行节有变，外部依赖名集未扩。两组 ON 均核过 Dirty 比较指令。`0x600` 各组有 135/136 个定义，缺 `FltGetRoutineAddress` 生成表。未含内核、FastFAT、链接、装载或客户运行。
+
+### Dev56 首次 x64 Debug OEM 整编为何停下
+
+`7F46` 的版本沿用旧记录，未独立核实。按 `5D23`，OEM 投影完成，已写 `media.json`；`cmd` 自然退出 `1`，双流为空，无 `built.json`。`stage.py:204–243` 涵盖启动、子进程返回和提交完成标记。VS、MSBuild 或编译器是否启动不明，不能将 `1` 视作 VS 退出码或归因于源码。现场停在 Build，未补标记或进入 MakeISO，**原因未定**。
+
+**合成校准**：`cmd → Python` 用 `DETACHED_PROCESS` 时只录到 cmd 标记，Python 双流指向控制台；`CREATE_NO_WINDOW` 则两边均入文件。后者在 `cmd → 父 Python → 子 Python` 也录全父子双流。子退出 `23`，父报告该码后退出 `1`，cmd 也返 `1`。仅验证合成链采集和退出码转换，未验证 VS，不能解释原失败。
+
+### 仍需运行验证
+
+* **卷接口**：在被动实例上用文件和目录复验上表，另测短缓冲、奇数长度、超限、注入错长、撤卷和终验失败，分记状态、计数、复制及尾部。`@224` 分测只取柄、另取 FO、拒绝访问和清理，核 `@216` 拒绝扩展 FO。29C6 有限模型的 496 次溢出、248 次奇数截断不能代替实测。
+* **原版 Ctx**：115 缺导入名，可能在 `DriverEntry` 前装载失败。依次核链接、按名导入、装载、注册、实例发布。注册拒绝据源码；[旧客体记录](ImplementationStrategy.md) 和 COFF 不能代替实测。
+* **改名条件**：A 须有 `DELETE`（`io_i.h:161–173`），共享删除只解决共享冲突。排除旁路打开，确认各步成功。单、双开各用新流或记录基线，比较 CREATE/CLEANUP/CLOSE 增量。仅新建 STREAM 时清零（`context.c:507`；递增见 `operations.c:181,481,603`）。
+* **单开**：A 改名后 FILE 仍记 `a.txt`，STREAM 和新柄槽记 `b.txt`。CLOSE 后增量 `1/1/1`。改名失败不应更新名称。
+* **双开**：独立打开 A、B，同实例同 FCB、不同 FO、共享删除。A 改名后，FILE 和 B 柄槽仍记旧名，STREAM 和 A 的新柄槽记新名。等 A 的 CLOSE 完成再关 B，增量依次 `2/1/1`、`2/2/2`。
+* 另测复制句柄、挂起早晚交还、分配失败、卸载和撤卷竞争。核一次下发或本地完成、逆序 post、无重复归还、末引用清理及无遗留等待。删除、退役与实际清理回调分开记录。
 
 **来源与署名**：[Windows-driver-samples 的 Ctx][tables]（© Microsoft Corporation）是客户源码依据。ReactOS FltMgr（Ged Murphy）和内核（Alex Ionescu、Gunnar Dalsnes、Eric Kohl、Filip Navara、Pierre Schweitzer、Thomas Weidenmueller 等）保留原 GPL 署名；`fltkernel.h`（Amine Khaldi）、`ntdddisk.h`（Casper S. Hornstrup，w32api）保留公有领域声明。
 FastFAT `fileinfo.c`、`fatdata.c` 保留 © 1989–2000 Microsoft Corporation 及 MS-PL 记录；Kundows 新增 MIT 文件 © 2026 Kundows contributors，`CreateOwner.c` 保留对 `Modules/FilterManager/Dispatcher/src/dispatcher.c` 的改编说明。逐文件许可和修改通知见[分层记录](../Development/layers.json)及各快照原说明。
