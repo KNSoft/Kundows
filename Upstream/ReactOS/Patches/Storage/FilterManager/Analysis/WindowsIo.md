@@ -1,12 +1,12 @@
 # Windows Filter Manager：一次文件 I/O 怎样经过各层实例
 
-同一帧内，FltMgr 按实例高度从高到低调用操作前回调（pre），各层放行后才下发。约定的操作后回调（post）逆序执行。**普通 post 见本层入参的浅副本和当前结果；未下发也可通知上层。**
+同一帧内，FltMgr 按实例高度从高到低调用操作前回调（pre），各层放行后才下发。约定的操作后回调（post）逆序执行。**在下述静态样本中，普通 post 见本层入参的浅副本和当前结果；未下发也可通知上层。**
 
-注册与查询见 [KernelReference.md](KernelReference.md)。[FastFatIo.md](FastFatIo.md) 对照 ReactOS 正式 115 和开发版源码。115 拒绝活动操作表。Dev90 的[宏可见性问题](FastFatIo.md#开发版证据)从 Dev91 起已有共享定义；Dev101 的活动派发就绪检查仍恒为假，该版实编尝试在首个 `CL` 前停止（0/92）。
+注册与查询见 [KernelReference.md](KernelReference.md)。要追踪改名，可先看[低层拒绝](#同步改名在本帧完成)、[全层放行](#没有-post-的改名为何也会返回-status_pending)和[取消位已置](#取消位会阻止改名下发吗)三种情况。它们取自宿主静态样本。文末[Windows 客体记录](#windows-客体实际记录了什么)只观察了 CREATE。
 
-**Dev102 才有可通过的[单独普通 CREATE 注册路径](FastFatIo.md#dev102-从初始化到实例发布)**，限配套 Native FAT ON、空客户上下文。默认 OFF 及原版 Ctx 的混合表仍被拒，生产 SET 仍透传。注册、派发与注销按项目源码推演。
+**项目对照**见 [FastFatIo.md](FastFatIo.md)。正式 115 拒绝活动操作表。配套 Native FAT ON 下，Dev102 开放[单独普通 CREATE](FastFatIo.md#dev102-从初始化到实例发布)，其后补[关闭记录](FastFatIo.md#哪些打开能留下关闭记录)和[结束 pre、定长上下文](FastFatIo.md#dev106-和-dev107-怎样登记两张表)。到 Dev111，含 SET 的原版 Ctx 仍被整表拒绝。生产 SET 仍透传，[私有改名入口](FastFatIo.md#dev111-的私有改名入口)没有生产调用方。
 
-截至 2026-12-30，Dev102 的[管理器对象编译](FastFatIo.md#dev102-管理器的对象编译)在 i386、AMD64 上各完成 Native FAT ON 24 次、OFF 22 次。92 次 `CL /c` 均返回 0，仍有 250 条警告。该批没有编译 `RoutineAddress.c`、内核、FastFAT 或客户，也未链接、加载或运行。文末[Windows 客体记录](#windows-客体实际记录了什么)中的八条回调来自 Windows 上的观察器。
+[开发版证据](FastFatIo.md#开发版证据)分列源码与编译范围。[Dev102](FastFatIo.md#dev102-管理器的对象编译) 和 Dev107 各有一批管理器对象。Dev107 [首次投送前停止](FastFatIo.md#dev107-管理器的首次编译尝试)（0/92），[第二次四组实编](FastFatIo.md#dev107-管理器的四组对象编译)为 92/92、0 错误、250 条警告。整套 ABI 另审，未验证链接、装载或运行。Dev108–111 仅有源码依据。
 
 ## 怎样复核证据
 
@@ -23,7 +23,7 @@
 
 **没有上下文类型时（宿主静态）**：`FltRegisterFilter` 在 `73BA9` 读 `FLT_REGISTRATION.ContextRegistration`（`+0x8`）。指针为 `NULL` 时，`73BB0` 直接跳过上下文处理。若表中只有 `FLT_CONTEXT_END`，`73BB5` 仍调 `FltpProcessContextRegistration`（`483E0`）；首项 `ContextType=0xFFFF`，`483FF` 跳到 `485C8` 返回 `STATUS_SUCCESS`。两路在 `73BE1` 会合，检查 `OperationRegistration`（`+0x10`），有表就继续处理（`73BF6/73C04`）。这一步成功不保证整个注册成功。
 
-**与项目的区别。** Windows 的空上下文表和没有操作回调是两个独立选择。Dev102 的限制来自项目自身：管理器先完成 `DriverEntry` 的初始化并发布，客户再注册、启动。活动注册先核捕获副本，再核过滤器自有副本，只收普通 CREATE 和完整操作 END；该活动表的客户上下文只收 NULL 或首项 `FLT_CONTEXT_END`。注册时可以没有卷，Start 成功也可以没有实例。后续还须既有卷已发布、实例已附加且本次首轮解析合格。不能把这些筛选条件推给 Windows。
+**与项目的区别。** 宿主在 `737B5–737EB` 已先数操作行；上下文处理后另复制操作表，到 `744E9` 才交付过滤器。空上下文表和没有操作回调是两个独立选择。Dev102 的限制来自项目自身：管理器先完成 `DriverEntry` 的初始化并发布，客户再注册、启动。活动注册先核捕获副本，再核过滤器自有副本，只收普通 CREATE 和完整操作 END；该活动表的客户上下文只收 NULL 或首项 `FLT_CONTEXT_END`。注册时可以没有卷，Start 成功也可以没有实例。后续还须既有卷已发布、实例已附加且本次首轮解析合格。不能把这些筛选条件推给 Windows。
 
 宿主 `FltpPassThroughInternal`（`AD40`）接收请求。`FltpMoveIrpToCallbackData`（`EC60`）根据 IRP 和当前栈位置填写下表前两项，每层另收 `FltObjects`。
 
@@ -43,9 +43,9 @@
 
 | 决定 | 后续动作 |
 |---|---|
-| `SUCCESS_NO_CALLBACK` | 继续向下，本层不收 post。 |
-| `SUCCESS_WITH_CALLBACK` | 继续向下，记下本层 post 和可空的 `CompletionContext`。 |
-| `SYNCHRONIZE` | 可传完成上下文。对适用的 IRP，保证本层 post 在 pre 的线程上下文中、至多 `APC_LEVEL` 执行。 |
+| `SUCCESS_NO_CALLBACK`（NO） | 继续向下，本层不收 post，输出 `CompletionContext=NULL`。 |
+| `SUCCESS_WITH_CALLBACK`（WITH） | 继续向下，记下本层 post 和可空的 `CompletionContext`。 |
+| `SYNCHRONIZE`（SYNC） | 可传完成上下文。对正常非排空的 IRP，保证本层 post 在 pre 的线程上下文中、至多 `APC_LEVEL` 执行。 |
 | `COMPLETE` | pre 填终态 `Data->IoStatus`，停止下行，跳过本层 post；仍通知此前要求 post 的上层。 |
 | `PENDING` | 暂停 IRP 下行。只登记 pre 也可稍后决定。Fast I/O 不能这样挂起。 |
 
@@ -60,7 +60,7 @@ WITH 和 SYNCHRONIZE 均须登记 post。若仅登记 post，下行经过该层�
 **同步性**：`FltIsOperationSynchronous`（`165B0`）对 IRP 调 `IoIsOperationSynchronous`，非 IRP 返真。同步 FO 不能决定下层是否内联完成、是否要求同步 post 或是否等待后续 pre。
 
 * 普通 CREATE 已同步，非排空的 post-create 在发起线程、`PASSIVE_LEVEL` 执行，用 WITH 即可。[同步说明][sync]提醒异步读写不要请求 SYNCHRONIZE。`6B22–6B37` 另判失败和 `STATUS_REPARSE`（`0x104`）；收到 post 不保证打开成功。
-* SET_INFORMATION 可直接要求同步。放行时查下层栈复制（`BE86`）、通知事件并截住下层完成的例程（`13100`）、等待（`BEE0/C1A0`）、原线程 post（`BF25`）、清位与恢复（`BF3C`、`6298–62CD`）。另见[未要求同步的改名](#没有-post-的改名为何也会返回-status_pending)。
+* [I/O 管理器把 SET_INFORMATION 视为同步请求][syncio]，异步打开也一样。客户要让正常 post 回到本层 pre 的线程，仍可直接要求 SYNCHRONIZE。放行时查下层栈复制（`BE86`）、通知事件并截住下层完成的例程（`13100`）、等待（`BEE0/C1A0`）、原线程 post（`BF25`）、清位与恢复（`BF3C`、`6298–62CD`）。另见[未要求同步的改名](#没有-post-的改名为何也会返回-status_pending)。
 
 **挂起时谁继续**：直接 SYNCHRONIZE 且有完成节点时，`D979–D9C4` 可置 `_IRP_CTRL.Flags`（`+0x4`）的 `0x8`。后续 pre 返回 PENDING 时检查调用前保存的值，交还时检查当前值。
 
@@ -69,7 +69,7 @@ WITH 和 SYNCHRONIZE 均须登记 post。若仅登记 post，下行经过该层�
 | 置位 | `B786` 进入可取消等待 | `D2E7–D303` 保存决定并唤醒等待线程 |
 | 未置位 | `BB9C` 返回 `STATUS_PENDING` | `D271` 调 `FltpInternalCompletePendedPreOperation`（`D3E0`）续办 |
 
-`FltpCancellableWaitForIo`（`DD50`）调 `FsRtlCancellableWaitForSingleObject`。遇 `STATUS_THREAD_IS_TERMINATING` 或 `STATUS_CANCELLED`，`DD9C` 调 `IoCancelIrp` 尝试取消，`DDBC` 再以 `KernelMode` 非警醒等待。前一种状态原样返回，后一种转 `0`。取消不保证唤醒；醒后另取 pre 决定或 I/O 结果。
+`B786` 等的是挂起的 pre 交还决定。下层收到请求后另有一次可能的[可取消等待](#取消位会阻止改名下发吗)。两处都可用 `FltpCancellableWaitForIo`，唤醒后各自读取决定或完成结果。
 
 ### 回调前怎样检查内核余栈
 
@@ -112,9 +112,11 @@ H.post 若返回 MORE，原线程在 `C214/C21C` 等 `#48` 退节点并唤醒，
 
 上例中的 `STATUS_FLT_IO_COMPLETE` 控制管理器停止下行，客户给出的终态是拒绝。若客户改填成功，**`COMPLETE` 只说明本层停止下行，不能证明底层已完成改名**。上层仍可能编辑结果。
 
+以类 10 为例，`SUCCESS_NO_CALLBACK`、`SUCCESS_WITH_CALLBACK`、`SYNCHRONIZE` 都只决定后续处理。直接或挂起后交 `COMPLETE`，完成层须给终态，不能填 `STATUS_PENDING` 或 `STATUS_FLT_DISALLOW_FAST_IO`，完成上下文须空；原请求不再下发。即使上层收到 `STATUS_SUCCESS / 0`，也须另核同一文件的前后名称。`Information` 是与请求有关的指针宽计数，不能据此要求每次改名成功都为零。上层 post [改报失败][failpost]也不会自动撤销已经发生的改名。
+
 宿主 `10.0.26100.9974` 的 `FltpvVerifyPreOperationStatus`（RVA `7BED6–7BF79`，检查见 `7BF02–7BF5C`）按文件信息类减 10 取位。掩码 `0x4080000000000003` 的置位索引是 `0、1、55、62`，对应十进制类 **10、11、65、72**。非名称提供者成功截停这些类时，Verifier 可报告 `0x3C`。这是宿主静态分支；未观测实际触发，不能推出零售版必改返回码，也不能推出任意成功值都获准。
 
-项目另有[独立的本地完成候选](FastFatIo.md#本地完成能证明改名吗)，基于 Dev94，未并入 Dev102。它仅放宽首段直接完成类 10 的原始 `STATUS_SUCCESS / 0`，还须复验并逆还此前的 post。未向 FastFAT 下发，不能据此声称已实现 Windows 名称缓存行为或通过 Verifier。下节的失效和恢复次序取自放行下发路径，不外推到每次直接 COMPLETE。
+项目的[两种本地成功](FastFatIo.md#本地完成能证明改名吗)也要区分：Dev110 的直接答复可有上层 post，Dev111 的首次挂起答复成功要求没有待调 post。两者只新增原答 `STATUS_SUCCESS / 0`，均不向 FastFAT 下发。下节的缓存次序取自 Windows 放行路径，不能外推到每次 COMPLETE。
 
 ### 没有 post 的改名为何也会返回 STATUS_PENDING
 
@@ -137,6 +139,27 @@ H.post 若返回 MORE，原线程在 `C214/C21C` 等 `#48` 退节点并唤醒，
 
 `D14B–D172` 见私有位 `0x10`，在 `D17A` 回卷前按 IRP 完成状态恢复缓存。正常取回文件流控制块后，只有 `NT_SUCCESS` 才调 `PurgeStreamNameCache`（`64D26`）；成功和失败均恢复该流的名称缓存（`64D44`）、清私有位（`64D99`）。
 
+### 取消位会阻止改名下发吗
+
+**在这条普通路径上，固定 pre 的直接答复后，`Irp->Cancel` 为 0 和为 1 的两组独立输入都在 `BDD1` 下发各自的原 IRP，每组一次。** 这是 AMD64 `fltMgr.sys 10.0.26100.9974` 的静态分支比较。固定一个已进入并直接返回的 pre，原始 UserMode、同步普通文件、非生成非分页 SET、类 10。客户不是名称提供者，目标、IOPB、缓冲、Dirty 和 IOSB 不变，上下文 NULL。无先前挂起、取消例程、拆卸、重发或其他客户义务。先取名称缓存关闭、无额外完成任务，比较至交给下层前只有取消字节不同的两种输入。
+
+| pre 交还 | `Cancel=0` | `Cancel=1` | 本帧在下发前后做什么 |
+|---|---|---|---|
+| `SYNCHRONIZE`（SYNC），已登记 post | `BDD1`，位 0 | `BDD1`，位 1 | `BE81` 起装成功、失败、取消都通知的完成例程。截住完成，由 pre 线程调一次正常 post，按最终结果恢复完成 |
+| `SUCCESS_NO_CALLBACK`（NO） | `BDD1`，位 0 | `BDD1`，位 1 | `BE4C` 起清原栈挂起标记、跳栈，原样返回下层派发值，无本层 post |
+
+**先辨认被读的字段。** `FltIsIoCanceled` 在 `198AD` 取原 IRP `+0x44` 的一字节。`+0x68` 才是 `CancelRoutine`。清栈位里的挂起标记、递增 `CurrentLocation`（`+0x43`）或安装下一栈的完成例程，都不会清掉该取消位。主动请求取消另有 `FltCancelIo → IoCancelIrp`（`2104`）。仅凭位值无法判断谁请求过取消、是否调用了例程或下层如何处理。
+
+**何时等，等什么。** `BC9F` 取原包，`C0C4` 处理名称缓存，两路均在 `BDD1` 调下接设备。只有本例的 SYNC 会因下层返回 `STATUS_PENDING` 走 `C1A0`。这时原 SET 已提交，与 `B786` 等 pre 答复的时点不同。NO 即使交回 `0x103` 也不在这里等。
+
+1. `FltpCancellableWaitForIo`（`DD50`）在 `DD6A` 把事件、空超时和原包交给 `FsRtlCancellableWaitForSingleObject`。从 `Cancel=1` 推不出这次等待的返回值。
+2. 等待返回 `STATUS_CANCELLED` 或 `STATUS_THREAD_IS_TERMINATING` 才在 `DD9C` 尝试 `IoCancelIrp`。不据其布尔返回值结案；`DDBC` 再以 KernelMode、非警醒、无超时等事件。取消尝试不保证事件会来。助手将取消转成 0，线程终止值原样带出；这里 `C1A5` 汇入 `BEFD`，两者都不代写 IOSB。
+3. 下层完成时，`13100` 的完成例程通知事件并返回 `STATUS_MORE_PROCESSING_REQUIRED` 截留原包。通知可早于派发返回。非挂起返回跳过上述等待，两路都由原 pre 线程在 `BF25` 处理完成，`CF68` 后取原 IRP 的实际结果。若 post 直接 FINISHED 且不改报，`62C1` 恢复完成一次。下层可以交回成功，也可以交回 `STATUS_CANCELLED`；位仍为 1 不会自动把前者改成后者。
+
+**名称缓存另有三种影响。** 有[缓存恢复任务](#没有-post-的改名为何也会返回-status_pending)时，NO 也会装完成钩并固定返挂起。失效处理失败（`C0EB → BF51`）可在发前截停原 SET，SYNC 仍须回卷；若标准信息辅助查询返回取消，错误可来自另一个请求。名称提供者还有一条不同路径：`B8C4` 把 `0xC0000120` 当作缓存恢复参数，那里没有给原 SET 写取消终态。
+
+以上不覆盖已安装取消例程、排空或并发取消。没有观测实际卷的缓存分支、下层响应或等待结果。对照 [Dev111 私有路径的发前复核](FastFatIo.md#同步改名遇到取消)，项目可在 SYNC 承诺后或 NO 直发前因取消位或例程拒发；生产透传不经过这些检查。
+
 ### 标准链接查询何时改查类 5
 
 **宿主静态路径。** 改名前，`6A936` 按需调 `FltpSetStreamListStandardInformationFlags`。取得实例引用时走 `QueryStandardLinkInformationFromInstance`（`615FB → 61780`），找不到可用实例时可走 `QueryStandardLinkInformation`（`6143B → 61650`）。
@@ -149,11 +172,13 @@ H.post 若返回 MORE，原线程在 `C214/C21C` 等 `#48` 退节点并唤醒，
 
 ## 每层留下什么
 
-pre 合法改 IOPB 后须调 [`FltSetCallbackDataDirty`][dirty]（`19020`），置 CBD `Flags` 的 bit 31。只改 `IoStatus` 无需标脏。`FltClearCallbackDataDirty`（`1A400`）、`FltIsCallbackDataDirty`（`12B10`）清除、测试该位。
+**公开约定。** [合法改参数][modify]须用 [`FltSetCallbackDataDirty`][dirty] 通知管理器。只改 [`IoStatus`][cbd] 无需标脏，但写入时机受限：pre 仅在即将返回 COMPLETE 时可改，正常 post 仅在即将返回 `FLT_POSTOP_FINISHED_PROCESSING` 时可改。**返回 NO、WITH、SYNC 或 PENDING 的 pre 都不能改 `Status` 或 `Information`。**
+
+**标志和内容分开看。** 宿主 Set（`19020`）置 CBD `Flags` 的 bit 31；[`FltClearCallbackDataDirty`][clear]（`1A400`）清位，[`FltIsCallbackDataDirty`][isdirty]（`12B10`）读当前位。仅置位也能读到真；清位不会恢复参数、缓冲内容或状态。下列副本布局和清位时点是版本观察。项目的[单层 NO 源码对照](FastFatIo.md#两个独立的源码对照)另有输入等值检查。
 
 两版 `_COMPLETION_NODE` 长 `0x80`，含 `InstanceLink +0x10`、`InstanceTrackingList +0x20`、`Context +0x28`、`DataSnapshot +0x30` 和 `Flags +0x78`。
 
-* **下行**：各层共用 `Data`（`B3C5/B689`）。pre 前浅拷贝入层 IOPB 到 `DataSnapshot`（`B478/B5A7`，`0x48` 字节）。`B7C1–B823`、`1330D–133BB` 处理 Dirty 和目标更新，`B81A` 清公开 Dirty 位。
+* **下行**：各层共用 `Data`（`B3C5/B689`）。预留了完成节点时，pre 前浅拷贝入层 IOPB 到 `DataSnapshot`（`B478/B5A7`，`0x48` 字节）。`B7C1–B823`、`1330D–133BB` 处理 Dirty 和目标更新，`B81A` 清公开 Dirty 位。
 * **回卷**：`6AD8` 令 `Data->Iopb` 指向本层副本，`6B64–6B8C` 构造关联对象。`6CF1–6CFF` 传同一 `Data`、本层对象和上下文、第四参 `0`。`IoStatus` 随 CBD 上传，post 不逐层清 Dirty。
 
 **改参影响排空**：节点 `Flags` 的 `0x8` 阻止直接清理，与控制块同步位分开。装载时建参数偏移表（`85364 | 8D3C0`、`854A4 | 8D500`），不能按磁盘零值解释。`FltpProcessDirtyData`（`13130 | 1A210`）有节点且两侧解析成功才比缓冲地址，判异时置节点位（`13432 | 1A512`）。主码不变时 CREATE 比 `EaBuffer`，SET 比 `InfoBuffer`，均在 IOPB `+0x38`。读写另有 MDL 分支。
@@ -161,6 +186,33 @@ pre 合法改 IOPB 后须调 [`FltSetCallbackDataDirty`][dirty]（`19020`），�
 例：SET 的 FO、缓冲在高层从 A、P 合法改为 B、Q 并标脏，下层 pre/post 可见 B、Q，高层 post 仍见 A、P。完成时可恢复指针（`70EC–70EE/71A3–71B0`），无法还原整个栈或 P 内被改的字节。
 
 `CompletionContext` 只连接本次、本实例的 pre/post。`FilterContext[4]` 与排队字段共用存储，只在本过滤器处理或合法挂起期间使用。跨 I/O 状态按对象选上下文。
+
+### 只标 Dirty 就返回 NO，会怎样
+
+**仅调用 Set 会触发同值写回，本身不拦截改名、不增加客户 post，也不强制挂起。** 以下只据 AMD64 `fltMgr.sys 10.0.26100.9974` 静态推演。取单帧、同步普通文件的外来 SET IRP（类 10）。只有一个非名称提供者的 pre，直接返回 `SUCCESS_NO_CALLBACK, NULL`。固定 FO、实例、IOPB、原缓冲内容和 `IoStatus`，入口 Dirty 为零，无先前挂起、同步承诺或已缓存节点，除名称缓存外无其他完成任务。分两组比较：只登记 pre 且未预留节点，或另登记 post 且已预留节点（`B50E–B5E5`）。
+
+| 观察点 | 从未标脏 | 仅 Set | 同次 Set → Clear |
+|---|---|---|---|
+| 回调内读 Dirty；交还时 `CBD.Flags` | `0`；`0x9` | `0 → 1`；`0x80000009` | `0 → 1 → 0`；`0x9` |
+| `B7C1` 检查，无预留节点 | 跳过脏数据处理 | 跳过缓冲比较，仍比 FO 和实例 | 同未标 |
+| 有预留节点，仍交 NO | 暂存节点，遍历末退槽 | 比缓冲地址，处理 NO 时立即退槽 | 同未标 |
+| 下发前 `BCAD → 7070` | 早退 | 重写当前栈参数、目标、IRP 标志和系统缓冲指针 | 早退 |
+
+`FltpProcessDirtyData`（`B7E1 → 13130`）先清 `_IRP_CTRL.Flags` 中初始置位的 `0x4`（`95C0/1316A`），再看节点。有节点且两侧解析成功才比 `InfoBuffer` 地址，不比文件名字节（`1317B,132CB–132DA,1330D–13348`）。`FltpHandlePreCallbackReturnStatus` 在 `D940` 仍看得到公开位：已预留时，未标和同次清位走 `D948–D95C → BAD7–BAE3`，仅 Set 走 `D95E–D961 → D9F6`。`B81A` 清公开位，不恢复私有 `0x4`。遍历结束三路均无待调 post。
+
+`FltpMoveCallbackDataToIrp`（`7070`）下行见 `0x4` 就返回；清位后即使值相同也写回，未复制缓冲内容（`708D–70A3,70E0–713E,71AC`）。若装了完成例程，`6596` 再调它时三路都先合并 IRP 标志，仅 Set 再写系统缓冲指针（`70AF–70C5,71A3–71AC`）。
+
+**分派看[名称缓存恢复](#没有-post-的改名为何也会返回-status_pending)。** 只看上述私有位和缓存位，`BE34` 重读 `_IRP_CTRL.Flags`，掩码 `0x1000518` 不含 `0x4`。若 `6A9F3` 置 `0x10`，三列分别为 `0x14 / 0x10 / 0x14`，都装 `FltpPassThroughCompletion`（`CF20`），下层内联返回 0 也报 `STATUS_PENDING`（`0x103`）。若失效成功且无恢复任务，三列为 `0x4 / 0 / 0x4`，都跳栈，原样传回下层返回值（如 0 或 `0x103`）。缓存失效处理失败则可在本帧完成，目标 SET 不下发。SET 参数表项（`3C870`）据 `FltpBuildParameterOffsetTable`（`85364`）的初始化逻辑推得；未采样运行时表，也未观察实际卷走哪一支。
+
+### 登记以后怎样选尺寸
+
+**仅据宿主 AMD64 `fltMgr.sys 10.0.26100.9974` 静态推演。** 以下私名和 RVA 用于定位这一版。以 [微软 Ctx 的四行](FastFatIo.md#查到名字后谁拥有哪一份状态)为例，按 `CtxInit.c:162–189` 和 AMD64 默认对齐，每行步长 `0x38`，在 `+0xE0` 遇到类型 `0xFFFF`。INSTANCE、FILE、STREAM、STREAMHANDLE 净长依次为 32、16、40、24 B，Flags 均为 0，按各自尺寸申请会精确匹配。这里核的是登记和选择条件，没有运行客户。
+
+1. **谁持有登记。** `FltpProcessContextRegistration`（`483E0`）先按 `GetCtxIdx`（`12FE0`）和 `ContextTypeInfo`（`27940`）分七类，无对应槽的行不计入。默认定长每行计 `0x140`，四行合计 `0x500`，由过滤器持有一整块（`48459/48465`）。`InsertContextEntry`（`49CB8`）保存类型、所有者和清理函数等，接入本类链。以后分配不依赖原数组；客户回调代码仍须有效。
+2. **哪些行冲突。** 同类按 `RegInfoCompare`（`6CD20`）以无符号尺寸升序排，至多三种不同默认定长，可另有一个变长排末；成对提供自定义分配和释放回调的行独占该类型。同类重复尺寸、无分配回调却标签为零、第 4 种定长分别从 `4850E/4852D/4853D` 到 `48585`，报 `STATUS_FLT_INVALID_CONTEXT_REGISTRATION`（`C01C0017`）。换标签或清理函数不能消除重复；另一类型可用相同尺寸。
+3. **逐行匹配。** `FltAllocateContext`（`0A0A0`）取同类首个等长项，或首个带 `FLTFL_CONTEXT_REGISTRATION_NO_EXACT_SIZE_MATCH` 且比请求大的项（`49D11`、`0A114–0A11A,0A366,0A370,0A50E`）。例如输入 64、16、32 B，只有 32 放宽：请求 16 命中 16，24 命中 32，33 跳过精确的 64。没有变长后备时，已知类型无匹配清输出并报 `STATUS_FLT_CONTEXT_ALLOCATION_NOT_FOUND`（`C01C0016`，`0A350/0A35C`）。选中后内存不足则报 `STATUS_INSUFFICIENT_RESOURCES`（`C000009A`），不换下一行。
+4. **尺寸边界。** `0xFFFF` 作 Size 仍是定长，变长哨兵为 `(SIZE_T)-1`。请求超过 `0xFFFF` 在 `0A0B4/0A29E` 提前返回 `STATUS_INVALID_BUFFER_SIZE`（`C0000206`），未见写输出；不能倒推登记时也有同一上限。
+5. **谁负责最后清理。** 成功分配后初始引用 1，记录所选行并持过滤器 rundown。`FltReleaseContext`（`03920`）减到零后才按该行调非空清理函数（`03933/03938,03999/039A2/03D52`），再还内存和保护，可延后执行。登记失败在 `485BC/74542` 清表，无客户载荷要清理；正常[注销](#正常卸载强制卸载与注销)先等保护（`5104D`），再清登记（`510E8`）。
 
 ## 查名、生成 I/O 与提供者缓冲
 
@@ -221,7 +273,7 @@ pre 合法改 IOPB 后须调 [`FltSetCallbackDataDirty`][dirty]（`19020`），�
 
 ## 打开卷和查询卷信息
 
-`FltGetVolumeName`（`#152`，`624C0 | 71CD0`，项目 `@17`）在至多 APC_LEVEL 收卷及可选名称、所需字节数。所需量 L 取 `DeviceName.Length`，不含 NUL。探长或不足返 `STATUS_BUFFER_TOO_SMALL`，短缓冲 `Length` 清零；成功也向非空第三参写 L。Ctx `CtxInit.c:775,793–794,811` 先探长，再按 L 分配、取计数名。
+`FltGetVolumeName`（`#152`，`624C0 | 71CD0`，项目预测 `@17`）在至多 APC_LEVEL 收卷及可选名称、所需字节数。所需量 L 取 `DeviceName.Length`，不含 NUL。探长或不足返 `STATUS_BUFFER_TOO_SMALL`，短缓冲 `Length` 清零；成功也向非空第三参写 L。Ctx `CtxInit.c:775,793–794,811` 先探长，再按 L 分配、取计数名。
 
 下列均为 `PASSIVE_LEVEL` 的 `NTSTATUS FLTAPI` 入口（`fltKernel.h:3242–3254,4394–4404,3567–3578`），两版静核：
 
@@ -266,11 +318,13 @@ pre 合法改 IOPB 后须调 [`FltSetCallbackDataDirty`][dirty]（`19020`），�
 
 宿主 `FltpPerformPreCallbacksWorker` 在 pre 结束后，放行（`BB15`）和提前完成（`BC13`）两处都调 `13550`，再由 `1356E` 调 `56DC0`。这里的“全部”只指本帧同一 FO 的各实例，不涉及同流另开的 FO 或其他文件。
 
-[ReactOS Dev90 的关闭窗口](FastFatIo.md#清理和关闭句柄文件对象和流何时结束)另述 `FltGetStreamContext`（STREAM）的调用条件，不能据此推定同样支持上述 STREAMHANDLE 查询。项目 Dev99 才在原 FO 的 [pre-CLOSE 窗口](FastFatIo.md#没有客户柄槽怎样证明是这次打开)增加查已有柄槽的代码；Dev102 仍未开放 CLOSE 行注册。
+[ReactOS Dev90 的关闭窗口](FastFatIo.md#清理和关闭句柄文件对象和流何时结束)另述 `FltGetStreamContext`（STREAM）的调用条件，不能据此推定同样支持上述 STREAMHANDLE 查询。项目 Dev99 才在原 FO 的 [pre-CLOSE 窗口](FastFatIo.md#没有客户柄槽怎样证明是这次打开)增加查已有柄槽的代码；Dev102 仍未开放 CLOSE 行注册。Dev106 能订阅 CLOSE 时活动上下文仍为空；Dev107 开放定长登记后还须单独建立关联。
 
 [删除关联][delete]后新的 Get 不再命中旧值；已有引用逐份 `FltReleaseContext`（`3920`）。末引用才触发清理，高 IRQL 可转工作线程（`3D52/3C0F`）。FsRtl 通知、CLOSE 或 TeardownComplete 均不能证明 `ContextCleanupCallback` 已执行。
 
-**样例**：Microsoft Corporation 的 WDK Ctx 在 `CtxInit.c:137–188` 登记操作。`operations.c:123,143,230,315` 的 post-create 依次查名、处理 STREAM、STREAMHANDLE、FILE，`406–645` 是 CLEANUP、CLOSE 的 pre。这些是源码调用点。
+**样例源码。** Microsoft Corporation 的 Ctx（`CtxInit.c:137–188`）在 post-create 依次查名、处理 STREAM、STREAMHANDLE、FILE（`operations.c:123,143,230,315`）。CLEANUP、CLOSE 的 pre 只找已有 STREAM，命中才分别加数，最后都回 NO（`406–645`）。它用 `FltSetStreamHandleContext` 的旧值输出，未直接调用 `FltGetStreamHandleContext`。四个 C 单元合计 [39 处直接调用、15 个 FltMgr 名字](FastFatIo.md#跨组件兼容性)，包括 `FltGetVolumeName`。统一出口的释放次序见[首次打开的引用数](FastFatIo.md#首次打开有几份上下文引用)。
+
+**同流两次独立打开 A、B。** 假定都成功且每步关联和查询都成功。A 做类 10 改名时，`CtxPreSetInfo` 直接回 SYNCHRONIZE，正常 post 先看 `IoStatus.Status`。成功才取实例、查规范名、更新共享 STREAM、替换 A 的柄槽；只查询 FILE，B 的柄槽也保留旧名。样例没有调用上述三个 Dirty 接口，辅助操作失败也不改写 I/O 结果（`operations.c:649–705,757–824,872–995,1029–1078`）。这条路径说明了原版 Ctx 为何需要 SET 的同步 post。文末的客体观察只跟踪 CREATE。
 
 ## 实例拆卸时，哪些 post 只做清理
 
@@ -355,7 +409,7 @@ pre 合法改 IOPB 后须调 [`FltSetCallbackDataDirty`][dirty]（`19020`），�
 
 **另一次 KD 只核模块身份**：原模块列表两次未列 FltMgr。执行 `.reload /s fltmgr.sys;lm t m fltmgr;g` 后，AMD64 客体显示映射大小 `0x9A000`，可复现构建标记 `54AD72BC`（`evidence.json`，SHA-256 `79ca94e6d70e771352a007b2b1078b7a922c4a2e33f48c4d3ea695980193823a`）。两项与 `10.0.26100.9278` 参考磁盘件吻合；未列出不能判为未加载，标记不表示日期，也不足以证明整像相同。未观测函数执行。
 
-**尚待实测**：改参前后的 IOPB 和缓冲、直接或挂起拒绝改名、答复与 post 的线程、下发和完成次数、内核与用户结果；同流双开、拆卸、排空和末次释放；查名切片及下层请求。这次 FAT16 观察没有覆盖自有 CBD 同步查询、卷操作或刷新。结论不外推至其他文件系统、NT 5.2 或 i386。
+**尚待实测**：改参前后的 IOPB 和缓冲、直接或挂起拒绝改名、答复与 post 的线程、取消位、例程和等待结果、下发和完成次数、内核与用户结果；同流双开、拆卸、排空和末次释放；查名切片及下层请求。这次 FAT16 观察没有覆盖自有 CBD 同步查询、卷操作或刷新。结论不外推至其他文件系统、NT 5.2 或 i386。
 
 [frames]: https://learn.microsoft.com/en-us/windows-hardware/drivers/ifs/filter-manager-concepts
 [cbd]: https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/fltkernel/ns-fltkernel-_flt_callback_data
@@ -375,3 +429,8 @@ pre 合法改 IOPB 后须调 [`FltSetCallbackDataDirty`][dirty]（`19020`），�
 [options]: https://learn.microsoft.com/en-us/windows-hardware/drivers/ifs/flt-file-name-options
 [send]: https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/fltkernel/nf-fltkernel-fltperformsynchronousio
 [grow]: https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/fltkernel/nf-fltkernel-fltcheckandgrownamecontrol
+[syncio]: https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/fltkernel/nf-fltkernel-fltisoperationsynchronous
+[failpost]: https://learn.microsoft.com/en-us/windows-hardware/drivers/ifs/failing-an-i-o-operation-in-a-postoperation-callback-routine
+[modify]: https://learn.microsoft.com/en-us/windows-hardware/drivers/ifs/modifying-parameters
+[clear]: https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/fltkernel/nf-fltkernel-fltclearcallbackdatadirty
+[isdirty]: https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/fltkernel/nf-fltkernel-fltiscallbackdatadirty
