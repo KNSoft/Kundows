@@ -2,7 +2,7 @@
 
 同一帧内，FltMgr 按实例高度从高到低调用操作前回调（pre），各层放行后才下发。约定的操作后回调（post）逆序执行。**普通 post 见本层入参的浅副本和当前结果；未下发也可通知上层。**
 
-注册与查询见 [KernelReference.md](KernelReference.md)。[FastFatIo.md](FastFatIo.md) 对照正式 115 和已通过本机静态验收的 Dev79 源码。后者未合入、未实编，仍拒绝活动操作注册，生产路径仍透传 SET。
+注册与查询见 [KernelReference.md](KernelReference.md)。[FastFatIo.md](FastFatIo.md) 对照正式 115 和累计 Dev90 源码。后者未合入、未实编，隔离静审发现了[阻碍编译的宏定义问题](FastFatIo.md#开发版证据)。活动操作注册仍被拒绝，生产路径仍透传 SET。
 
 ## 怎样复核证据
 
@@ -52,7 +52,7 @@ WITH 和 SYNCHRONIZE 均须登记 post。若仅登记 post，下行经过该层�
 **同步性**：`FltIsOperationSynchronous`（`165B0`）对 IRP 调 `IoIsOperationSynchronous`，非 IRP 返真。同步 FO 不能决定下层是否内联完成、是否要求同步 post 或是否等待后续 pre。
 
 * 普通 CREATE 已同步，非排空的 post-create 在发起线程、`PASSIVE_LEVEL` 执行，用 WITH 即可。[同步说明][sync]提醒异步读写不要请求 SYNCHRONIZE。`6B22–6B37` 另判失败和 `STATUS_REPARSE`（`0x104`）；收到 post 不保证打开成功。
-* SET_INFORMATION 可直接要求同步。放行时查下层栈复制（`BE86`）、通知事件并截住下层完成的例程（`13100`）、等待（`BEE0/C1A0`）、原线程 post（`BF25`）、清位与恢复（`BF3C`、`6298–62CD`）。
+* SET_INFORMATION 可直接要求同步。放行时查下层栈复制（`BE86`）、通知事件并截住下层完成的例程（`13100`）、等待（`BEE0/C1A0`）、原线程 post（`BF25`）、清位与恢复（`BF3C`、`6298–62CD`）。另见[未要求同步的改名](#没有-post-的改名为何也会返回-status_pending)。
 
 **挂起时谁继续**：直接 SYNCHRONIZE 且有完成节点时，`D979–D9C4` 可置 `_IRP_CTRL.Flags`（`+0x4`）的 `0x8`。后续 pre 返回 PENDING 时检查调用前保存的值，交还时检查当前值。
 
@@ -74,7 +74,38 @@ WITH 和 SYNCHRONIZE 均须登记 post。若仅登记 post，下行经过该层�
 
 **最后一次写回**：`62A9–62B3/6356–6369` 仅当最终状态为 `NT_ERROR` 且当时 **IRP** 带 `IRP_INPUT_OPERATION`（`0x40`）才在 `6361` 清整个 `Information`。警告不触发。未证普通改名带该位，结论止于交回 I/O 管理器。项目的[本地拒绝](FastFatIo.md#低层拒绝改名)另有准入和用户结果规则。
 
-H.post 若返回 MORE，原线程在 `C214/C21C` 等 `#48` 退节点并唤醒，再从 `C224` 继续剩余 post，不重调 H。无同步承诺时，L 直接 COMPLETE 仍可本帧完成，L.pre 先挂起则原分派返 `STATUS_PENDING`，由答复者续办。Verifier `7BF02–7BF5C` 对非名称提供者成功截停类 10、65 等可报 `0x3C`；不能推定零售版会改码。未下发也可处理名称缓存。
+H.post 若返回 MORE，原线程在 `C214/C21C` 等 `#48` 退节点并唤醒，再从 `C224` 继续剩余 post，不重调 H。无同步承诺时，L 直接 COMPLETE 仍可本帧完成，L.pre 先挂起则原分派返 `STATUS_PENDING`，由答复者续办。Verifier `7BF02–7BF5C` 对非名称提供者成功截停类 10、65 等可报 `0x3C`；不能推定零售版会改码。未下发也可处理名称缓存，对照[改名下发前的处理](#没有-post-的改名为何也会返回-status_pending)。
+
+### 没有 post 的改名为何也会返回 STATUS_PENDING
+
+**`SUCCESS_NO_CALLBACK` 只免去本层 post。** 即使各层都不收 post，FltMgr 也可能为恢复名称缓存而安装 IRP 完成例程。
+
+仅据宿主静态推演：单帧普通外来 SET（非生成 IRP，`FileRenameInformation`，类 10）。pre 逐层放行到底，无改参、同步承诺、先行挂起或重发。同步 FO 不能代替[同步承诺](#谁继续请求谁收到完成)。
+
+`AD63` 在 pre 前置原栈 `Control` 的 `SL_PENDING_RETURNED`。放行后 `C753 → BC70`，下发前在 `C0C4` 调 `FltpInvalidateNameCachingAllFrames`：
+
+* 帧 0 附加时，`IoGetDeviceAttachmentBaseRef` 返回的设备与 `AttachedToDeviceObject` 相同，`67409` 可置卷 `Flags` 的 `0x20`，启用名称缓存。
+* 卷未启用，或启用后取流控制块遇 `STATUS_NOT_SUPPORTED`，失效例程均可直接成功，不新置 `_IRP_CTRL.Flags` 的 `0x10`。通常按需查标准信息，暂停文件流或卷的名称缓存，在 `6A9F3` 置该位。缓存处理失败可转[本帧完成](#同步改名在本帧完成)。
+
+| 正常下发（`BDD1`） | 本帧怎样处理 | 分派返回 |
+|---|---|---|
+| 有普通 post（WITH 或仅 post） | `BD75` 复制到下一栈位，安装完成例程 | `STATUS_PENDING`（`0x103`） |
+| 无 post，`_IRP_CTRL.Flags & 0x1000518` 非零（仅 `0x10` 就够） | `BE34 → BD75`，同样安装 | `STATUS_PENDING` |
+| 无 post，上式为零 | `BE4C–BE65` 清原栈标记、跳栈、释放控制块 | 原样传回下层返回值 |
+
+前两路即使下层内联完成，也经 `BDF7/BDFA → BE6F` 返回挂起。不能据此判断改名成败。
+
+`D14B–D172` 见私有位 `0x10`，在 `D17A` 回卷前按 IRP 完成状态恢复缓存。正常取回文件流控制块后，只有 `NT_SUCCESS` 才调 `PurgeStreamNameCache`（`64D26`）；成功和失败均恢复该流的名称缓存（`64D44`）、清私有位（`64D99`）。
+
+### 标准链接查询何时改查类 5
+
+**宿主静态路径。** 改名前，`6A936` 按需调 `FltpSetStreamListStandardInformationFlags`。取得实例引用时走 `QueryStandardLinkInformationFromInstance`（`615FB → 61780`），找不到可用实例时可走 `QueryStandardLinkInformation`（`6143B → 61650`）。
+
+两路都看卷 `Flags`（`+0x38`）的 `VOLFL_STANDARD_LINK_NOT_SUPPORTED`（`0x80`）。已置位就直接查 `FileStandardInformation`（类 5，24 B）；否则先查 `FileStandardLinkInformation`（类 54，12 B，`617EB/616B6`）。
+
+类 54 仅遇 `STATUS_NOT_IMPLEMENTED`（`C0000002`）、`STATUS_INVALID_INFO_CLASS`（`C0000003`）、`STATUS_INVALID_PARAMETER`（`C000000D`）、`STATUS_INVALID_DEVICE_REQUEST`（`C0000010`）、`STATUS_NOT_SUPPORTED`（`C00000BB`）或 `STATUS_INTERNAL_ERROR`（`C00000E5`）才置卷位（`61831/616F4`），转查类 5。另在 `6A89A`，`STATUS_NOT_SUPPORTED` 来自取流控制块，失效例程直接返回成功。
+
+类 5 分别用自有 CBD 同步查询（`6184D–618BC`）或调 `FltpQueryInformationFile`（`6171E`）。成功后用 `NumberOfLinks` 同填 `NumberOfAccessibleLinks` 和 `TotalNumberOfLinks`，带回 `DeletePending`、`Directory`。项目正式 115 的原生 FAT 配置下，公开 `FltQueryInformationFile` 只接类 5（`InstanceContext.c:1083–1099`）。
 
 ## 每层留下什么
 
@@ -223,6 +254,28 @@ pre 合法改 IOPB 后须调 [`FltSetCallbackDataDirty`][dirty]（`19020`），�
 **只通知一次**：`DrainCompletionNode` 持队列锁，置原节点位 `0x10`，复制节点和本层 IOPB。FO 非空且非 CLOSE 时另取 FO 引用。增加 `DrainingRefCount` 后放锁（`15DF`），调 post（`16AA`），还 FO 引用和一份操作保护。普通回卷（`69AF–69DC`）见 `0x10` 只还跟踪引用。
 
 清理副本 CBD `Flags=0xC0000`，`STATUS_FLT_POST_OPERATION_CLEANUP / 0`，`Thread=NULL`，无原 IRP，IOPB 独立。第三参保留，第四参为 `1`（`FLTFL_POST_OPERATION_DRAINING`）。**清理可早于下层完成**（WDK `ntstatus.h:15013–15019`），不能据此判定 IRP 已取消。只清本层状态，返回 `FLT_POSTOP_FINISHED_PROCESSING`。
+
+## 正常卸载、强制卸载与注销
+
+**仅据宿主 AMD64 `10.0.26100.9974` 静态推演。** `FltpDoUnloadFilter`（`4E520`）在 `4E580` 取过滤器的 `FilterUnload`（`+0x108`）。
+
+* **正常卸载**：`FltpUnloadFilterWorker` 在 `4EA49` 传 `0`。无回调时返回 `STATUS_FLT_DO_NOT_DETACH`；回调可返回负值拒绝卸载。
+* **强制卸载**：`FltpMiniFilterDriverUnload` 在 `4E9BF` 传 `1`（`FLTFL_FILTER_UNLOAD_MANDATORY`）。`4E5A9` 先在过滤器 `Flags`（`+0x60`）置 `FLTFL_MANDATORY_UNLOAD_IN_PROGRESS`（`0x1`），回调不能否决。
+
+调用前还要查过滤器 `Base.Flags`（`4E612`）。已在排空则走 `STATUS_FLT_DELETING_OBJECT`；否则有回调才在 `4E631` 传原 Flags，`4E638–4E63F` 判返回值与强制位。
+
+**谁发起注销？** Ctx 样例的 `CtxUnload` 忽略 Flags，在回调内调 `FltUnregisterFilter`，返回后清空 `Globals.Filter`，再报成功。`DriverEntry` 遇 `FltStartFiltering` 失败也直接注销（`CtxInit.c:202,286–291,520–553`）。
+
+宿主 `FltUnregisterFilter`（`#266/50E20`）的次序：
+
+1. **过滤器开始排空**。`50E7E` 调 `FltpStartingToDrainObject`（`66420`），原子置过滤器 `Base.Flags` 的 `FLT_OBFL_DRAINING`（`0x1`）。已置则还引用退出。
+2. **一次取一个实例**。跳过已在排空、仍在初始化或取引用失败的实例。取到引用后解锁，`50FB3–50FC3` 按过滤器 `Flags & 1` 为零或非零，分别以原因 `2`（`FLTFL_INSTANCE_TEARDOWN_FILTER_UNLOAD`）或 `4`（`FLTFL_INSTANCE_TEARDOWN_MANDATORY_FILTER_UNLOAD`）直接调 `FltpFreeInstance`，不问 `InstanceQueryTeardown`。返回后 `50FC8` 回表重查。
+3. **实例单独争取拆卸权**。`708BD–7090B` 检查并争置实例 `Base.Flags` 的 `FLT_OBFL_DRAINING`，未取得则还引用返回。取得后 `70949` 调 `FltpMarkAllCallbacksForDeletion`，在 `18C96` 给实例 `Flags`（`+0x50`）置 `INSFL_DELETING`（`0x2`）。依上节条件通知 Start，仅在 `TrackCompletionNodes` 非空时排空完成节点并等操作保护，再通知 Complete，最后在 `70A92` 调 `FltpObjectRundownWait` 等实例对象保护。
+4. **遍历结束**。`50FEF` 调 `FltpRemoveVolumeContextsForFilter`，`51045` 还过滤器引用，`5104D` 调 `FltpObjectRundownWait` 等过滤器自身，`510E8` 再调 `FltpCleanupContextRegistration`。
+
+`FltpLinkCompletionNodeToInstance` 在 `DEE8` 读的是实例 `Flags`。仅凭过滤器强制位，不能判定已开始注销、实例已标删、发生过等待或客体也走这条路径。
+
+**项目正式 115（源码）**：`NotifyUnload` 遇正常回调成功却未开始注销时返回 `STATUS_FLT_DO_NOT_DETACH`；强制时若仍未开始注销则补调注销（`Unload.c:213–230`）。`DrainFilter` 在锁内给剩余实例逐一标删、摘链，锁外先走完整批 Start，再逐个等持有者、走 Complete（`DiskLifecycle.c:184–249,355–362,646–694`）。
 
 ## Windows 客体实际记录了什么
 
