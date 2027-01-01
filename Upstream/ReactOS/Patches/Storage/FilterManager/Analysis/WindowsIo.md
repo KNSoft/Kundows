@@ -74,6 +74,34 @@ WITH 和 SYNCHRONIZE 均须登记 post。若仅登记 post，下行经过该层�
 
 例如高层 H 直接 SYNC，中层 M 先 PENDING 再交 `WITH(Y)`，低层 L 只有 post。假定均获准、下层正常交还。H 的承诺使原线程等 M；M 的 Y 随本层节点保留。**H.pre → M.pre → M 交还 → 下层 I/O → L.post(NULL) → M.post(Y) → H.post**。若 M 改交 `COMPLETE / NULL`，则不经过 L 和下层，只还 H。对照[项目受限续发后的回卷](FastFatIo.md#挂答以后按哪条链回卷)。
 
+### 延迟 I/O 工作项入队后，谁交还请求
+
+**仍由客户交还。** 若上例 M.pre 可以把决定交给系统工作线程，投递成功后返回 `FLT_PREOP_PENDING`，客户对原 CBD 调一次 `FltCompletePendedPreOperation`。换作可挂起的普通 post，返回 `FLT_POSTOP_MORE_PROCESSING_REQUIRED`，客户调一次 `FltCompletePendedPostOperation`。[排空中的 post](#哪些完成节点可以直接清理) 不能挂起。交还后不再用借来的 CBD。
+
+**两版头文件。** WDK `10.0.22621.0`、`10.0.26100.0` 的 `km/fltKernel.h`（`4698–4755`、`4720–4777`）对下列三项的声明一致，均为 `FLTAPI`，至多 `DISPATCH_LEVEL`。序号和 RVA 只取宿主 AMD64 `fltMgr.sys 10.0.26100.9974`。
+
+| 入口 | 参数次序 | 返回 |
+|---|---|---|
+| `FltAllocateDeferredIoWorkItem`（`#13/1A410`） | 无 | `PFLT_DEFERRED_IO_WORKITEM`，可为 `NULL` |
+| `FltFreeDeferredIoWorkItem`（`#93/1A090`） | 工作项 | `VOID` |
+| [`FltQueueDeferredIoWorkItem`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/fltkernel/nf-fltkernel-fltqueuedeferredioworkitem)（`#206/19E40`） | 工作项、`PFLT_CALLBACK_DATA Data`、`WorkerRoutine`、`WORK_QUEUE_TYPE QueueType`、`_In_ PVOID Context` | `NTSTATUS` |
+
+**客户约定。** 分配和投递都须查返回值。队列可选 `CriticalWorkQueue` 或 `DelayedWorkQueue`，`HyperCriticalWorkQueue` 保留。系统工作线程在 `PASSIVE_LEVEL` 调 `WorkerRoutine`。回调类型 `PFLT_DEFERRED_IO_WORKITEM_ROUTINE` 返回 `VOID`，末参 `Context` 标 `_In_opt_`。
+
+工作项和 `Context` 的寿命由客户管理。投递失败没有这次回调，项可归还或留待再用。项在队期间不可释放或重投。不能假定 `#206` 返回后回调才开始。
+
+**宿主静态路径。** `#13/#93` 从同一非分页 lookaside 取还工作项（`1A41B/1A0B2`）。`#206` 从 `RCX/RDX/R8/R9D` 和栈依次取五参，`EAX` 返状态。按下列顺序检查，失败均未入队：
+
+1. 非 IRP 操作返 `STATUS_INVALID_PARAMETER_2`（`C00000F0`，`19E59 → 19FCC`）。
+2. 分页 I/O 或当前 `IoGetTopLevelIrp()` 非空，返 `STATUS_FLT_NOT_SAFE_TO_POST_OPERATION`（`C01C0006`，`19E75 → 19FD7`）。
+3. `19ECC/19EF4` 取 IRP 的 `ActivityId` 和 I/O 优先级。`19F0F` 对 `Data->Iopb->TargetInstance` 调 `FltObjectReference`，失败在 `19FD3` 原样返回。`19F30` 的 `STATUS_FLT_DELETING_OBJECT`（`C01C000B`）是 `FltpDbgStatus` 的预期值。
+
+取到引用才保存实例和回调参数。`19F6A` 起，pre 给 IRP 标挂，post 跳过这一步。`19F9D` 按传入的 `QueueType` 调 `ExQueueWorkItem`，`#206` 返 `STATUS_SUCCESS`。
+
+私有 `FltpProcessDeferredIoWorkItem`（`6A130`）先记住实例，尝试给工作线程设置 I/O 优先级和 `ActivityId`。`6A29A` 调普通客户例程，依次传原项、原 `Data`、原 `Context`。返回后清 `ActivityId`，按应用结果恢复优先级，`6A22A` 调 `FltObjectDereference` 还先前那份实例引用，无需再读项或 CBD。未见另取 CBD 引用或代客户完成 I/O。
+
+**何时还项？** `6A1BD` 比较回调地址，等于 `#93` 才在 `6A1DB` 直调，普通回调后不自动还项。据此静态推断，已出队进入回调且确认无人再用时，可在回调内还项。若保留该项，须旧调用不再用它且新投递也符合条件才可复投。每次成功各持一份实例引用；新旧回调可能重叠，不能重复交还同一 I/O。未实测回调、复投并发或排空时序。
+
 ### 回调前怎样检查内核余栈
 
 **宿主静态路径。** `fltMgr!DriverEntry` 在 `8419B` 把 `3B980` 处的阈值置为 `0x3000`。`FltpReadDriverParameters` 查询 `CallbackStackSwapThreshold`（`2A970`），成功才用读出的 32 位数值覆盖（`84CAE–84CF4`）。
@@ -299,13 +327,38 @@ H.post 若返回 MORE，原线程在 `C214/C21C` 等 `#48` 退节点并唤醒，
 
 ## 查名、生成 I/O 与提供者缓冲
 
-[`FltGetFileNameInformation`][name]（`#112/2390`）用当前 CBD；`FltGetFileNameInformationUnsafe`（`#113/5C8D0`）收显式 FO，由调用方检查时机。OPENED 保留打开时的拼法，NORMALIZED 请求规范名。pre-create 查到名字仍可能因缺叶打开失败。
+[`FltGetFileNameInformation`][name]（`#112/2390`）用当前 CBD；`FltGetFileNameInformationUnsafe`（`#113/5C8D0`）收显式 FO，由调用方检查时机。OPENED 请求打开时的名称，NORMALIZED 请求规范名。pre-create 查到名字仍可能因缺叶打开失败。
 
 [查询方法][options]与名称格式分别指定。DEFAULT 在安全时先查缓存；FILESYSTEM_ONLY 直查文件系统；CACHE_ONLY 不下发；ALWAYS_ALLOW_CACHE_LOOKUP 在不宜下发时仍可查缓存。分页 I/O、清理完成、非空顶层 IRP 或所有 APC 禁用时须防重入。
 
 * **准入**：`2412–245B/2623–263E` 分判缓存和下发资格。`2449/2578` 测 POST 位，`2584–259B` 查成功及 `STATUS_REPARSE`，不要求整个 `Flags` 等于常量。拒绝未必是 `STATUS_FLT_NAME_CACHE_MISS`。
-* **查找**：`2511` 调 `FltpGetFileNameInformation`（`2980`），按实例查缓存，未命中且允许时在 `2ED0` 构名；插入另有条件（`3029/313F`）。`2547–254F` 交出的引用在 `2555` 释放临时上下文后仍有效。
+* **查找**：`#112/#113` 分别在 `2511/5C96A` 调 `FltpGetFileNameInformation`（`2980`）。走缓存时按实例查，未命中且允许下发才在 `2ED0` 构名；插入另有条件（`3029/313F`）。
 * **规范化**：`FltpGetNormalizedFileName`（`5BB60`）可调 `FltpCallOpenedFileNameHandler`（`71E20`）。无提供者则转 `FltpGetOpenedFileName`（`5CA80`）。FO 的 `FsContext` 非空时转 `FltpGetFileName`（`5CCA0 | 5DF40`）。
+
+**打开已有文件后，先查哪一类？** 只据宿主 AMD64 `fltMgr.sys 10.0.26100.9974` 静态推演。取本地 FAT 已有普通文件，非卷打开，无流、无名称提供者，`FsContext` 非空，允许下发。`#112` 在本层成功 post-CREATE 用 `Data->Iopb` 的 `TargetFileObject` 和 `TargetInstance`。`IoStatus.Information = FILE_OPENED` 是打开结果，名称格式另选。`#113` 由调用方传仍打开的 FO 和有效实例，不带 CBD。
+
+选 `FILESYSTEM_ONLY`（方法 `0x0300`）时，两入口都在 `2A57–2A6B` 直转 `CreateTemporaryFileNameInformation`（`5E590`），不查也不插名称缓存。分别请求两种格式，`FltpGetFileName` 按低字节选类（`5CCC0–5CCE2`）。先看直调路径：
+
+* `OPENED | FILESYSTEM_ONLY`（`0x0302`）：`5E8AC` 直接调 `FltpCallOpenedFileNameHandler`，查 `FileNameInformation`（类 9），不展开短名。
+* `NORMALIZED | FILESYSTEM_ONLY`（`0x0301`）：`5E880` 调 `FltpGetNormalizedFileName`，它在 `5BB80` 调同一处理例程时仍带格式 `1`，首查类 48。
+
+扩栈成功时取 `FltpCreateFileNameInformationWorker`（`5B800`）的返回状态（`5E9B2`）。其中 OPENED 仍调 `FltpCallOpenedFileNameHandler`，失败同样跳过结果分配（`5BA9D`）。
+
+**首查与扩容。** `FltpQueryInformationFile`（`637B0`）对同一 FO 另发 `IRP_MJ_QUERY_INFORMATION`（主码 `05`）。两类工作缓冲起始容量 254 B，首查 252 B，扣去 4 B 的 `FileNameLength` 可放 248 B 名称（`5E681/5CD74`）。
+
+设卷设备名长 V，带前导 `\` 的卷内名全长 N，均按 UTF-16 字节计。遇 `STATUS_BUFFER_OVERFLOW`，从 `FileNameLength` 取 N，`FltpReallocNameControl`（`5C320`）扩到 `max(1024, V + N + 512)` B。扩容成功用整个新容量重查同一类，仍溢出可再扩（`5CD9D–5CE0B`）。
+
+`5CF16–5D049` 在下层给的卷内名前拼卷设备名，`Name` 长 `V + N`，至多 65534 B。若 `V + N > 工作容量 − 2`，另为拼接申请 `V + N + 514` B，不再查询。OPENED 不从 `FO->FileName` 重拼原来的相对名。
+
+直调路径在 `5E8BE` 调 `FltpAllocateFileNameInformation`（`538E0`）。成功时 `#112/#113` 分别在 `2547–2555/5C994–5C99E` 交出一份 `FLT_FILE_NAME_INFORMATION` 引用，再还临时上下文。`Format` 只含格式低字节，`NamesParsed` 为 0，`Volume` 借用 `Name` 的前 V 字节。
+
+**待删时还能查打开名吗？** `0x0302` 不要求先查 `FileStandardInformation`（类 5）。未见凭本 FO 的 `DeletePending`、`FO_DELETE_ON_CLOSE` 拒绝，`#112` 也未据 `Create.Options` 中的 `FILE_DELETE_ON_CLOSE` 拒绝。另一 FO 置待删或先前类 5 报待删，都不能推出本次查名必败。类 9 和构名都成功就返 `STATUS_SUCCESS`。
+
+* **查名报待删**：`638F1` 下发，若返 `STATUS_PENDING` 则等完成，再取查询包的 `IoStatus.Status`（`63953 → 63904`）。首查或重查最终为 `STATUS_DELETE_PENDING`（`C0000056`）时，两入口原样返回，不再查，不写调用方的结果指针，不交引用。`0x0301` 的类 48 遇此错也不改查类 9（`5CE11/5CECD`）。`5CEF3` 的 `C0000123` 只作诊断参数。
+* **CREATE 失败**：若 `C0000056` 来自原 CREATE，`#112` 在 post 检查就返 `STATUS_FLT_INVALID_NAME_REQUEST`（`C01C0005`，`2578 → 25A1`），不发类 9。
+* **清理完成**：保留非空 `FsContext`，`FO_CLEANUP_COMPLETE` 使 `#112` 对方法 `0x0300` 同样拒绝（`2432 → 2623 → 25A1`）。`#113` 未见同一检查；`FsContext` 为空另在 `5C8F9 → 5C9E0` 返 `C01C0005`。不能据此在清理后调 Unsafe。
+
+未核 Windows FAT 下层，未实测这两种查询。不能据此确定下层何时置待删、返回什么状态或采用哪种长短名拼法。
 
 **何时改查类 9（两版静态）**：普通非卷打开、名称格式低字节为 `1` 时首选 `FileNormalizedNameInformation`（类 48）。宿主 `5CD74/5CDFF` 调 `FltpQueryInformationFile`，遇 `STATUS_BUFFER_OVERFLOW` 可扩容重查。
 
@@ -313,7 +366,7 @@ H.post 若返回 MORE，原线程在 `C214/C21C` 等 `#48` 退节点并唤醒，
 * `STATUS_NOT_IMPLEMENTED` 直接转 `STATUS_FLT_INVALID_NAME_REQUEST`（`5CECD/5D0ED | 5E146/5E632`）。
 * `STATUS_INVALID_PARAMETER`、`STATUS_NOT_SUPPORTED` 或 `STATUS_INVALID_INFO_CLASS`（`5CE11–5CEC8 | 5E11E–5E145、5E555–5E59F、5E5FF`）：FAT 上 `FO_STREAM_FILE` 加空名有拒绝分支；操作属性含 `0x2` 的 post 遇空名另可返回空结果。普通分支先在内部标志 `+0x28` 置 `0x2000`，再查 `0x4000`：已置则拒绝，否则改查 `FileNameInformation`（类 9）。
 
-`FltParseFileNameInformation`（`54EB0`）只切分已有 `Name`。普通本地路径的 `ParentDir` 含叶前的 `\`（`54FFC–55031`）。切片借用同一缓冲，按字节计长；用完调 `FltReleaseFileNameInformation`（`555D0`）。根和短名另测。
+`FltParseFileNameInformation`（`54EB0`）只切分已有 `Name`，不增引。普通本地路径的 `ParentDir` 含叶前的 `\`（`54FFC–55031`）。切片借用同一缓冲，按字节计长。每次成功取得或调 `FltReferenceFileNameInformation`（`#211/5EA80`）增引，各配一次 `FltReleaseFileNameInformation`（`#218/555D0`）。根和短名另测。
 
 **名称提供者**：`GenerateFileName` 收管理器的 `PFLT_NAME_CONTROL`（`fltKernel.h:2045–2072,2081–2089`，`5B84B–5B914`）。公开 `Name` 占私有 `_NAME_CONTROL` 前 `0x10` B，不可自行构造。起始长度零、容量 254 B。
 
