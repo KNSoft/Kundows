@@ -4,9 +4,9 @@
 
 注册与查询见 [KernelReference.md](KernelReference.md)。同目录改名先问两件事：**原 SET 有没有发到下层，谁交回了什么结果？** 先沿[单层同步改名的下接设备](#同步改名何时选定下接设备)走一遍，再看[取消位与等待](#取消位会阻止改名下发吗)、[首挂后的答复](#首挂改名由谁续办)、[同值标脏与原址改字](#同步改名只标-dirty-或原址改字)和[成功后另发的查名请求](#改名后谁另发查名请求)。下文改名取宿主静态样本；[客体 FAT16 记录](#windows-客体实际记录了什么)只实测了 CREATE，没有跟踪 SET 或原版 Ctx。
 
-**项目对照**见 [FastFatIo.md](FastFatIo.md)。正式 115 拒绝活动操作表。Native FAT 默认 OFF。配套开启后，Dev102 开放[单独普通 CREATE](FastFatIo.md#dev102-从初始化到实例发布)，其后补[关闭记录](FastFatIo.md#哪些打开能留下关闭记录)和[结束 pre、定长上下文](FastFatIo.md#dev106-和-dev107-怎样登记两张表)。到累计 Dev125，含 SET 的原版 Ctx 仍被整表拒绝，生产 SET 透传。私有改名入口没有生产调用方，`Unsent`、`Stopped`、`Worker` 均缺实际接手者。
+**项目对照**见 [FastFatIo.md](FastFatIo.md)。正式 115 拒绝活动操作表。Native FAT 默认 OFF。配套开启后，Dev102 开放[单独普通 CREATE](FastFatIo.md#dev102-从初始化到实例发布)，其后补[关闭记录](FastFatIo.md#哪些打开能留下关闭记录)和[结束 pre、定长上下文](FastFatIo.md#dev106-和-dev107-怎样登记两张表)。到累计 Dev126，含 SET 的原版 Ctx 仍被整表拒绝，生产 SET 透传。私有改名入口没有生产调用方，`Unsent`、`Stopped`、`Worker` 均缺实际接手者。
 
-[项目的单开例](FastFatIo.md#单开时怎样核对-ctx-的记录)、[实际下发的两种结果](FastFatIo.md#dev117-的一次成功和一次重名)、[带取消位的路径](FastFatIo.md#dev120-真实完成后在原线程查名)和 [Dev121 的预约归还](FastFatIo.md#预约归还与原包消费)均为私有源码推演，未实测 ReactOS SET。版本范围见[开发版证据](FastFatIo.md#开发版证据)。
+[项目的单开例](FastFatIo.md#单开时怎样核对-ctx-的记录)、[实际下发的两种结果](FastFatIo.md#dev117-的一次成功和一次重名)、[带取消位的路径](FastFatIo.md#dev120-真实完成后在原线程查名)和 [Dev121 的预约归还](FastFatIo.md#预约归还与原包消费)均为私有源码推演，未实测 ReactOS SET。Dev126 沿用同步重名的实际终值。只在原包已消费、临退层绑定相符、退层后仅安装副本失配、预约实还且末验通过时，原方才可省去一次无包交接，直接释放请求外块。版本范围见[开发版证据](FastFatIo.md#开发版证据)。
 
 ## 怎样复核证据
 
@@ -96,7 +96,7 @@ WITH 和 SYNCHRONIZE 均须登记 post。若仅登记 post，下行经过该层�
 
 两种[停点](FastFatIo.md#停在哪里谁还持有请求)都缺实际接手者。项目 i386、AMD64 普通内核栈总量分别为 `0x3000`、`0x6000`（`xdk/x86/ke.h:22,218–220`、`xdk/amd64/ke.h:23,184–186`），上游调用已占去一部分。
 
-两端均未见上述扩栈接口（含非 Ex 版）的实现或有效导出（`ntoskrnl.spec:590` 为注释）。`MmGrowKernelStack` 依赖已有预留，工作者槽供另一线程使用。缺少从首个 pre 前到各检查点的栈消耗上界，只测一次余栈无法保证两处都通过。[累计 Dev125](FastFatIo.md#dev125-同步改名何时少一层调用) 只在特定入口改变调用 post 时仍在执行的函数数目；[Dev120 的独立改动](FastFatIo.md#原线程调用-post-时还在执行哪些函数)另有自己的起点。
+两端均未见上述扩栈接口（含非 Ex 版）的实现或有效导出（`ntoskrnl.spec:590` 为注释）。`MmGrowKernelStack` 依赖已有预留，工作者槽供另一线程使用。缺少从首个 pre 前到各检查点的栈消耗上界，只测一次余栈无法保证两处都通过。[累计 Dev125](FastFatIo.md#dev125-同步改名何时少一层调用) 只在特定入口改变调用 post 时仍在执行的函数数目。Dev126 同一重名例在发送、客户 post 和恢复前仍为 `6 / 3 / 4` 层，不能换算成余栈字节。[Dev120 的独立改动](FastFatIo.md#原线程调用-post-时还在执行哪些函数)另有自己的起点。
 
 ### 同步改名何时选定下接设备
 
@@ -462,14 +462,29 @@ H.post 若返回 MORE，原线程在 `C214/C21C` 等 `#48` 退节点并唤醒，
 
 ### 卷设备脱离时，谁拆实例
 
-**宿主 Windows 静态路径**：`FltpFastIoDetachDevice`（`68D60`）在 `68D70` 分配工作项。成功时 `68DB1` 调 `FltpQueueThrottledWorkItem`，由 `FltpFastIoDetachDeviceWorker`（`696B0`）在 `696C0` 调 `FltpCleanupDeviceObject`（`48AB0`）；分配失败时 `68DC5` 直接调用同一清理函数。两路都传原因 `8`。
+**卷柄发出显式卸卷，会立即拆实例吗？** 保留普通文件 A 的打开，另用同卷的文件系统卷柄发 `FSCTL_DISMOUNT_VOLUME`（`0x90020`）。在宿主 AMD64 静态样本中，卷请求与 A 的改名各有自己的 FO 和 IRP。先看卷请求：`DriverEntry` 在 `84565/8456C` 将主码 `0D` 的派发槽改为 `FltpFsControl`（`70320`）。次码 `00` 越过挂载、加载两支（`7038D–703A9`）。以下取卷设备扩展 E、非空卷 V 和帧 F，排除裸盘直开。
+
+* **直接转发。** 若卷 `+38` 的 `0x40` 位清或帧 `+C0` 计数为零，`7047C–7049A` 转 `707B7`，本码经 `70820 → 703E2` 下发。两项都过时，`704A0` 比的是 `0x90448`，本码到 `706D4 → FltpPassThrough`。主码回调链（索引 `0x23`）为空时也未命中特殊码，经 `CD1F → 7078E/707A4` 下发。两路都跳过本槽，调 `IofCallDriver([E+8], 原包)`，不装本帧完成例程，原样返回下层派发值。
+* **有合格回调。** 取卷 FO 的 `+50` 含 `0x400000`，`C8CD/B336` 都越过跳过位 `8` 的检查。起点正常，分配和余栈充足。`EDA6/EDAA` 将控制码从栈位置 `+18` 复制到 IOPB `+28`，低两位为零，按系统缓冲处理（`604D8–604E5`）。`AD63` 标挂，`B70E` 调 pre。设直接放行、不改参、不标脏，无其他完成任务、排空或重发。本码也不走 `70719` 的复制卸载能力查询，`70750 → BC70` 继续；`C039` 算得 `0x20 > 0x0C`，越过位图，`BD1F` 置 `R14B=1`，`BDD1` 调下接设备。
+
+| 放行后，post 若有则直接结束且不改报 | 本帧如何返回 |
+|---|---|
+| 无同步位、无完成节点，控制块 `+4` 与 `0x1000518` 相与为零 | `BE34–BE65` 清挂位、清 `R14B`，跳栈并释放控制块，返下层派发值 |
+| 有普通 post 节点，无同步位 | `BD7C/BDAF` 装 `FltpPassThroughCompletion`，`BE6F` 返 `STATUS_PENDING`（`103`），即使下层内联完成也一样 |
+| 答 `SYNCHRONIZE`，有节点且同步位置位 | `BE86/BEC0` 装同步完成例程，`1310D/13119` 通知并截停。仅下层返 `103` 才在 `C1A0` 等。`BF25` 回卷，`BF45 → 6280` 恢复完成并返终态 |
+
+**卷请求成功能说明什么？** 后两路在 `CF40` 从本包取 `Status / Information`，经 `D17A → 6500` 处理 post 并写回（`6CFF,6576/6580`）。`6E35` 还的是操作保护。未见按 `0x90020` 或其成功完成专门清名或拆实例。`CB82/B660/C0C4` 的名称失效调用先筛主码 `06` 和信息类；回卷虽到 `D146`，`129D7` 只放行主码 `12`。`D172` 恢复缓存另需控制块位 `0x10`。A 的类 10 改名另经 `C690`，放行后可到 `C0C4`，卷未启用名称缓存时仍会早退。不能从卷请求推出 A 的结果、下层缓存行为或后续通知。
+
+`FltpIsVolumeDetached` 在 VPB 锁内比较栈底和当前 VPB 所指设备（`18A69–18AC0`），可用于实例初始化和卷信息查询（`5ACD1/77848`）。文件系统注册通知另走 `4B498 → FltpFsNotificationActual`，取名成功且文件系统不再活动时可到 `5E4E7`。两者都不能把卷柄的成功返回与下述设备脱离排成先后。
+
+**设备脱离另有入口。** 宿主 `84602/84609` 另填 Fast I/O 表 `+68`。`FltpFastIoDetachDevice`（`68D60`）在 `68D70` 分配工作项。成功时 `68DB1` 调 `FltpQueueThrottledWorkItem`，由 `FltpFastIoDetachDeviceWorker`（`696B0`）在 `696C0` 调 `FltpCleanupDeviceObject`（`48AB0`）；分配失败时 `68DC5` 直接调用同一清理函数。两路都传原因 `8`。
 
 1. `48B7A` 起比对设备扩展首字段与 `0xF107`。命中卷扩展后，`48B8B` 从扩展 `+0x50` 取卷指针，`48BC3` 调 `FltpFreeVolume`（`75770`）。
 2. `757C5` 原子争置卷 `Base.Flags` 的 `FLT_OBFL_DRAINING`（`0x1`）。若卷已在排空，`757FD` 调 `FltObjectDereference` 还引用后退出 `FltpFreeVolume`，本次不再遍历实例或等卷排空。
-3. 取得排空权的一方逐个取实例引用，解锁后在 `75919` 以原因 `8` 调 `FltpFreeInstance`（`70840`），再回表重查。遍历结束后，`75A0E` 调 `FltpWaitForRundownProtectionReleaseInternal`（`17800`）等卷自身的 `RundownRef`（`+0x8`）。
+3. 取得排空权的一方逐个取实例引用，解锁后在 `75919` 以原因 `8` 调 `FltpFreeInstance`（`70840`），再回表重查。每个实例仍须自行争取拆卸权；仅在 `TrackCompletionNodes` 非空时排空在途完成节点并等操作保护。遍历结束后，`75A0E` 调 `FltpWaitForRundownProtectionReleaseInternal`（`17800`）等卷自身的 `RundownRef`（`+0x8`）。
 4. 回到 `FltpCleanupDeviceObject`，[附加时记录的下接指针](#同步改名何时选定下接设备)（扩展 `+0x8`）非空才在 `48BD1` 调 `IoDetachDevice`，随后 `48BE0` 调 `IoDeleteDevice` 删除本层设备。
 
-**ReactOS 正式 115 源码对照**：FastFAT 根流的 `FreeRootWatch` 调 `FltpLeaveWatchedVolume`（`VolumeDetach.c:175–202,292–294`）。首次置 `Base.Detaching` 的调用者在 `PASSIVE_LEVEL` 直接调 `ReleaseEdge`，否则交 `EdgeThread`。`ReleaseEdge` 先调 `IoDetachDevice`，再排 `RetireFrame` 并置 `Detached`。调用者只等 `Detached`；`IoDeleteDevice` 在 `RetireFrame` 中执行（`108–141`）。[开发版退卷](FastFatIo.md#换了-vpb旧卷何时才删)还区分物理解附、实例清理及末引用。
+**ReactOS 正式 115 源码对照**：FastFAT 根流的 `FreeRootWatch` 调 `FltpLeaveWatchedVolume`（`VolumeDetach.c:175–202,292–294`）。首次置 `Base.Detaching` 的调用者在 `PASSIVE_LEVEL` 直接调 `ReleaseEdge`，否则交 `EdgeThread`。`ReleaseEdge` 先调 `IoDetachDevice`，再排 `RetireFrame` 并置 `Detached`。调用者只等 `Detached`；`IoDeleteDevice` 在 `RetireFrame` 中执行（`108–141`）。[开发版退卷](FastFatIo.md#换了-vpb旧卷何时才删)还区分物理解附、实例清理及末引用。按 Dev125，A 仍占旧卷打开数就能挡住删根，却不妨碍另一个合格卷柄显式卸卷。A 的普通请求到旧卷和私有 SET 在帧内未发，须分别判断。
 
 ## 正常卸载、强制卸载与注销
 
