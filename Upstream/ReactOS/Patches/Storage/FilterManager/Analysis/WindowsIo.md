@@ -2,11 +2,11 @@
 
 同一帧内，FltMgr 按实例高度从高到低调用操作前回调（pre），各层放行后才下发。约定的操作后回调（post）逆序执行。**在下述静态样本中，普通 post 见本层入参的浅副本和当前结果；未下发也可通知上层。**
 
-注册与查询见 [KernelReference.md](KernelReference.md)。追踪同目录改名，先看[低层拒绝](#同步改名在本帧完成)和[全层放行](#没有-post-的改名为何也会返回-status_pending)，再分辨[取消位](#取消位会阻止改名下发吗)、[同值标脏与原址改字](#同步改名只标-dirty-或原址改字)和 [post 里的另一次查询](#改名后谁另发查名请求)。这些判断来自宿主静态样本。文末 [Windows 客体记录](#windows-客体实际记录了什么)只观察了 CREATE，未跟踪 SET 或 Ctx。
+注册与查询见 [KernelReference.md](KernelReference.md)。同目录改名先问两件事：**原 SET 有没有发到下层，谁交回了什么结果？** 再看[取消位与等待](#取消位会阻止改名下发吗)、[首挂后的答复](#首挂改名由谁续办)、[同值标脏与原址改字](#同步改名只标-dirty-或原址改字)和[成功后另发的查名请求](#改名后谁另发查名请求)。下文改名取宿主静态样本；[客体 FAT16 记录](#windows-客体实际记录了什么)只实测了 CREATE，没有跟踪 SET 或原版 Ctx。
 
-**项目对照**见 [FastFatIo.md](FastFatIo.md)。正式 115 拒绝活动操作表。配套 Native FAT ON 下，Dev102 开放[单独普通 CREATE](FastFatIo.md#dev102-从初始化到实例发布)，其后补[关闭记录](FastFatIo.md#哪些打开能留下关闭记录)和[结束 pre、定长上下文](FastFatIo.md#dev106-和-dev107-怎样登记两张表)。到 Dev117，含 SET 的原版 Ctx 仍被整表拒绝，生产 SET 透传。[六步改动](FastFatIo.md#dev112-至-dev117-的六步改动)只涉及私有路径，入口没有生产调用方，`Unsent`、`Stopped`、`Worker` 均缺实际接手者。
+**项目对照**见 [FastFatIo.md](FastFatIo.md)。正式 115 拒绝活动操作表。配套 Native FAT ON 下，Dev102 开放[单独普通 CREATE](FastFatIo.md#dev102-从初始化到实例发布)，其后补[关闭记录](FastFatIo.md#哪些打开能留下关闭记录)和[结束 pre、定长上下文](FastFatIo.md#dev106-和-dev107-怎样登记两张表)。到累计 Dev121，含 SET 的原版 Ctx 仍被整表拒绝，生产 SET 透传。私有改名入口没有生产调用方，`Unsent`、`Stopped`、`Worker` 均缺实际接手者。
 
-[开发版证据](FastFatIo.md#开发版证据)分列源码与编译范围。[Dev102](FastFatIo.md#dev102-管理器的对象编译) 和 Dev107 各有一批管理器对象。Dev107 [首次投送前停止](FastFatIo.md#dev107-管理器的首次编译尝试)（0/92），[第二次四组实编](FastFatIo.md#dev107-管理器的四组对象编译)为 92/92、0 错误、250 条警告。整套 ABI 另审，未验证链接、装载或运行。Dev108–117 和各改名旁支尚未实编。
+[项目的改名示例](FastFatIo.md#dev117-的一次成功和一次重名)、[带取消位的路径](FastFatIo.md#dev120-真实完成后在原线程查名)和 [Dev121 的预约归还](FastFatIo.md#预约归还与原包消费)均为私有源码推演，未实测 ReactOS SET。版本范围见[开发版证据](FastFatIo.md#开发版证据)。
 
 ## 怎样复核证据
 
@@ -14,6 +14,7 @@
 * **静态样本**：AMD64 `fltMgr.sys`。宿主 Windows 11 Enterprise `26300.9974`，PE `10.0.26100.9974`（SHA-256 `5afe3647c4903af4f5d49cad57ee89bb136ab8f44d10db81fa95f85600e85dd8`），见[映像清单](KernelReference.md#which-binaries)；客体磁盘件 `10.0.26100.9278` 见文末。RVA 为十六进制，默认宿主，并列为 `宿主 | 客体`；`#` 后为十进制导出序号。
 * **符号**：宿主 `fltMgr.pdb` SHA-256 `2a906f8291210a2c19a055b484ede7dbd508ec9f7fbb2b75dc9f0232445535db`。两版 CodeView GUID 依次为 `3155AEBA-9797-B598-0D52-4AB5CF3FA01E`、`CADCB3C2-69E9-8E12-29AE-C5BCC52FC858`，均匹配各自 PDB；RSDS、DBI Age 均为 `1`，PDB 信息流 Age 为 `4`。
 * **定位**：按 `dumpbin /exports`、`/imports` 和 PDB `S_PUB32` 的节号、节内偏移核 RVA；宿主部分指令另经 IDA 与磁盘件互核。私名仅供定位，原型以 WDK 为准。调用链据静态材料推演，复核需另备 PE、PDB。FAT16 实测与 KD 核模块分属两轮，均未跟踪内部调用。
+* **导出槽的差异**：宿主 IDA 在导出地址表 `810E8`、`812B8` 两槽都读到零。序号和入口 RVA 以磁盘 PE 导出目录为准，再核入口字节和 PDB 符号：`#49 FltCompletePendedPreOperation` 在 `D1A0`，`#165 FltIsIoCanceled` 在 `198A0`。不据零值推断运行时绑定。
 
 ## 实例怎样收到 IRP
 
@@ -95,7 +96,7 @@ WITH 和 SYNCHRONIZE 均须登记 post。若仅登记 post，下行经过该层�
 
 两种[停点](FastFatIo.md#停在哪里谁还持有请求)都缺实际接手者。项目 i386、AMD64 普通内核栈总量分别为 `0x3000`、`0x6000`（`xdk/x86/ke.h:22,218–220`、`xdk/amd64/ke.h:23,184–186`），上游调用已占去一部分。
 
-两端均未见上述扩栈接口（含非 Ex 版）的实现或有效导出（`ntoskrnl.spec:590` 为注释）。`MmGrowKernelStack` 依赖已有预留，工作者槽供另一线程使用。缺少从首个 pre 前到各检查点的栈消耗上界，只测一次余栈无法保证两处都通过。
+两端均未见上述扩栈接口（含非 Ex 版）的实现或有效导出（`ntoskrnl.spec:590` 为注释）。`MmGrowKernelStack` 依赖已有预留，工作者槽供另一线程使用。缺少从首个 pre 前到各检查点的栈消耗上界，只测一次余栈无法保证两处都通过。另见 [Dev120 旁支的原线程调用层次](FastFatIo.md#原线程调用-post-时还在执行哪些函数)。
 
 ### 同步改名在本帧完成
 
@@ -108,7 +109,7 @@ WITH 和 SYNCHRONIZE 均须登记 post。若仅登记 post，下行经过该层�
 
 **最后一次写回**：`62A9–62B3/6356–6369` 仅当最终状态为 `NT_ERROR` 且当时 **IRP** 带 `IRP_INPUT_OPERATION`（`0x40`）才在 `6361` 清整个 `Information`。警告不触发。未证普通改名带该位，结论止于交回 I/O 管理器。项目的[本地拒绝](FastFatIo.md#低层拒绝改名)另有准入和用户结果规则。
 
-H.post 若返回 MORE，原线程在 `C214/C21C` 等 `#48` 退节点并唤醒，再从 `C224` 继续剩余 post，不重调 H。无同步承诺时，L 直接 COMPLETE 仍可本帧完成，L.pre 先挂起则原分派返 `STATUS_PENDING`，由答复者续办。未下发也可处理名称缓存，对照[改名下发前的处理](#没有-post-的改名为何也会返回-status_pending)。
+H.post 若返回 MORE，原线程在 `C214/C21C` 等 `#48` 退节点并唤醒，再从 `C224` 继续剩余 post，不重调 H。无同步承诺时，L 直接 COMPLETE 仍可本帧完成，[L.pre 先挂起](#首挂改名由谁续办)则原分派返 `STATUS_PENDING`，由答复者续办。未下发也可处理名称缓存，对照[改名下发前的处理](#没有-post-的改名为何也会返回-status_pending)。
 
 ### 成功截停改名与 Verifier
 
@@ -118,7 +119,7 @@ H.post 若返回 MORE，原线程在 `C214/C21C` 等 `#48` 退节点并唤醒，
 
 宿主 `10.0.26100.9974` 的 `FltpvVerifyPreOperationStatus`（RVA `7BED6–7BF79`，检查见 `7BF02–7BF5C`）按文件信息类减 10 取位。掩码 `0x4080000000000003` 的置位索引是 `0、1、55、62`，对应十进制类 **10、11、65、72**。非名称提供者成功截停这些类时，Verifier 可报告 `0x3C`。这是宿主静态分支；未观测实际触发，不能推出零售版必改返回码，也不能推出任意成功值都获准。
 
-项目的[两种本地成功](FastFatIo.md#本地完成能证明改名吗)也要区分：Dev110 的直接答复可有上层 post，从 Dev111 到 Dev117，首次挂起答复成功仍要求没有待调 post。另有[从 Dev111 分出的带上层 post 的旁支](FastFatIo.md#首挂成功还欠上层-post)。三者只放宽原答 `STATUS_SUCCESS / 0`，均不向 FastFAT 下发。下节的缓存次序取自 Windows 放行路径，不能外推到每次 COMPLETE。
+对照项目的[两种本地成功](FastFatIo.md#本地完成能证明改名吗)：Dev110 直接答复可有上层 post；Dev111 至 Dev117 首次挂起答复成功要求待调链为空。[累计 Dev118](FastFatIo.md#dev118-首挂成功后哪些层收到-post) 允许首挂 `COMPLETE / NULL`、`STATUS_SUCCESS / 0` 后由工作者还普通上层 post，仍是零下发。另有[原 Dev111 的独立旁支](FastFatIo.md#首挂成功还欠上层-post)。下节的缓存次序只取 Windows 放行路径。
 
 ### 没有 post 的改名为何也会返回 STATUS_PENDING
 
@@ -150,7 +151,7 @@ H.post 若返回 MORE，原线程在 `C214/C21C` 等 `#48` 退节点并唤醒，
 | `SYNCHRONIZE`（SYNC），已登记 post | `BDD1`，位 0 | `BDD1`，位 1 | `BE81` 起装成功、失败、取消都通知的完成例程。截住完成，由 pre 线程调一次正常 post，按最终结果恢复完成 |
 | `SUCCESS_NO_CALLBACK`（NO） | `BDD1`，位 0 | `BDD1`，位 1 | `BE4C` 起清原栈挂起标记、跳栈，原样返回下层派发值，无本层 post |
 
-**先辨认被读的字段。** `FltIsIoCanceled` 在 `198AD` 取原 IRP `+0x44` 的一字节。`+0x68` 才是 `CancelRoutine`。清栈位里的挂起标记、递增 `CurrentLocation`（`+0x43`）或安装下一栈的完成例程，都不会清掉该取消位。主动请求取消另有 `FltCancelIo → IoCancelIrp`（`2104`）。仅凭位值无法判断谁请求过取消、是否调用了例程或下层如何处理。
+**取消位只反映读取时的电平。** `FltIsIoCanceled`（`#165`）在 `198AD` 读原 IRP `+0x44` 的一字节。分开看 `CancelRoutine`（`+0x68`）、`PendingReturned`（`+0x41`）和 `IoStatus.Status / Information`（`+0x30 / +0x38`）。清栈位里的挂起标记、递增 `CurrentLocation`（`+0x43`）或安装下一栈的完成例程，都不会清掉该取消位。主动请求取消另有 `FltCancelIo → IoCancelIrp`（`2104`）。仅凭位值无法判断谁请求过取消、是否调用了例程或下层如何处理。
 
 **若进入本帧时已经是 1 呢？** 另取已经投递、实例在链、分配正常、无特殊 FO 起点上下文的普通路径。`CAA4 → 954B–955C` 绑定原包，`EC6A–ECD7/EE5B–EE7B` 取栈和缓冲，未把 Cancel 复制到 IOPB。`ADFB → B190` 选层，`B5F4` 预置 NULL，仍可到 `B70E` 调 pre。若客户照上表直接放行且位未变，仍可带 1 发送。这个比较不保证更上游一定投递，也不能由交还时的 1 断定是在 pre 内置位。
 
@@ -158,13 +159,40 @@ H.post 若返回 MORE，原线程在 `C214/C21C` 等 `#48` 退节点并唤醒，
 
 1. `FltpCancellableWaitForIo`（`DD50`）在 `DD6A` 把事件、空超时和原包交给 `FsRtlCancellableWaitForSingleObject`。从 `Cancel=1` 推不出这次等待的返回值。
 2. 等待返回 `STATUS_CANCELLED` 或 `STATUS_THREAD_IS_TERMINATING` 才在 `DD9C` 尝试 `IoCancelIrp`。不据其布尔返回值结案；`DDBC` 再以 KernelMode、非警醒、无超时等事件。取消尝试不保证事件会来。助手将取消转成 0，线程终止值原样带出；这里 `C1A5` 汇入 `BEFD`，两者都不代写 IOSB。
-3. 下层完成时，`13100` 的完成例程通知事件并返回 `STATUS_MORE_PROCESSING_REQUIRED` 截留原包。通知可早于派发返回。非挂起返回跳过上述等待，两路都由原 pre 线程在 `BF25` 处理完成，`CF68` 后取原 IRP 的实际结果。若 post 直接 FINISHED 且不改报，`62C1` 恢复完成一次。下层可以交回成功，也可以交回 `STATUS_CANCELLED`；位仍为 1 不会自动把前者改成后者。
+3. 下层完成时，`FltpSynchronizedOperationCompletion`（`13100`）在 `1310D` 通知事件并返回 `STATUS_MORE_PROCESSING_REQUIRED` 截留原包。通知可早于派发返回。非挂起返回跳过上述等待，两路都由原 pre 线程在 `BF25` 处理完成，`CF68` 后取原 IRP 的实际结果。若 post 直接 FINISHED 且不改报，`62C1` 恢复完成一次。下层可以交回成功，也可以交回 `STATUS_CANCELLED`；位仍为 1 不会自动把前者改成后者。
 
 **名称缓存另有三种影响。** 有[缓存恢复任务](#没有-post-的改名为何也会返回-status_pending)时，NO 也会装完成钩并固定返挂起。失效处理失败（`C0EB → BF51`）可在发前截停原 SET，SYNC 仍须回卷；若标准信息辅助查询返回取消，错误可来自另一个请求。名称提供者还有一条不同路径：`B8C4` 把 `0xC0000120` 当作缓存恢复参数，那里没有给原 SET 写取消终态。
 
 **同是 `C0000120`，先查来源。** `FltClearCancelCompletion` 换出空指针时可返回此值（`2169/2172`）；发前[标准链接查询](#标准链接查询何时改查类-5)若交回此错，不在转查类 5 的集合内，可使原 SET 尚未发就报错；原 SET 也可由下层真正完成为此错。反过来，原 SET 带 1 而成功时，正常 post 仍有机会[另查改后名称](#改名后谁另发查名请求)。这些都是分支条件，未测实际卷、取消竞争、例程执行或等待进展。
 
-**项目的三个时点。** 生产 SET 透传。Dev117 私有路径可在准备前、承诺同步后或 NO 直发前[拒绝带位的包](FastFatIo.md#同步改名遇到取消)。从 Dev114 分出的[未准备交还](FastFatIo.md#第一次准备前就见到取消)只把一次转发决定还给原方；从 Dev111 分出的[直接答复和查名](FastFatIo.md#直接答复后带取消位下发)才在限定条件下带位下发。这两条旁支不能拼成一次调用。
+**对照 ReactOS 私有入口。** Dev117 仍按[严格条件](FastFatIo.md#同步改名遇到取消)复核原包（Dev117 `DiskLifecycle.c:2397–2406,2544–2552,2612–2622,4361`）。[累计 Dev119](FastFatIo.md#dev119-原包带取消位怎样下发) 要求首检与临调均干净，才可能在单层直接答复后带 1 发送。SYNC 已承诺 post，遍历末见 1、提交前清回 0 仍拒发；Windows 上述分支未见这种历史检查。[准备前交还](FastFatIo.md#第一次准备前就见到取消)和[直接答复后带位下发](FastFatIo.md#直接答复后带取消位下发)的旧旁支各有自己的父本。
+
+### 首挂改名由谁续办
+
+**没有在先的同步承诺，早答和晚答都由调用 `FltCompletePendedPreOperation` 的线程续办。原 `FltpDispatch` 返回 `STATUS_PENDING`（`0x103`）。** 这里只据宿主 AMD64 静态推演。取已投递的外来 SET，类 10，UserMode、普通同步非警醒文件。同帧只有一个有效 pre，返回 `PENDING / NULL`，合法移交后用原 CBD 答一次。分配正常、余栈足，卷未开名称缓存。排除特殊 FO 起点、Dirty、改参、其他 post、取消例程、操作状态通知、名称提供者、事务、拆卸、重发及跟踪或 Verifier 干预。固定答复，分别取交还时原包 `Cancel=0`、`1`，至本帧交出前无其他写入。
+
+1. **标挂早于 pre。** `FltpPassThroughInternal` 在 `AD54–AD63` 给当前栈位的 `Control` 置 `SL_PENDING_RETURNED`。不能由此推定 `Irp->PendingReturned` 或 `Irp->Cancel` 已置。类 10 绕过 `AF9A/AFB2` 的自动同步，FO 同步和 UserMode 本身不置 `_IRP_CTRL.Flags` 的 `0x8`。
+2. **原分派看调用前的值。** `FltpPerformPreCallbacksWorker` 在 `B5ED/B5F0` 保存 Flags 和 `PendingCallbackNode`，`B70E` 调 pre。返回 `2` 后，`B774` 检查先存的 Flags 中的 `0x8`，位清就到 `BB9C` 取 `103`。通知链空，`AE02–AE12` 绕过 `AF1B`，原栈上的 `_IRP_CALL_CTRL` 没有 `ICCFL_DO_LEGACY_PROCESSING`。`C745 → C7A3 → C858 → C76F` 保留 `103`，不在 `C753` 再办一次。早答在原分派退出前，可早于 `B774`，甚至原分派返回前就完成；晚答在原分派退出后。这里不要求同线程重入，交还后客户不能再用 CBD。
+3. **答复线程看当前值。** `#49` 在 `D1CA` 由 `Data−0xE8` 找回 `_IRP_CTRL`，另建栈上的 `_IRP_CALL_CTRL`。`D237–D23D` 见同步位仍清，`D271` 调 `FltpInternalCompletePendedPreOperation`（`D3E0`），从挂起节点接手，`D484` 解释决定。两种答复都经 `D287/D290` 调 `FltpLegacyProcessingAfterPreCallbacksCompleted`（`BC70`），第三参为 1。直接答复由原分派在 `C749/C753` 传 0。
+
+| 决定 | 取消字节为 0 或 1 时，谁处理原包 | 栈位和返回 |
+|---|---|---|
+| 挂起后答 `NO / NULL`，不改 IOSB | 答复线程带原位在 `BDD1` 发一次，无本帧完成钩 | 保留本栈标记，复制到下一栈位；下层内联完成也在 `BE6F` 内部返 `103` |
+| 挂起后答 `COMPLETE / NULL`，先填 `STATUS_ACCESS_DENIED / 0` | 答复线程零下发，在 `BFE7` 以 `C0000022 / 0` 完成一次，无 post | `BFC0` 绕过 `BFC7` 清标记的指令，内部可返拒绝 |
+| 对照：直接答 `NO / NULL` | 原分派线程带原位在 `BDD1` 发一次，无本帧完成钩 | `BE4C–BE58` 清本栈标记、跳栈，原样传回下层派发值 |
+
+**同是 NO，为什么这次要复制栈位？** 挂答 NO 时 `D588` 置 `ICCFL_SKIP_STARTING_NODE`，`D5A1 → B253–B25B` 从后继继续，不重调本层。两条 NO 都经过 `C0C4`，缓存处理成功，无节点且 `_IRP_CTRL.Flags & 0x1000518` 为零。此时 `BE41/BE46` 才由第三参分路。非零转 `C1AA`，把当前栈位前 `0x38` 字节复制到低 `0x48` 的下一栈位，`C1D2` 清下一栈位的 `Control`。两路都在 `BE65` 释放控制块，保留外来 IRP。挂答时 `BDF7/BDFA → BE6F` 的返回值只在内部使用；`#49` 是 `VOID`。
+
+**拒绝如何保留原错？** `D9CF` 的 `STATUS_FLT_IO_COMPLETE` 只令下行停止。`BD46 → BF51` 跳过缓存失效和下发，`BF5B` 置私有位 `0x80`，`FltpPassThroughCompletionWorker` 在 `CF68/CF6A` 跳过旧 IRP 结果。`FltpProcessIoCompletion` 在 `655D–6580` 写回客户的整对结果，`BFE7` 调 `IofCompleteRequest`。上述两种挂答都不因取消位改写决定，均不走 `B786` 等答或 `C1A0` 等下层完成。`IofCallDriver` 本身仍可耗时；这里不能推定下层结果、I/O 管理器是否等待或用户所见终值。
+
+**另例：同帧先有上层 H 直接 `SYNC / NULL`。** H 已登记 post 且有节点，`D98F–D9C7` 置同步位。低层 L 才挂起。`Cancel` 为 0 或 1 时，无论放行还是拒绝，`#49` 都不走 `D271`，只在 `D2E7/D2F7` 存 `PendingStatus`（NO 为 1、COMPLETE 为 4）和空 `PendingCallbackContext`，`D303` 通知 `_IRP_CTRL.SyncEvent`（`+0x18`）。原 pre 线程走 `B786` 等决定，早通知可保留，未必阻塞；晚答指进入等待后才答，此时原分派仍在。`B78B–B79C` 取答，`C753` 传 0 续办，`BE76` 清原栈标记。
+
+* **L 答 NO**：原线程装 `FltpSynchronizedOperationCompletion`，发一次，`1310D` 通知并截停。下层派发返 `103` 才另走 `C1A0`，否则 `BEF1` 清事件。`BF25/CF6C` 取真实完成结果。
+* **L 拒绝**：零下发，只等答复，保留 CBD 的拒绝。
+
+两路都由原线程调 H.post。设它直接 FINISHED 且不改报，`FltpSynchronizeIoCleanup` 在 `6298` 保存终态，`62C1` 完成一次，原分派返回终态，拒绝时为 `C0000022`。
+
+两处等待都用 [FltpCancellableWaitForIo](#取消位会阻止改名下发吗)。只有等待返回取消或线程终止才尝试 `IoCancelIrp`，随后仍等相应事件。位值本身不能证明等过、等到或取消成功，`B78B/C1A5` 也不用等待返回值改 IOSB。项目的[首挂工作者与停点](FastFatIo.md#预约归还与原包消费)另有检查。
 
 ### 标准链接查询何时改查类 5
 
@@ -268,21 +296,25 @@ H.post 若返回 MORE，原线程在 `C214/C21C` 等 `#48` 退节点并唤醒，
 
 ### 改名后谁另发查名请求
 
-**原 SET 要等 post 交还。** 仍取宿主单层直接 SYNC，改用不编辑的 Ctx 源码作对照。下层完成只假定两种整对结果，客户不改报。`CF6C–CF79` 取实际结果，若有[普通流的缓存恢复任务](#没有-post-的改名为何也会返回-status_pending)，`D14B–D172` 在 `D17A` 回卷之前处理。再由原 pre 线程进入正常 post，直到 FINISHED、`655D–6580` 写回终对，`BF45 → 62C1` 才恢复原包。下层若先返 `103`，等待发生在取实际结果之前。
+**同一文件对象，分开跟踪原 SET 和查名 QUERY。** 两次各从已打开的 `\d\a.txt` 出发，类 10、目标叶 `b.txt`，不替换。按 [CtxPreSetInfo](https://github.com/microsoft/Windows-driver-samples/blob/bc620750290b6bd463a8168ade5e54255ab9cac7/filesys/miniFilter/ctx/operations.c#L649-L703) 取单层直接 `SYNC / NULL`，无编辑，发前缓存处理成功。假定原 SET 均带 `Cancel=1` 在 `BDD1` 交给下层。下表给定两种完成结果，`Information=0` 只作例值；未跟踪 Windows 文件系统如何裁决目标。
+
+`13100` 截住原 SET。下层派发若返 `103`，先[等这次完成](#取消位会阻止改名下发吗)。`CF6C–CF79` 取实际结果，若有[普通流的缓存恢复任务](#没有-post-的改名为何也会返回-status_pending)，`D14B–D172` 在 `D17A` 回卷之前处理。原 pre 线程在 `6AD8` 恢复本层入参，`6CE8–6CFF` 用同一 CBD、NULL 上下文和标志 0 调 [CtxPostSetInfo](https://github.com/microsoft/Windows-driver-samples/blob/bc620750290b6bd463a8168ade5e54255ab9cac7/filesys/miniFilter/ctx/operations.c#L757-L813)。
 
 | 下层给原 SET 的结果 | 正常重取流后 | 按 `CtxPostSetInfo` 源码推演 |
 |---|---|---|
-| 成功 `0 / 0` | `64D26` 清流名缓存，`64D44` 重新启用 | `operations.c:757 → 773`，取到 INSTANCE 才在第 800 行用同一 CBD 查规范名 |
-| 不替换重名 `C0000035 / 0` | 跳过成功清名，仍重新启用 | 也收一次 post，第 757 行即转出口，无这次查询 |
+| 目标不存在，改名成功 `0 / 0` | `64D26` 清流名缓存，`64D44` 重新启用 | `operations.c:757 → 773`，取到 INSTANCE 才在第 800 行用同一 CBD 查规范名 |
+| 已有另一文件，重名 `C0000035 / 0` | 跳过成功清名，仍重新启用 | 也收一次 post，第 757 行即转出口，无这次查询 |
 
 若发前失效失败，`C0EB` 只写 CBD 的状态，`BF51/BF5B` 保留本地结果，仍还同步 post。没有这一次 SET 下发，也不能给 `Information` 补零。另一个容易混淆的时点是下发前为缓存查类 54 或 5；下面查的是**成功后的名字**。
 
 1. **客户调用。** 样例用 `NT_SUCCESS` 和实例上下文决定是否询问 `NORMALIZED | QUERY_DEFAULT`，未先调 `FltIsIoCanceled`。`FltGetInstanceContext` 未命中可在 `E7D4–E805` 报 `STATUS_NOT_FOUND`。即使目标叶写在原缓冲里，也不能据它填写流名。
 2. **能否查询。** 假定 PASSIVE、APC 可用、无顶层 IRP、非分页、普通打开仍有效。`2390` 从本层 IOPB 取实例和 FO，`23E4/27ADC` 取 SET 属性，`2449/25B1` 的 POST 检查可过。沿这条放行路径，原 SET 入场已见 1、pre 后才见 1、带 1 下发后清回 0 或完成时才见 1，均未见仅因该位或其历史否决查名。这里比较的是给定时点的值，未据此认定谁置位或清位。另看拒绝路径：若顶层 IRP 非空、与原包不同且不满足例外，`241D → 2600/260C → 2623–2635` 可使 DEFAULT 在普通缓存查找前就得到 `STATUS_FLT_INVALID_NAME_REQUEST`。
 3. **命中还是另造包。** `2511 → 2980`。卷未开名称缓存时可造临时结果；开了也须匹配 FO、实例、大小写和改名时间。`2E4D` 命中直接交引用。未命中则退锁，有查询许可才在 `2ED0` 生成，成功后是否插入还要复核。若有下方名称提供者，`71E41–71E8A` 可转 `GenerateFileName`。只有一层 SET 回调不能排除这种提供者。
-4. **无提供者、活动 FO。** `53493 → 5BB80 → 71FC5 → 5CA98 → 5CCA0`，不直接用 `FO->FileName`。`5CD19–5CD74` 从卷取得下接设备，对同一 FO 优先查类 48。`FltpQueryInformationFile`（`637B0`）另建事件，`63812` 分配新 IRP，填 KernelMode、主码 05、独立缓冲、类和长度，`638F1` 直发。`168CC` 通知并截住查询包；挂起时 `63953` 等的是**新包**，`63904–63914` 取它的结果和长度并释放。原 SET 的取消位没有当作这次查询的取消参数。扩容及类 9 回退条件见[上文](#查名生成-io-与提供者缓冲)。
+4. **无提供者、活动 FO。** `53493 → 5BB80 → 71FC5 → 5CA98 → 5CCA0`，不直接用 `FO->FileName`。`5CD19–5CD74` 从卷取得下接设备，对同一 FO 优先查类 48。`FltpQueryInformationFile`（`637B0`）另建事件，`63812` 调 `IoAllocateIrpEx` 分配新 IRP，填 KernelMode、主码 05、独立缓冲、类和长度，`638F1` 直发。`FltpFsControlCompletion` 在 `168CC` 通知该事件并截住查询包；挂起时 `63953` 交给 `FltpCancellableWaitForIo` 的是**新包**，`63904–63914` 取它的结果和长度并释放。原 SET 的取消位没有当作这次查询的取消参数。扩容及类 9 回退条件见[上文](#查名生成-io-与提供者缓冲)。
 
-名称交给客户还须验长度、拼卷前缀并取得引用（`5CF16–5D049,539F8,53A6A–53A6E,2547–2555`）。查名失败，样例跳过更新，仍按原 SET 结果结束。查名成功也要分别核[共享流和两次打开](#同一文件的两次打开何时撤掉上下文)。本条 Windows 路径未通过普通 `IoQueryFileInformation` 再入；单凭 `fltMgr.sys` 不能确定 Windows IOP 当时的锁、用户 IOSB 或目录结果。另看 [ReactOS 的专用窗口](FastFatIo.md#同步-post-怎样取得新名)与[用户态的两个结果](FastFatIo.md#dev117-的一次成功和一次重名)。
+名称交给客户还须验长度、拼卷前缀并取得引用（`5CF16–5D049,539F8,53A6A–53A6E,2547–2555`）。若 QUERY 被取消或查名最终失败，样例跳过更新，[返回 FINISHED](https://github.com/microsoft/Windows-driver-samples/blob/bc620750290b6bd463a8168ade5e54255ab9cac7/filesys/miniFilter/ctx/operations.c#L1029-L1078)，不把查询错误写入 SET。查名成功也要分别核[共享流和两次打开](#同一文件的两次打开何时撤掉上下文)。两例都在 post 交还后才由 `655D–6580` 写回原 SET 终对，`BF45 → 62C1` 恢复原包一次。
+
+**比较查名条件。** 宿主这条路径未通过普通 `IoQueryFileInformation` 再入，也未见仅凭原 SET 取消位或其历史禁止查名。单凭 `fltMgr.sys` 无法确定 Windows IOP 当时的锁、用户 IOSB 或目录结果。项目 [Dev117 的专用查询](FastFatIo.md#同步-post-怎样取得新名)和 [Dev120 的五种采样](FastFatIo.md#dev120-真实完成后在原线程查名)均只发类 48；后者还须验证同包截留、实际交还和原线程的本轮 post。四个采样时点属于项目，不能据此推定 Windows 也逐点采样。
 
 ### 客户持有的同步查询
 
@@ -457,7 +489,7 @@ H.post 若返回 MORE，原线程在 `C214/C21C` 等 `#48` 退节点并唤醒，
 
 **另一次 KD 只核模块身份**：原模块列表两次未列 FltMgr。执行 `.reload /s fltmgr.sys;lm t m fltmgr;g` 后，AMD64 客体显示映射大小 `0x9A000`，可复现构建标记 `54AD72BC`（`evidence.json`，SHA-256 `79ca94e6d70e771352a007b2b1078b7a922c4a2e33f48c4d3ea695980193823a`）。两项与 `10.0.26100.9278` 参考磁盘件吻合；未列出不能判为未加载，标记不表示日期，也不足以证明整像相同。未观测函数执行。
 
-**尚待实测**：改参前后的 IOPB 和缓冲、直接或挂起拒绝改名、答复与 post 的线程、取消位、例程和等待结果、下发和完成次数、内核与用户结果；同流双开、拆卸、排空和末次释放；查名切片及下层请求。这次 FAT16 观察没有覆盖自有 CBD 同步查询、卷操作或刷新。结论不外推至其他文件系统、NT 5.2 或 i386。
+**尚待实测**：改参前后的 IOPB 和缓冲、直接或挂起拒绝改名、首挂早晚答与 post 的线程、栈位标记、取消位、例程、两处等待是否阻塞及其结果、下发和完成次数、内核与用户结果；同流双开、拆卸、排空和末次释放；查名切片及下层请求。这次 FAT16 观察没有覆盖自有 CBD 同步查询、卷操作或刷新。结论不外推至其他文件系统、NT 5.2 或 i386。
 
 [frames]: https://learn.microsoft.com/en-us/windows-hardware/drivers/ifs/filter-manager-concepts
 [cbd]: https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/fltkernel/ns-fltkernel-_flt_callback_data
