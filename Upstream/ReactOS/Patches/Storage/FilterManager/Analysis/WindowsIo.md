@@ -2,11 +2,11 @@
 
 同一帧内，FltMgr 按实例高度从高到低调用操作前回调（pre），各层放行后才下发。约定的操作后回调（post）逆序执行。**在下述静态样本中，普通 post 见本层入参的浅副本和当前结果；未下发也可通知上层。**
 
-注册与查询见 [KernelReference.md](KernelReference.md)。同目录改名先问两件事：**原 SET 有没有发到下层，谁交回了什么结果？** 再看[取消位与等待](#取消位会阻止改名下发吗)、[首挂后的答复](#首挂改名由谁续办)、[同值标脏与原址改字](#同步改名只标-dirty-或原址改字)和[成功后另发的查名请求](#改名后谁另发查名请求)。下文改名取宿主静态样本；[客体 FAT16 记录](#windows-客体实际记录了什么)只实测了 CREATE，没有跟踪 SET 或原版 Ctx。
+注册与查询见 [KernelReference.md](KernelReference.md)。同目录改名先问两件事：**原 SET 有没有发到下层，谁交回了什么结果？** 先沿[单层同步改名的下接设备](#同步改名何时选定下接设备)走一遍，再看[取消位与等待](#取消位会阻止改名下发吗)、[首挂后的答复](#首挂改名由谁续办)、[同值标脏与原址改字](#同步改名只标-dirty-或原址改字)和[成功后另发的查名请求](#改名后谁另发查名请求)。下文改名取宿主静态样本；[客体 FAT16 记录](#windows-客体实际记录了什么)只实测了 CREATE，没有跟踪 SET 或原版 Ctx。
 
-**项目对照**见 [FastFatIo.md](FastFatIo.md)。正式 115 拒绝活动操作表。配套 Native FAT ON 下，Dev102 开放[单独普通 CREATE](FastFatIo.md#dev102-从初始化到实例发布)，其后补[关闭记录](FastFatIo.md#哪些打开能留下关闭记录)和[结束 pre、定长上下文](FastFatIo.md#dev106-和-dev107-怎样登记两张表)。到累计 Dev123，含 SET 的原版 Ctx 仍被整表拒绝，生产 SET 透传。私有改名入口没有生产调用方，`Unsent`、`Stopped`、`Worker` 均缺实际接手者。
+**项目对照**见 [FastFatIo.md](FastFatIo.md)。正式 115 拒绝活动操作表。Native FAT 默认 OFF。配套开启后，Dev102 开放[单独普通 CREATE](FastFatIo.md#dev102-从初始化到实例发布)，其后补[关闭记录](FastFatIo.md#哪些打开能留下关闭记录)和[结束 pre、定长上下文](FastFatIo.md#dev106-和-dev107-怎样登记两张表)。到累计 Dev125，含 SET 的原版 Ctx 仍被整表拒绝，生产 SET 透传。私有改名入口没有生产调用方，`Unsent`、`Stopped`、`Worker` 均缺实际接手者。
 
-[项目的改名示例](FastFatIo.md#dev117-的一次成功和一次重名)、[带取消位的路径](FastFatIo.md#dev120-真实完成后在原线程查名)和 [Dev121 的预约归还](FastFatIo.md#预约归还与原包消费)均为私有源码推演，未实测 ReactOS SET。版本范围见[开发版证据](FastFatIo.md#开发版证据)。
+[项目的单开例](FastFatIo.md#单开时怎样核对-ctx-的记录)、[实际下发的两种结果](FastFatIo.md#dev117-的一次成功和一次重名)、[带取消位的路径](FastFatIo.md#dev120-真实完成后在原线程查名)和 [Dev121 的预约归还](FastFatIo.md#预约归还与原包消费)均为私有源码推演，未实测 ReactOS SET。版本范围见[开发版证据](FastFatIo.md#开发版证据)。
 
 ## 怎样复核证据
 
@@ -96,7 +96,32 @@ WITH 和 SYNCHRONIZE 均须登记 post。若仅登记 post，下行经过该层�
 
 两种[停点](FastFatIo.md#停在哪里谁还持有请求)都缺实际接手者。项目 i386、AMD64 普通内核栈总量分别为 `0x3000`、`0x6000`（`xdk/x86/ke.h:22,218–220`、`xdk/amd64/ke.h:23,184–186`），上游调用已占去一部分。
 
-两端均未见上述扩栈接口（含非 Ex 版）的实现或有效导出（`ntoskrnl.spec:590` 为注释）。`MmGrowKernelStack` 依赖已有预留，工作者槽供另一线程使用。缺少从首个 pre 前到各检查点的栈消耗上界，只测一次余栈无法保证两处都通过。另见 [Dev120 旁支的原线程调用层次](FastFatIo.md#原线程调用-post-时还在执行哪些函数)。
+两端均未见上述扩栈接口（含非 Ex 版）的实现或有效导出（`ntoskrnl.spec:590` 为注释）。`MmGrowKernelStack` 依赖已有预留，工作者槽供另一线程使用。缺少从首个 pre 前到各检查点的栈消耗上界，只测一次余栈无法保证两处都通过。[累计 Dev125](FastFatIo.md#dev125-同步改名何时少一层调用) 只在特定入口改变调用 post 时仍在执行的函数数目；[Dev120 的独立改动](FastFatIo.md#原线程调用-post-时还在执行哪些函数)另有自己的起点。
+
+### 同步改名何时选定下接设备
+
+**附加时记住下接关系，pre 前记住本层设备，临到下发才读它的下接指针。** 这是宿主 AMD64 映像的静态路径。取已经到达本帧的外来原 IRP：同步非警醒普通文件、非分页 SET、同目录类 10、不覆盖。当前栈、分派和卷记录指向同一本层设备。唯一 pre 直接答 `SYNCHRONIZE / NULL`，不标脏、不改参。取卷名称缓存关闭、无名称提供者、无特殊 FO 起点，分配和余栈充足，无挂答、取消、拆卸或重发。下文偏移和 RVA 均为十六进制。
+
+1. **附加时。** `FltpFsControlMountVolume`（`6D4F0`）在 `6D544–6D55A` 取挂载栈的 `Vpb->RealDevice`。挂载成功后，`6D7CF → FltpGetFsDeviceObjectAfterMount`（`19CE0`）在 VPB 锁内引用当时的 `Disk->Vpb->DeviceObject`，作附加目标 T。`6D8CE → FltpAttachDeviceObject`（`67060`）在 `670DA–670F8` 调 `IoAttachDeviceToDeviceStackSafe(D, T, &E->AttachedToDeviceObject)`。D 是本层卷设备，E 是它的扩展。成功时输出槽 `E+8` 指向 D **正下方**的设备 Lower，不能凭 T 断定 Lower 就是 T。`6D939` 归还 T 的临时引用。枚举已有卷也可经 `4996C/499CC` 附加；写槽的内核实现未核。
+2. **收到原 SET。** `FltpDispatch`（`C690`）经 `D+40 → E+50` 取卷 V，将 V 和原包交给栈上的 `_IRP_CALL_CTRL`（`C6CC–C6F4`）。`CAA4 → FltpAllocateIrpCtrlInternal`（`8F10`）先把 `V->DeviceObject` 存入 `_IRP_CTRL`（记作 K）的 `+68`（`942A/943A`）。外来 IRP 走 `9482 → 954B`，在 `9558` 存原包于 `K+30`。`955C → FltpMoveIrpToCallbackData`（`EC60`）取当前栈位置 S（`EC82`），`ECCB–ECD7` 用 `S+30` 的源 FO 填 `K+70`，用 `S+28` 的本层设备**覆盖 `K+68`**。另有 `S+18` 的目标父目录对象，对应 `ParentOfTarget`，本例为 NULL。
+3. **pre 放行后。** `B70E` 得 SYNC，`B7C8 → B7ED` 跳过改参处理，`B815 → D98F–D9C7` 保存 NULL、置同步位 `8`。遍历结束，`C753 → FltpLegacyProcessingAfterPreCallbacksCompleted`（`BC70`）。`BCAD → 7070` 本例在 `708D–70A3` 早退。类 10 仍在 `C0C4` 调 `FltpInvalidateNameCachingAllFrames`（`71FE0`），卷标志 `0x20` 未置，成功返回（`7200F–72016`）。`C0AE` 留下的是设备字段的**地址**，`C0E5 → BD5C` 才从该处取 D。`BE81–BEDB` 复制当前栈位置的前 `0x38` 字节并装同步完成例程。真正的调用参数见下表。
+
+| 指令位置 | 下发前的取值 |
+|---|---|
+| `BDC6` | `RCX = [RSI+40]`，由 D 取 E |
+| `BDCA` | `RDX = RBP`，仍是这次改名的原 IRP |
+| `BDCD` | `RCX = [RCX+8]`，取 Lower |
+| `BDD1` | `IofCallDriver(Lower, Irp)`，导入槽 `44518`，本例一次 |
+
+因此，不能用复制到下一栈位置的 `DeviceObject` 代替第一参。这里未见 pre 前按包另存并引用 Lower，也未见放行后从 FO、目标名或当前挂载重新选栈。改目标实例另有写 `K+68` 的路径（`FltpProcessDirtyData`，`13130` 内 `1352E–1353D`）；[置 Dirty](#同步改名只标-dirty-或原址改字)本身不能证明换过目标。
+
+#### 哪一份保护跨过了下发
+
+* **卷与实例的关系。** `FltpCreateVolumeDeviceObject`（`66850`）和 `FltpInitVolume`（`66A20`）把同一帧写到 `E+10`、`V+68`，`E+50` 指 V，`V+40` 指 D；`V+48` 另存并引用非空磁盘设备（`668E7–6695D/66B35–66B45/66E7D–66E8B`）。`67155 → FltpLinkVolume`（`67260`）将卷接入帧。`FltpInitInstance`（`5A5B0`）成功时，实例 I 引用卷和过滤器，存于 `I+40/+48`（`5A9E2–5AA3C`，对象保护见 `5E0F/5E19`）。
+* **操作的两份保护。** `FltpPerformPreCallbacksWorker`（`B190`）从该卷回调链取 I（`B201/B24D/B2C0`）。共享锁内在 `B378–B3B9` 对 `I+38` 的 `OperationRundownRef` 一次取两份，放锁后才调客户。预留的完成节点存回调节点和本层 `0x48` 字节的 IOPB 浅副本（`B50E/B55E–B5E5`）。`BA08 → FltpLinkCompletionNodeToInstance`（`DDE0`）见未标删，挂入 `ActiveList`（`DE89/DEBA/DF24–DF47`）。取后继时还一份（`BA69/BA74 → BB32–BB39`），另一份随节点跨过下发。
+* **正常完成。** `FltpSynchronizedOperationCompletion`（`13100`）通知并截停；仅下层派发返 `103` 才在 `C1A0` [等完成](#取消位会阻止改名下发吗)。`BF25 → FltpPassThroughCompletionWorker`（`CF40`）取原包实交的状态和全宽计数（`CF6C–CF79`）。`FltpPerformPostCallbacksWorker`（`6800`）确认未排空、摘链放锁（`69AF–6AB9`），再由保存的回调节点取 I，恢复本层副本和 FO，**这时**才由 `I->Volume->DeviceObject` 重写 `K+68`（`6AC8–6AEE`）。假设下层交 `0 / 0` 或重名 `C0000035 / 0`，两例都在 pre 线程调一次 post，同一 Data、本层对象、NULL、标志 0（`6B64–6B88/6CE8–6CFF`）。直接 FINISHED 后在 `6E0E → 6E28–6E41` 还第二份并退节点；若不改报，`655D–6580` 写回原结果，`6298/62C1/62CD` 恢复完成一次并返该状态。计数 0 取作例值，最后的清零条件见[本帧完成](#同步改名在本帧完成)。文件系统如何裁决、用户最终读到什么，仍须各自取证。
+
+**保护的界限。** 还完操作保护后，`629F → FltpFreeIrpCtrl`（`72C0`）仍经设备扩展取帧（`72CE–72F3`）。实例初始化时另有 `5ACD1 → FltpIsVolumeDetached`（`18A50`），`18A69–18AC8` 比较本层设备的栈底与磁盘当前 VPB 所指设备。在上述 pre 到下发之间未见逐包核 `Disk->Vpb == FileObject->Vpb`。未证每包另持帧引用、挂载被冻结或换 VPB 后原下接仍可用。[实例排空](#哪些完成节点可以直接清理)可先通知独立副本；[设备脱离](#卷设备脱离时谁拆实例)也另有时序。不能据这条正常路径替[项目中已答 SYNC 却未发的原包](FastFatIo.md#dev123-答应同步后仍未发出的改名)指定去向或终值。
 
 ### 同步改名在本帧完成
 
@@ -208,7 +233,7 @@ H.post 若返回 MORE，原线程在 `C214/C21C` 等 `#48` 退节点并唤醒，
 
 **公开约定。** [合法改参数][modify]须用 [`FltSetCallbackDataDirty`][dirty] 通知管理器。只改 [`IoStatus`][cbd] 无需标脏，但写入时机受限：pre 仅在即将返回 COMPLETE 时可改，正常 post 仅在即将返回 `FLT_POSTOP_FINISHED_PROCESSING` 时可改。**返回 NO、WITH、SYNC 或 PENDING 的 pre 都不能改 `Status` 或 `Information`。**
 
-**标志和内容分开看。** 宿主 Set（`19020`）置 CBD `Flags` 的 bit 31；[`FltClearCallbackDataDirty`][clear]（`1A400`）清位，[`FltIsCallbackDataDirty`][isdirty]（`12B10`）读当前位。仅置位也能读到真；清位不会恢复参数、缓冲内容或状态。下列副本布局和清位时点是版本观察。项目从 [Dev113](FastFatIo.md#dev112-至-dev117-的六步改动) 起只为单层直接 NO 增加了同值标脏的放行条件。
+**标志和内容分开看。** 宿主 Set（`19020`）置 CBD `Flags` 的 bit 31；[`FltClearCallbackDataDirty`][clear]（`1A400`）清位，[`FltIsCallbackDataDirty`][isdirty]（`12B10`）读当前位。仅置位也能读到真；清位不会恢复参数、缓冲内容或状态。下列副本布局和清位时点是版本观察。项目从 [Dev113](FastFatIo.md#dev112-至-dev117-的六步改动) 起只为单层直接 NO 增加了同值标脏的放行条件。另见 [Dev123 同步放行](FastFatIo.md#dev123-只标脏再直接要求同步)和 [Dev124 客户直接拒绝](FastFatIo.md#dev124-标脏后直接拒绝改名)，两者对结果来源的要求不同。
 
 两版 `_COMPLETION_NODE` 长 `0x80`，含 `InstanceLink +0x10`、`InstanceTrackingList +0x20`、`Context +0x28`、`DataSnapshot +0x30` 和 `Flags +0x78`。
 
@@ -417,7 +442,7 @@ H.post 若返回 MORE，原线程在 `C214/C21C` 等 `#48` 退节点并唤醒，
 **两版静态**：`FltpFreeInstance`（`70840 | 64C10`）按下列顺序退役。两次通知各要求对应回调非空且原因不为 `0xFFFFFFFF`。
 
 1. 标记回调删除（`70949 | 64CE2`），通知 TeardownStart（`70978 | 64D10`）。此时操作回调仍可执行，过滤器可恢复挂起操作（`fltKernel.h:1777–1792`）。
-2. **仅当 `TrackCompletionNodes`（实例 `+0x128`）非空时**，依次调 `FltpDrainActiveCompletions`（`709BF | 64D40`）、等待 `OperationRundownRef`（实例 `+0x38`，`709CA | 64D4B`）、还实例对跟踪结构的引用。
+2. **仅当 `TrackCompletionNodes`（实例 `+0x128`）非空时**，依次调 `FltpDrainActiveCompletions`（`709BF | 64D40`）、等待[跨下发的操作保护](#哪一份保护跨过了下发) `OperationRundownRef`（实例 `+0x38`，`709CA | 64D4B`）、还实例对跟踪结构的引用。
 3. 已有回调结束后通知 TeardownComplete（`70A4F | 64DB4`），归还实例引用，`70A92 | 64DDF` 调 `FltpObjectRundownWait`。宿主 `664D1/664D7` 等 `_FLT_OBJECT.RundownRef`（`+0x8`），与操作保护分开。随后清剩余关联（`71150/71186/712D3`）和实例上下文（`7135D–71362`）。
 
 ### 哪些完成节点可以直接清理
@@ -442,7 +467,7 @@ H.post 若返回 MORE，原线程在 `C214/C21C` 等 `#48` 退节点并唤醒，
 1. `48B7A` 起比对设备扩展首字段与 `0xF107`。命中卷扩展后，`48B8B` 从扩展 `+0x50` 取卷指针，`48BC3` 调 `FltpFreeVolume`（`75770`）。
 2. `757C5` 原子争置卷 `Base.Flags` 的 `FLT_OBFL_DRAINING`（`0x1`）。若卷已在排空，`757FD` 调 `FltObjectDereference` 还引用后退出 `FltpFreeVolume`，本次不再遍历实例或等卷排空。
 3. 取得排空权的一方逐个取实例引用，解锁后在 `75919` 以原因 `8` 调 `FltpFreeInstance`（`70840`），再回表重查。遍历结束后，`75A0E` 调 `FltpWaitForRundownProtectionReleaseInternal`（`17800`）等卷自身的 `RundownRef`（`+0x8`）。
-4. 回到 `FltpCleanupDeviceObject`，下层设备指针（扩展 `+0x8`）非空才在 `48BD1` 调 `IoDetachDevice`，随后 `48BE0` 调 `IoDeleteDevice` 删除本层设备。
+4. 回到 `FltpCleanupDeviceObject`，[附加时记录的下接指针](#同步改名何时选定下接设备)（扩展 `+0x8`）非空才在 `48BD1` 调 `IoDetachDevice`，随后 `48BE0` 调 `IoDeleteDevice` 删除本层设备。
 
 **ReactOS 正式 115 源码对照**：FastFAT 根流的 `FreeRootWatch` 调 `FltpLeaveWatchedVolume`（`VolumeDetach.c:175–202,292–294`）。首次置 `Base.Detaching` 的调用者在 `PASSIVE_LEVEL` 直接调 `ReleaseEdge`，否则交 `EdgeThread`。`ReleaseEdge` 先调 `IoDetachDevice`，再排 `RetireFrame` 并置 `Detached`。调用者只等 `Detached`；`IoDeleteDevice` 在 `RetireFrame` 中执行（`108–141`）。[开发版退卷](FastFatIo.md#换了-vpb旧卷何时才删)还区分物理解附、实例清理及末引用。
 

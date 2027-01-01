@@ -3,11 +3,12 @@
 打开 `\d\a.txt`，同目录改名为 `b.txt` 后关闭。按微软 Ctx 源码，若改名、查名和上下文操作都成功，流和本次打开记新名，文件上下文保留原有记录。**原版 Ctx 未运行。** 下文按样例追踪上下文。开发版的注册和收包示例另用受控的观察客户。
 
 * **正式线止于 [115](../Development/Reviews/115-FileStandardQuery.md)**。缺 `FltGetFileContext`、`FltSetFileContext` 两个导入名。下文的 Dev 号指隔离开发版，未合入正式线。
-* **改名先看入口。** 到累计 Dev123，含 SET 的原版 Ctx 仍被整表拒绝，生产 SET 透传，[私有入口](#dev111-的私有改名入口)没有生产调用方。用 [Dev117 的成功与重名](#dev117-的一次成功和一次重名)区分两次结果，再看 [Dev118 的本地完成](#dev118-首挂成功后哪些层收到-post)、[Dev119 的下发条件](#dev119-原包带取消位怎样下发)、[Dev120 的原线程查名](#dev120-真实完成后在原线程查名)和 [Dev121 的预约归还](#预约归还与原包消费)。[单开时的名字和引用](#单开时怎样核对-ctx-的记录)按原版样例推演；[准备前取消](#dev122-第一次准备前谁还能下发)和[只标脏的同步改名](#dev123-只标脏再直接要求同步)分别说明何时能交还输入、何时必须等下层完成。
+* **沿一次打开读。** [返柄后谁还持有文件对象](#单开返柄后谁还持有文件对象) → [原包实际下发后的成功与重名](#dev117-的一次成功和一次重名) → [单开时的名字和引用](#单开时怎样核对-ctx-的记录) → [末柄清理与最终关闭](#清理和关闭句柄文件对象和流何时结束)。中途若[显式卸卷](#显式卸卷后旧文件还能改名吗)，先分清哪一个请求到了文件系统。
+* **改名先看入口。** 到累计 Dev125，含 SET 的原版 Ctx 仍被整表拒绝，生产 SET 透传，[私有入口](#dev111-的私有改名入口)没有生产调用方。它还要求有人能接手未发、已停和工作线程上的请求。先看 [Dev118 本地完成](#dev118-首挂成功后哪些层收到-post)、[Dev119 下发条件](#dev119-原包带取消位怎样下发)、[Dev120 原线程查名](#dev120-真实完成后在原线程查名)和 [Dev121 预约归还](#预约归还与原包消费)。再看[准备前取消](#dev122-第一次准备前谁还能下发)、[只标脏的同步改名](#dev123-只标脏再直接要求同步)、[承诺后未发](#dev123-答应同步后仍未发出的改名)、[直接拒绝](#dev124-标脏后直接拒绝改名)和 [Dev125 的调用次序](#dev125-同步改名何时少一层调用)。
 * **哪些客户可以登记。** 同版 Native FAT ON 下，Dev102 开始接受[单独普通 CREATE](#dev102-从初始化到实例发布) 和空上下文，见[打开的四种走法](#dev102-普通打开的四种走法)。Dev104、105 补[关闭记录的来源](#哪些打开能留下关闭记录)，Dev106 接受有条件的结束 pre，Dev107 再接受[四类定长上下文](#dev106-和-dev107-怎样登记两张表)。默认 OFF 仍拒绝活动表。
-* **证据范围。** Dev108–123 的私有改名路径和各旁支均按源码推演，未实测 ReactOS SET。对照 [Windows 宿主静态路径](WindowsIo.md#取消位会阻止改名下发吗)时，另看[客体实际记录](WindowsIo.md#windows-客体实际记录了什么)：只观察了 CREATE。
+* **证据范围。** Dev108–125 的私有改名路径和各旁支均按源码推演，未实测 ReactOS SET；没有累计 Dev125 的编译、运行或功能验收结论。对照 [Windows 宿主静态路径](WindowsIo.md#取消位会阻止改名下发吗)时，另看[客体实际记录](WindowsIo.md#windows-客体实际记录了什么)：只观察了 CREATE。
 
-**行号读法。** 改名从原 Dev111 讲到累计 Dev123，旁支各用自己的行号，最后回看早期机制。Dev115 与正式 115 分属两条线。未另标版本的开发版行为和行号沿用 Dev90；[开发版证据](#开发版证据)列明适用范围。行号从 1 起，路径相对 ReactOS `Source`，管理器在 `drivers/filters/fltmgr`，FastFAT 在 `drivers/filesystems/fastfat`，内核在 `ntoskrnl`（`file.c`、`iofunc.c`、`irp.c`、`volume.c` 在 `io/iomgr`），原生私有头在 `sdk/include/reactos/drivers`。`@` 为项目导出序号，`#` 为 [Windows 序号](WindowsIo.md)。
+**行号读法。** 改名从原 Dev111 讲到累计 Dev125，旁支各用自己的行号，最后回看早期机制。Dev115 与正式 115 分属两条线。未另标版本的开发版行为和行号沿用 Dev90；[开发版证据](#开发版证据)列明适用范围。行号从 1 起，路径相对 ReactOS `Source`，管理器在 `drivers/filters/fltmgr`，FastFAT 在 `drivers/filesystems/fastfat`，内核在 `ntoskrnl`（`file.c`、`iofunc.c`、`irp.c`、`volume.c` 在 `io/iomgr`），原生私有头在 `sdk/include/reactos/drivers`。`@` 为项目导出序号，`#` 为 [Windows 序号](WindowsIo.md)。
 
 ## 先有卷和实例，才有可选的层
 
@@ -91,7 +92,7 @@ Ctx 的[操作和上下文表][tables]为 CREATE、SET 登记 pre/post，为 CLE
 
 `iomgr/file.c:IopParseDevice` 构造 CREATE 请求包（IRP），持文件对象（FO）和安全上下文。Dev90 从普通 `Interface.c:FltpCreate` 转 `CreateOwner.c:FltpDispatchOwnedCreate`。Dev97 起，目标配置下只在原解析的首次派发尝试接管。先分清两笔保护：解析器持有本次打开的 VPB 引用，帧另外保护选中的卷和实例。
 
-**115 的 VPB 引用**。从原盘打开已挂载、未锁定卷上的普通文件，`IopParseDevice` 先给原设备计数加一，`IopCheckVpbMounted` 在锁内给当前 VPB 加一。`FatSetFileObject` 把同一 VPB 写入 FO，未再加数。若相关设备与派发目标相同，解析器也不换账。`FILE_OPEN` 正常缺叶时清 FO 的设备指针，退 FO、原设备和 VPB，不发 CLEANUP/CLOSE；成功则末柄清理不扣 VPB，删除 FO 时先扣 VPB 再发 CLOSE，通常在完成后才退原设备（115 `file.c:141–169,413,667–688,1121–1159,1266–1281,1423–1425,1476–1488,1539`、`volume.c:134–151`、`filobsup.c:126–162`）。
+**115 的 VPB 引用**。从原盘打开已挂载、未锁定卷上的普通文件，`IopParseDevice` 先给原设备计数加一，`IopCheckVpbMounted` 在锁内给当前 VPB 加一。`FatSetFileObject` 把同一 VPB 写入 FO，未再加数。若相关设备与派发目标相同，解析器也不换账。`FILE_OPEN` 正常缺叶时清 FO 的设备指针，退 FO、原设备和 VPB，不发 CLEANUP/CLOSE；成功则末柄清理不扣 VPB，删除 FO 时先扣 VPB 再发 CLOSE，原设备体的打开计数只减一次，带 `DO_NEVER_LAST_DEVICE` 在发送前减，否则在删除尾部减（115 `file.c:141–169,413,667–688,1121–1159,1266–1281,1423–1425,1476–1488,1539`、`volume.c:134–151`、`filobsup.c:126–162`）。
 
 Dev90 `DiskLifecycle.c:3859–3885,4035–4160` 持共享锁由高到低选层。这里说的是选层：115 只看首行且要求零标志，其公开注册入口已拒绝活动表。Dev90 查到 CREATE 或 END，非分页打开可选 `SKIP_PAGING_IO`，跳过 `SKIP_NON_DASD_IO`。无订阅则透传。
 
@@ -140,6 +141,20 @@ IOP 复核新 FO、原包、同一 VPB、独占相邻设备、路由大小和槽
 3. **Dev105 的零层挂起观察另看原值。** 首轮 `FILE_OPEN` 的原始选项在特权处理前恰为 `0x60`，当前顶槽 `0x01000060`、完整选项仍为 `0x60` 才可给观察输出槽。`0x4060 → 0x60` 仍可内联观察，却没有该挂起路径。满足这些条件、零 CREATE 层且有可选 CLOSE 时，帧持绑定保护，下发前把观察记录交给完成例程和 IOP 各持一份。帧不等；完成例程趁 IRP 还在，核身份、取消、精确成功和全宽 `Information=1`，合格才记 FCB、CCB 地址，见挂即向上传播。原线程等 FO 事件，复核内核 IOSB、原盘、VPB 和打开身份，从空指针首次发布 FO 上下文容器（FOCX）。不再读可能已释放的 IRP。观察引用 `2 → 1 → 0`，最后一份归还时才释放前缀和绑定保护；观察失败不改打开结果（`file.c:387–393,465–509,567–569,1268–1292,1355–1358`、`CreateOwner.c:2732–2812,2847–2878`、`fsrtl/filtrctx.c:291–316`）。
 
 **再复制一柄，另留一份 FO 引用。** 取表中第二行，复制不再 CREATE。首关、末柄、退尽引用时累计结束 pre 为 `0/0 → 1/0 → 1/1`。打开时只记来源，不预留接收 CLOSE 的实例。[原解析、三项输出和真末柄](#没有客户柄槽怎样证明是这次打开)齐备后，删除还要有清理位和相同的盘、VPB、FCB、CCB。记录 `01 → 05 → 0D → 1D → 00`，最后一次比较交换已消费它，随后撤层或路由失准也不重投。CLEANUP 独立选层，不要求这份记录。表中 `1/0` 的两例仍各向 FastFAT 送一次 CLEANUP 和普通 CLOSE（`file.c:1563–1570,1788–1797,1965–2001,2893–2991,3595–3635`、`fsrtl/filtrctx.c:411–540`）。
+
+### 单开返柄后谁还持有文件对象
+
+取本文的 `\d\a.txt`。在已挂载的固定盘上用完整设备路径 `NtOpenFile`，已有普通缓存文件，`FILE_OPEN`，同步非警醒、非目录，访问 `DELETE | SYNCHRONIZE`，共享读、写、删除。打开内联成功，单柄，无额外持有。按 Dev124 配套 Native FAT ON（内核 WS03 SP4，帧 SP1），设挂载与直接附加关系保持不变。**同一柄改名，仍是同一次打开，却要另取这次请求的设备引用。**
+
+`FO.DeviceObject` 指原盘，等于卷参数块 `VPB.RealDevice`；`FO.Vpb` 指本次打开的 VPB。`VPB.DeviceObject` 是 FastFAT 卷设备 Lower，正上方为帧设备 Frame。`FatSetFileObject` 把文件控制块 FCB、本次打开专用的 CCB 分别放入 `FsContext`、`FsContext2`；由 FCB 找到卷控制块 VCB。下表只计本次打开和请求的贡献，挂载、附加、根流观察和卷发布原有的引用另计。
+
+| 观察处 | FO 对象头 `PointerCount / HandleCount` | 原盘设备体与 VPB 的 `ReferenceCount` | 本次请求临时引用的 Lower、Frame | FastFAT |
+|---|---|---|---|---|
+| 用户刚收到柄 | `1 / 1` | 各 `+1` | 各 0 | 一个 CCB；`FCB.OpenCount`、`FCB.UncleanCount`、`VCB.OpenFileCount` 各 `+1` |
+| 同柄 SET 即将推进首槽（`iofunc.c:136` 前） | `3 / 1`，`Busy=TRUE` | 仍各 `+1` | 各 `+1` | 沿用上述打开和共享登记 |
+
+1. `IopParseDevice` 成功交出 FO 时，初始引用和名字查找交出的一份并存。建柄沿用后者；`IopCreateFile` 写出结果后还初始份。解析用的 Lower、Frame 已由 `IopReleaseFatParseTarget` 归还。可选关闭记录存的地址只用来核身份（`file.c:160–186,344–392,864–896,1270–1284,1355–1358,1520–1535,1556–1573,3526–3532,3600–3643`、`volume.c:135–150`、`ob/obhandle.c:1587–1596,1651–1662,2698–2729,2754–2768`、`CreateOwner.c:2680–2694,2965–2976`）。
+2. 已有 FCB 和新建 FCB 两路都只为这次打开加一次数。`NtSetInformationFile` 查柄和 `IopLockFileObject` 各多持一份 FO 指针。`IoGetRelatedDeviceObject` 先找栈顶；`IopTryNativeReadSet` 在 VPB 锁内核挂载并引用 Lower，放锁后在 I/O 数据库锁内核直连和路由、引用 Frame。随后才交[原五参](#同目录改名同步-post-的结果从哪里来)（`create.c:3698–3712,3824–3837,4728–4737,4791–4810`、`filobsup.c:133–162,241–242,288–297`、`iofunc.c:92–145,3267–3299,3508–3515`、`include/internal/io_x.h:12–45`）。[归还的时点](#清理和关闭句柄文件对象和流何时结束)各不相同。
 
 ### 同一文件的两次用户打开
 
@@ -244,25 +259,25 @@ Dev101 `CreateOwner.c:2417–2487,2522–2594` 只认真实下层 `STATUS_SUCCES
 | CLOSE 摘 H 后排队 | 槽引用随链接交给工作者，工作者归还时才减一（Dev107 `Interface.c:313–315`、`InstanceContext.c:2827–2837,2861–2872`） | `4 → 4 → 3` |
 | 实例退出 | TeardownComplete 取还 I；本例再依次退 S、F、I（`CtxInit.c:1030–1059`，Dev107 `DiskLifecycle.c:252–276`、`InstanceContext.c:570–579,2373–2392`） | `3 → 4 → 3 → 2 → 1 → 0` |
 
-若每次 Set 后立刻 Release，峰值只有 5。样例在统一出口归还已取得的引用，中途失败也不会撤销已经装好的槽。本例中，H 工作者先归还链接持有的 FOCX 引用，FO 最终清理时再还一份，容器引用数为 `2 → 1 → 0`；FastFAT 延迟关闭使 FCB 留到实例退出。若先拆流、仍有外借或工作项未完，释放次序和归零时点都可能改变（Dev107 `fsrtl/filtrctx.c:547–600`、`close.c:589–596,1093–1131`、`InstanceContext.c:2313–2392,2798–2900`）。
+若每次 Set 后立刻 Release，峰值只有 5。样例在统一出口归还已取得的引用，中途失败也不会撤销已经装好的槽。表中取 H 工作者先还链接所持的 FOCX 引用，`IopDeleteFile` 在 CLOSE IRP 完成后经 FsRtl 再还 FO 所持的初始一份，容器引用数为 `2 → 1 → 0`。IOP 不等工作项，两份也可倒过来还。本例取 FastFAT 延迟关闭，FCB 留到实例退出。若先拆流、仍有外借或工作项未完，释放次序和归零时点都可能改变（Dev107 `file.c:1985–2033`、`fsrtl/filtrctx.c:49–58,547–600`、`nativefathandle.h:59–79`、`close.c:589–596,1093–1131`、`InstanceContext.c:2313–2392,2798–2900`）。
 
 ## 同目录改名：同步 post 的结果从哪里来
 
 [CtxPreSetInfo](https://github.com/microsoft/Windows-driver-samples/blob/bc620750290b6bd463a8168ade5e54255ab9cac7/filesys/miniFilter/ctx/operations.c#L649-L739) 只为 Rename（类 10）和 RenameEx（类 65）直接返回 `FLT_PREOP_SYNCHRONIZE`，要求正常非排空的 IRP post 在**执行本层 pre 的线程**、至多 APC_LEVEL 运行。它不写完成上下文；项目私有路径预置 NULL（Dev111 `CreateOwner.c:1933–1944`），仍须调 post。这对样例回调不改 IOPB 或 `IoStatus`，也不调用三个 Dirty 接口。其他 SET 直接放行，不要 post。同步 FO、同步 post 和下层内联完成各有独立条件。
 
-**先分开登记和收包。** 115 的原生 READ/SET 路由只接普通 READ、SET Basic（40 B）和 EOF（8 B）。开发版增加同目录单叶 `FileRenameInformation`（类 10），不含 Ex。Dev111 至 Dev123，能暂存 SET 行、就绪线程能收包，都不能让[原版 Ctx 的操作表](#dev106-和-dev107-怎样登记两张表)通过。Dev123 的 `FltpActiveRowsReady`（`Filter.c:256–286,391–400,499–506`）在捕获和复核时筛选，原表在读取首行上下文类型前就报 `STATUS_NOT_SUPPORTED`。假设已登记并附加，只要生产 SET 仍透传，改名 pre、post 都是 0 次。即使改名成功，打开时存下的流名和柄名也不会随之更新。
+**先分开登记和收包。** 115 的原生 READ/SET 路由只接普通 READ、SET Basic（40 B）和 EOF（8 B）。开发版增加同目录单叶 `FileRenameInformation`（类 10），不含 Ex。Dev111 至 Dev125，能暂存 SET 行、就绪线程能收包，都不能让[原版 Ctx 的操作表](#dev106-和-dev107-怎样登记两张表)通过。Dev125 的 `FltpActiveRowsReady`（`Filter.c:256–286,391–400,499–506`）在捕获和复核时筛选，原表在读取首行上下文类型前就报 `STATUS_NOT_SUPPORTED`。假设已登记并附加，只要生产 SET 仍透传，改名 pre、post 都是 0 次。即使改名成功，打开时存下的流名和柄名也不会随之更新。
 
 **[WDK 约定](WindowsIo.md#每层留下什么)**：pre 返回 NO、WITH、SYNCHRONIZE 或 PENDING 都不得改 `IoStatus.Status` 或 `Information`。只有即将 COMPLETE 的 pre 或即将 FINISHED 的正常 post 可以改 `IoStatus`，仅改这一项无需标脏。下文的差异检测和回滚是项目处理异常输入的办法。
 
-**生产调用顺序（Dev111 至 Dev123，行号取 Dev117，另注者除外）。** 以同目录 `a.txt → b.txt` 为例：
+**生产调用顺序（Dev111 至 Dev125，行号取 Dev117，另注者除外）。** 以同目录 `a.txt → b.txt` 为例：
 
 1. 用户态调用 `NtSetInformationFile` 做类 10 改名，句柄须有 `DELETE`。共享删除只解决共享冲突，前面双开例中的读权限不够（`iofunc.c:3267–3274`、`ntoskrnl/include/internal/io_i.h:161–173`）。I/O 管理器（IOP）锁同步文件对象（FO），清完成事件，捕获输入到系统缓冲。类 10 且无目标父目录打开时才尝试原生改名。叶名限 1–255 个 WCHAR，无根句柄、斜杠、反斜杠、冒号、NUL、`.` 或 `..`，替换位合法且一致。文件系统仍要裁决名称（`iofunc.c:3291–3300,3348–3401,3491–3515`、`nativefatreadset.h:126–157`）。`FileNameLength` 不计尾零。只改成一个 WCHAR 时，头和名字合计 14 / 22 B，整份 `Length` 仍至少要 16 / 24 B（i386 / AMD64），否则 IOP 在派发前就报 `STATUS_INFO_LENGTH_MISMATCH`（`iofunc.c:3210–3238`、`ntoskrnl/include/internal/io_i.h:69–81`、`sdk/include/xdk/iotypes.h:5887–5892`）。
 2. `IopTryNativeReadSet` 核原用户线程、包形、挂载和直连，取 Lower、Frame 引用，推进顶槽，直调路由表中的 `FromProducer(Frame, Irp, File, Lower, SourceMajor)`。末参是主码。表头是普通派发和这个五参入口；全表另有三个打开相关指针（`iofunc.c:43–145`、`VolumeDetach.c:43–46`、`nativefatreadset.h:55–117`）。
-3. `FltpDispatchNativeReadSet` 分出 CLEANUP/CLOSE 后，就绪 SET 在 `Interface.c:397` 直达 `FltpForwardReadSet(Lower, Irp, NULL)`，跳栈下传一次，无私有 pre、完成钩或 post。失配走普通派发。返回后 IOP 退两份设备引用。第 138 行的派发交出实际 `NTSTATUS`；`iofunc.c:144–145` 传出它并由 **`IopTryNativeReadSet` 返回 TRUE**，表示已派发，哪怕下层报错或挂起也不再发（`Interface.c:377–399`、Dev111 `ReadSetCompletion.c:366–372`，Dev117 为 `396–401`，Dev120–122 均为 `472–478`，Dev123 为 `492–498`）。
+3. `FltpDispatchNativeReadSet` 分出 CLEANUP/CLOSE 后，就绪 SET 在 `Interface.c:397` 直达 `FltpForwardReadSet(Lower, Irp, NULL)`，跳栈下传一次，不建 SET 快照，无私有 pre、完成钩或 post。失配走普通派发。派发一返，IOP 先还 Frame、再还 Lower 的临时引用。`iofunc.c:138–145` 把派发实值写入 `SendStatus`，**`IopTryNativeReadSet` 返回 TRUE** 表示已派发，报错或挂起都不再发（`Interface.c:377–399`、Dev111 `ReadSetCompletion.c:366–372`，Dev117 为 `396–401`，Dev120–122 均为 `472–478`，Dev123–125 均为 `492–498`）。到 Dev125，`FltpDispatchReadyRename` 仍只在 `Interface.c:340–371` 定义、`SetSnapshot.h:1121–1134` 声明，三种接手责任见 `SetSnapshot.h:1093–1114`。若按私有约定标挂并发布，续办方沿用[原快照](#三种改名谁把原包交回-iop)，不接手 IOP 的这两份引用。
 
 ### 单开时怎样核对 Ctx 的记录
 
-**两例各从首次打开开始。** 按[微软 Ctx][tables] 和 Dev123 私有源码推演，假设登记、附加、首发及接手都已接通。已有普通文件 `\d\a.txt`，单实例，FILE、STREAM 槽起初为空。以 `FILE_OPEN` 同步非警醒打开，取得有 `DELETE` 权限的句柄，再改为同目录的 `b.txt`，不覆盖。目标叶 10 B，整份取 22 / 30 B。无取消、编辑、额外引用或 post 改报，所需的查名及上下文操作均成功。原版 `CtxPreSetInfo` 直接答 `SYNC / NULL`，**不标脏**。各次 post 都在原线程调用一次，后两参为 NULL、0，返回 FINISHED。
+**两例各从首次打开开始。** 按[微软 Ctx][tables] 和 Dev123 私有源码推演，假设登记、附加、首发及接手都已接通。沿用[单开例](#单开返柄后谁还持有文件对象)的条件，单实例，FILE、STREAM 槽起初为空。把 `\d\a.txt` 改为同目录的 `b.txt`，根柄为空，不覆盖。叶名 5 个 WCHAR、10 B，不含尾零。加 `FileName` 前的 12 / 20 B，整份声明恰为 22 / 30 B（i386 / AMD64）。无取消、编辑、额外引用或 post 改报，所需的查名及上下文操作均成功。原版 `CtxPreSetInfo` 直接答 `SYNC / NULL`，**不标脏**。各次 post 都在原线程调用一次，后两参为 NULL、0，返回 FINISHED。
 
 | 本次操作 | pre 决定；正常 post 入口的 `Status / Information` | post 内直接调用 Flt 接口次数；另发类 48 次数 | post 返回后仍关联的对象 |
 |---|---|---|---|
@@ -270,9 +285,13 @@ Dev101 `CreateOwner.c:2417–2487,2522–2594` 只认真实下层 `STATUS_SUCCES
 | 目标空闲，实际更名成功 | SYNC；`0 / 0` | 12；1 | 实例和 FILE 不变；原 STREAM 改存新名，H₀ 引用归零，新 H₁ 存新名 |
 | 已有另一个 `b.txt` | SYNC；`C0000035 / 0` | 0；0 | `operations.c:757` 见失败即转出口。四个对象和内容均不变 |
 
-改名成功一例，打开和改名各查一次，都用当次原 CBD、同一 FO 和 `0x101`。旧名、新名均为卷设备名拼接类 48 实返的卷内路径，按实际大小写比较。例中路径各 16 B，**查询包**各交 `Information=20`（含 4 B 头），原 SET 的 `Information` 仍为 0。两个名字等长。还须核对同一 FO、FCB 和目录项：成功时源项消失、目标指向原文件；重名时两项不动。见[文件系统的两种结果](#dev117-的一次成功和一次重名)（Dev123 `QueryPostNameInformation`、`GetNormalizedName`，`InstanceContext.c:1794,1816–1874,1936–1952,2006–2048`；`FatQueryNameInfo`，`fileinfo.c:558–563,683,1572–1653`）。
+**先认原包。** 这里假设第 3 步在透传前改走私有同步路径。顶槽 `FileObject` 和 IOPB 的 `TargetFileObject` 都是源 FO；`SetFile.FileObject` 和 `ParentOfTarget` 则都为空。沿用原父目录，覆盖位从栈取，名字从原系统缓冲取。令 `N=StackCount`，从槽 0 数，`CurrentLocation / 当前槽` 在帧、FastFAT、同包截停处依次是 `N / N−1 → N−1 / N−2 → N / N−1`。已退的下槽部分字段已清；重名还在槽 0 留错，顶槽仍保留原参数。恢复完成才清顶槽。两例均取内联完成、顶槽未挂，重名也要交 post，用户 IOSB 却可仍是原值，见[系统服务的收尾](#同步文件怎样收到改名结果)（Dev123 `iofunc.c:134–145,3367–3369,3465–3515`、`DiskLifecycle.c:1683–1691,2464–2471,2810–2838,3800–3814,4399–4421`、`ReadSetCompletion.c:73–97,139–150,178–194,238–257`、`irp.c:1290–1333,1373–1457`）。
 
-调用次数含样例辅助函数里的 Get、分配、Set 和释放，不计 Setup 或管理器内部调用。成功的 `CtxPostSetInfo` 先取实例、查名、取流，锁内改名；再分配 H₁，REPLACE 交出 H₀ 的旧引用，样例先还 H₀ 再写 H₁，最后只取已有 FILE。上下文引用合计从 4 份增至峰值 8 份，出口还实例、文件、流、H₁ 后各留 1 份，最后还名称。两种 SET 都不改变流的 Create / Cleanup / Close 计数 `1 / 0 / 0`（`filesys/miniFilter/ctx` 下 `operations.c:68–401,649–703,757–824,852–995,1029–1078`、`context.c:78–210,248–279,319–451,489–519,618–756,795–826`）。
+**再认文件。** 真正改名成功，源目录项消失，目标指向原文件。`FatSetRenameInfo` 更新同一 FCB 的目录偏移和名称，置 `FO_FILE_MODIFIED` 和同一 CCB 的 `CCB_FLAG_USER_SET_LAST_WRITE`。管理器复核 FCB、CCB 和挂载身份，允许这些内容变化。源 `FO.FileName` 在这条路径未改写。重名在这些写入前返回，两项不动。对照[两种结果的下行与恢复](#dev117-的一次成功和一次重名)（Dev123 `fileinfo.c:2935–2944,3106–3132,3375–3379,3506–3509,3746–3796,3892–3921`、`DiskLifecycle.c:1951–1980,2050–2056,2412–2433`）。
+
+**最后认查名包。** 设父目录缓存为 `\d`、无异名隧道，按实际大小写取名。`FatConstructNamesInFcb → FatSetFullNameInFcb` 重建现名；父前缀未缓存时通知或查询还可逐级补建。打开和改名成功各用当次原 CBD、同一 FO、`0x101` 查一次。SET 的正常 post 在原线程最内层窗口命中 `FltpTryPostRenameName`，此时同步 FO 仍忙。`QueryPostNameInformation` 另建 KernelMode 类 48 QUERY（主次码 `05/C0`），直发固定的 Lower，等自己的事件、读自己的 IOSB。`FatQueryNameInfo(..., TRUE, ...)` 给出的卷内名 `\d\b.txt` 长 `4+2+10=16` B，首缓冲 512 B，剩 492 B，**查询包交 `0 / 20`**（含 4 B 头）。原 SET 的 `0 / 0` 不变。重名时没有这次 QUERY，也没有它的返回值（Dev123 `create.c:6766–6825`、`namesup.c:258–282,428–495,557–613`、`fatprocs.h:2169–2187`、`fileinfo.c:534–564,664–695,1572–1653`、`InstanceContext.c:1691–1794,1816–1883,1930–1952,2006–2048,2114–2195`）。
+
+调用次数含样例辅助函数里的 Get、分配、Set 和释放，不计 Setup 或管理器内部调用。成功的 `CtxPostSetInfo` 先取实例、查名、取流，锁内改名；再分配 H₁，REPLACE 交出 H₀ 的旧引用，样例先还 H₀ 再写 H₁，最后只取已有 FILE。上下文引用合计从 4 份增至峰值 8 份，出口还实例、文件、流、H₁ 后各留 1 份，最后还名称。例如卷名 `\Device\HarddiskVolume1` 占 46 B，两个完整名都占 62 B，首个不同字节在偏移 52。流和 H₁ 各有独立副本，按长度读，不依赖尾零。两种 SET 都不改变流的 Create / Cleanup / Close 计数 `1 / 0 / 0`（`filesys/miniFilter/ctx` 下 `operations.c:68–401,649–703,757–824,852–995,1029–1078`、`context.c:78–210,248–279,319–451,489–519,558–575,618–756,795–826,866–883`、`support.c:64–82`；Dev123 `InstanceContext.c:2662–2711,3090–3105,3146–3186`、`sdk/lib/rtl/unicode.c:2271–2296`）。
 
 ### Dev111 的私有改名入口
 
@@ -479,7 +498,7 @@ Dev121 `CreateOwner.c:1024–1083,1121–1136,1161–1167,2003–2006,2041–204
 
 **取得预约但未发布，只尝试归还一次。** `FltpReturnRenameSlot` 用原 `&Request->Run.Pre`、预约时取得的线程和 `FltpContinuePublishedRename` 核对 `Reserved`、`Thread` 和 `Continue`，还须 `Held` 或 `Closing` 且 `Posted` 为空。比较交换摘下本 Run 成功才 Put。先清 `Continue`，再把 `Held` 改成 `Idle`，成功即可被下一次预约；若已是 `Closing`，发完 `Wake` 才算归还。Stop 先取到 `Idle` 则自行唤醒，取到 `Held` 则依赖持有者唤醒，另等工作者实退。原方此后不再读槽或旧线程，失败也不重试（`ReadSetCompletion.c:539–548,592–605,638–645,689–712`）。
 
-**相同的 `Unsent`，槽可能还在借。** 单层 pre 直接 `COMPLETE / NULL`，填 `C0000022 / 0` 并标 Dirty，声明比有效名末尾多 2 B。两例都在 Closing，都交出原五参、`ReleaseRefused=FALSE` 和 `SetJoinUnsent / C00000BB / SetDriveComplete / RenamePostsRejected`。续办指针正确时摘本 Run、Put 并唤醒，得 `SetSlotReturned`；仅把 `Continue` 错置 NULL 就是 `SetSlotUnverified`，未摘、未唤醒，Stop 可能一直等。两例均未发包或完成（原旁支 `ReadSetCompletion.c:467–476,617–640`、`DiskLifecycle.c:4636–4643,4900–4921`、`SetSnapshot.h:916–935`）。
+**相同的 `Unsent`，槽可能还在借。** 单层 pre 直接 `COMPLETE / NULL`，填 `C0000022 / 0` 并标 Dirty，声明比有效名末尾多 2 B。两例都在 Closing，都交出原五参、`ReleaseRefused=FALSE` 和 `SetJoinUnsent / C00000BB / SetDriveComplete / RenamePostsRejected`。续办指针正确时摘本 Run、Put 并唤醒，得 `SetSlotReturned`；仅把 `Continue` 错置 NULL 就是 `SetSlotUnverified`，未摘、未唤醒，Stop 可能一直等。两例均未发包或完成（原旁支 `ReadSetCompletion.c:467–476,617–640`、`DiskLifecycle.c:4636–4643,4900–4921`、`SetSnapshot.h:916–935`）。多出的 2 B 也会挡住 [Dev124 的新路径](#dev124-标脏后直接拒绝改名)。
 
 **交回输入、转发和完成各有条件。** `FltpOwnPublishedRename` 按原包的实际去向处理：
 
@@ -511,9 +530,62 @@ Dev121 `CreateOwner.c:1024–1083,1121–1136,1161–1167,2003–2006,2041–204
 
 [Windows 宿主的同值写回](WindowsIo.md#同步改名只标-dirty-或原址改字)在 `BCAD → 7070` 仍写参数，原址改字还可能沿同一指针传到下层。Dev123 只多放行未改值的一格，不把工作参数写回原栈，也不授予覆盖权。各检查点相等不能证明两次检查之间没有改后复原。
 
+### Dev123 答应同步后仍未发出的改名
+
+回到[单开的原版样例行为](#单开时怎样核对-ctx-的记录)，只看 Dev123 私有源码。第 0 层直接 `SYNC / NULL`，未标脏，取消位始终为 0，无取消例程。退 `SetCalls` 后，`FinishFirstSetPre` 接受原答，`FltpPushSetPost` 留下唯一的头 0，`First.Next=NextPre=Count=1`。此时已经欠一次同步 post，**原 SET 仍在原线程手里**。没有下一层可以给出拒绝结果（`CreateOwner.c:1926–1951,1999–2019,2055–2115`、`DiskLifecycle.c:2270–2309,2638–2704`）。
+
+**换块打破了首发前提。** 假设另一个有管理权限的卷打开已[显式卸卷](#显式卸卷后旧文件还能改名吗)，它的 CLEANUP 随后换掉原盘上的 VPB，原 FO 仍指旧块。`FltpRenameMount` 在锁内调 `FltpCurrentStreamVpb`，因 `File->Vpb != Disk->Vpb` 取不到原标识，`FltpRenameFileBound` 失配。即使旧设备尚在，也不能改投新卷。下面只改变首次看到失配的时点（`fltmgrint.h:402–410`、`DiskLifecycle.c:1951–1980,2412–2434,2500–2522`）。
+
+| 首次失配 | 原线程的停点（均为 `SetJoinUnsent`） | 代码位置 |
+|---|---|---|
+| `FltpRunSyncLowerSetPre` 在最后一层后复核 | 撤权，`SetDriveLowerStopped / RenamePostsRejected` | `DiskLifecycle.c:2677–2704,4314–4315,4351–4355`、`CreateOwner.c:2520–2523` |
+| 已得 `SetDriveSendReady`，`FltpSubmitSetRename` 末验才失配 | 未调用传输；`FltpQueryRenameSend` 仍能证实 `RenameSendUnsent` 才是 `SetDriveSendReady / RenamePostsUnsent` | `CreateOwner.c:2526–2545`、`DiskLifecycle.c:2719–2747,2761–2784,3981–3994,4284–4305,4358–4386` |
+
+末验时余栈不足 `0x2000` 也能停在第二行。两行的 `STATUS_INVALID_DEVICE_STATE` 分别来自停止分支和尝试前的预置值。原包的 `0 / 0` 来自初始化，`CancelledAtJoin=TRUE` 也是初值。只有本次真实会合才写 `LowerResult`。卸卷成功属于卷请求；若旧文件包确实到达 FastFAT，才另论它的校验错误。**这些值都不能填给本例的同步 post。** 矛盾的传输记录、实发后未证交还或导入失败均不能按未发处理（`irp.c:729,1886–1907`、`ReadSetCompletion.c:48–66,139–153,178–212`、`DiskLifecycle.c:2394–2403,2803–2816,3689–3693,4358–4359,4387–4414`）。
+
+两行到交接时下发、post、完成、退层、释放外块均为 0。原方按[未发布的归还规则](#预约归还与原包消费)尝试还槽一次，连同三项回执保留现场，带原五参、`ReleaseRefused=FALSE` 交 `Unsent` 一次。实还预约也不能重发、补完成或释放带头的层组。接手者须在当前栈上结清全部责任，最后 `Dispose` 一次；这里没有可交回的终值或实际接手者，不能保证这些条件就须在 pre 前拒入（`DiskLifecycle.c:4045–4069,4994–5001,5279–5299,5414–5427`、`SetSnapshot.h:962–1012,1051–1078`、`nativefatreadset.h:19–32`）。
+
+**若只拆实例呢？** 保留原挂载和直连，`SetOwners` 仍挡住 TeardownComplete。只在 pre 准入后摘链，单实例复核失去额外查名资格也不必挡住本例发送。真会合并导入后，已获准就正常 post；若标删先赢且符合清理条件，锁外等本实例 Start，复核后只交一次独立的排空副本。其 `STATUS_FLT_POST_OPERATION_CLEANUP / 0` 只供清理。两路都要退完头、通过末验、恢复原包才退层（`DiskLifecycle.c:427–495,1748–1777,2789–2804,3018–3080,3229–3263,3586–3621,3689–3764,3823–3966,4014–4032,4399–4421`）。[Windows 的下接选择](WindowsIo.md#同步改名何时选定下接设备)也须与[排空通知](WindowsIo.md#哪些完成节点可以直接清理)分读，不能据此去掉项目的挂载复核。
+
+### Dev124 标脏后直接拒绝改名
+
+**这次有客户亲自给出的错误。** 把单开例的 pre 换成另一客户，唯一入选的第 0 层实际被调，在原 CBD 写 `STATUS_ACCESS_DENIED / 0`，额外标 Dirty，直接 `COMPLETE / NULL`。不改 IOPB、覆盖位或缓冲，没挂答、没抢答、没欠任何 post。只改结果[无需标脏](WindowsIo.md#每层留下什么)；多置这一位也不能说明改过参数。原版 Ctx 走 SYNC，不这样答。下文限 Dev124 的[私有首发条件](#dev111-的私有改名入口)。
+
+`FltpOwnPublishedRename → FltpRunPublishedRename` 先为本次 `Run.Pre` 预约执行器。`FLTP_SET_DENIAL` 是独立的栈上记录，建组前记原包深度、大小、APC 环境及两个用户地址，只比地址值。`FltpRunSetRenameCore → FltpRunSetRenamePreCore` 仅在首轮且入选总数为 1 时把记录交给 `RunFirstSetPreCore`。前轮已准备或已调过的请求不能借下一轮失败变成未调用（`SetSnapshot.h:416–438`、`DiskLifecycle.c:4420–4448,5110–5144,5540–5575`、`ReadSetCompletion.c:676–686`、`CreateOwner.c:2459–2529`）。
+
+1. **修正前取原答。** 实调、弹出作用域、退调用保护、无争议关窗后，先存 `DirectComplete`。`FltpRawDirtyDenialMatches` 通过才记错误。只收 `C0000022`、`C000009A`、`C00000BB`、`C000000D`，全宽 `Information=0`。`FltpDirtyDenialIosb` 比较整块 8 / 16 B：输入、`Before`、原包、`LowerResult`、`JoinedComplete` 全零，原答与当前答复只在零底上写该状态，AMD64 联合高四字节仍须为零。内部同码或把 `103/104/FFFFFFFF` 修成参数错都不算（`CreateOwner.c:1038–1062,1977–2030,2050–2121`、`DiskLifecycle.c:1859–1863,2338–2342,4314–4402`）。
+2. **接受后绑定。** `FinishFirstSetPre` 接受 COMPLETE，开始回卷，不压本层 post。`First.Next` 从 0 到 1，公开 `Flags` 从 `0x80000009` 回到 `0x9`，`PreDirty` 留 1。确无编辑、无待调头才绑定原 Owner。`FltpSoleDirtyDenial` 再核仍有效的借用。此刻仍是 `SetJoinUnsent / STATUS_NOT_SUPPORTED / SetDriveComplete / RenamePostsRejected`，原 IRP 还没写错（`CreateOwner.c:1902–1952,2135–2144,2533–2545`、`DiskLifecycle.c:2272–2287,2344–2369,4096–4116,4408–4418,4454–4461`）。
+3. **先检查，再实还。** 写[三个回执](#预约归还与原包消费)前必须是 `0/0/0`，从 `State` 到末尾全零；原停点、Owner、`Receive`、实借线程都合才在本轮记 `Denied`。筛选失败也仍须按原规则还槽。核原 `Run.Pre`、`Executor`、`FltpContinuePublishedRename`、Held 或 Closing 且未 Posted；`FltpReturnRenameSlot` 只尝试一次，比较交换摘下本 Run 成功才 `PutFirstSetSlot`。Held 回 Idle，或已 Closing 并完成 Wake，才算实还（`DiskLifecycle.c:5152–5161,5205–5219`、`ReadSetCompletion.c:564–574,714–738`）。
+4. **归还后独立末验。** 只有本轮通过且实还，`FltpCompleteDirtyDenial` 才复核 `Returned / Matched / NotTried`（`3/3/0`）、其余尾字节含空隙、原五参和同一拒绝。用 `FltpCopySetResult` 复制到独立位置再比原答，不回读旧槽或所借线程。`FltpCompleteUnpendedSet` 成功时先断开传输的 Irp、Lower，保存派发值、写原包整对、调用一次 `IoCompleteRequest`，随后退层和外块各一次。没有下发、标挂、发布、post、查名或 Resume（`DiskLifecycle.c:2988–3000,4249–4253,5067–5107,5211–5219,5617–5632`、`ReadSetCompletion.c:271–289`）。
+
+三次 `FltpDirtyDenialView` 都要核原线程、订阅、打开、挂载、真实顶槽和完整输入。声明恰到叶末，本例 22 / 30 B，多两个零字节也不合。首次、临调、原答、接受后和末验的 `Cancel / CancelRoutine` 均须 `0 / NULL`，各处仍有余栈要求。采样不能排除间隙或末检后的竞争（`CreateOwner.c:1880–1894,2050–2066`、`DiskLifecycle.c:1806–1848,2450–2498,3165–3182,3319–3333,3420–3448,4339–4396`）。
+
+**不能用回执倒推经过。** 假设写前已有 `SlotReturn=3`，后来真还也可留下 `3/3/0`，先前筛选却已失败。反过来，实还后若 `IssuerProof` 从 3 损为 2，末验保留 `3/2/0`，也不能再还。这是两种失配推演。预约未证、仅摘未证 Put 或实还后末验失败，在上述停点均未消费，仍带五参交 `Unsent`，不重试。只有实际完成的拒绝才按[顶槽未挂的错误](#同步文件怎样收到改名结果)收尾：本例系统调用返 `C0000022`，用户 IOSB 和 `FO.FinalStatus` 不动，事件仍清；FastFAT 未收到改名（`DiskLifecycle.c:5082–5099,5154–5160,5205–5219,5432–5500,5633–5636`、`iofunc.c:3595–3629`、`irp.c:377–389,521–576,1572–1585`）。
+
+### Dev125 同步改名何时少一层调用
+
+**少的是调客户时还在执行的一个函数。** 仍取单开例，已实际下发，FastFAT 交回成功或重名。以 `FltpOwnPublishedRename` 为起点，计入入口，不计客户或入口外的调用者。沿箭头各函数都还没返回，括号内为 `DiskLifecycle.c` 调用行。
+
+* Dev124：`FltpOwnPublishedRename`（5575）→ `FltpRunPublishedRename`（5143）→ `FltpRunSetRenameCore`（4506）→ `FltpRunSetRenamePosts`（3830）→ 客户。
+* Dev125：`FltpOwnPublishedRename`（5659）→ `FltpRunPublishedRenameInner`（5218）→ `FltpRunSetRenamePosts`（3832）→ 客户。**Core 已先返回。**
+
+**何时可以这样交接？** `FLTP_SET_POST_HANDBACK` 和 `FLTP_SET_DIRTY_DENIAL` 同时启用，只有上述入口传 `DispatchPosts=TRUE`。Inner 将局部 `WalkOwner` 置 NULL，与拒绝记录分开。须本次 pre 驱动恰返 `STATUS_SUCCESS / SetDriveSendReady`，无 `ContinuedPre`、Owner 有效、`OrdinaryChanged` 清。`FltpSendForIssuerPosts` 从未发开始，派发返回、实等 Done、同包截停和栈位复核都过，`FltpBeginSetPosts` 成功导入真实整对，返回和现场均为 `SetRenamePosts` 且查得 `RenameSendJoined`，Core 才写一次 `WalkOwner` 并退回。旧状态、信号或临时返回的冲突码都不授权回卷（Dev125 `CreateOwner.c:2590–2606`、`ReadSetCompletion.c:139–212`、`DiskLifecycle.c:2723–2751,2770–2786,2805–2820,2845–2853,4283–4309,4500–4537,5157–5218,5658–5663`）。
+
+**谁把 post 还完？** 排除已发布后，Inner 用原 Owner、原 `Run.PostScope` 和 `0, NULL, 0` 走一次，与 Core 内走互斥。合格的[只标脏 SYNC](#dev123-只标脏再直接要求同步)也可走这里。重名撤查名资格，正常 post 仍收到错误；直接 FINISHED 或 MORE 后真正 Join，早答也要等。未走完则撤权。`FltpConcludeRenameSend` 按值交回结果，须整链 `SetWalkDone`、末验和 Resume 成功才退层，此后不读 `WalkOwner`。这一步不重发、不重新导入，也不重开回调窗口（Dev125 `DiskLifecycle.c:2829–2842,3642–3659,3693–3696,3828–3835,3898–3969,4018–4035,4251–4255,4536–4596,5211–5223`、`CreateOwner.c:1066–1111`）。
+
+| 分别从下列入口算，Dev124 → Dev125 | 调 `FltpSendSynchronousSet` | 调正常 `PostOperation` | 调 `FltpResumeSynchronousSet` |
+|---|---|---|---|
+| `FltpOwnPublishedRename`，上述分支 | 6 → 6 | **4 → 3** | 4 → 4 |
+| 旧 `FltpRunSetRename` | 5 → 5 | 3 → 3 | 3 → 4 |
+| 旧 `FltpRunPublishedRename` | 5 → 6 | 3 → 4 | 3 → 5 |
+
+旧入口分别传 `NULL, NULL` 和 `FALSE`，仍在 Core 内走 post，后者仍有拒绝记录。旧包装和独立收尾函数都可能增加调用层次。从第一行入口看，本地完成通知上层、受限续发和 `OrdinaryChanged` 后备路径调 post 仍分别为 4、5、6 层。不能套用[Dev120 旁支](#原线程调用-post-时还在执行哪些函数)的起点，也不能据此推算机器栈字节或保证 `0x2000` 余栈（Dev124 `DiskLifecycle.c:2806,2850,3830,4031,4299,4480–4563,5143,5575`；Dev125 `DiskLifecycle.c:2808,2852,3832,4000–4014,4033,4301,4478–4544,4578,4599–4609,5201–5202,5306–5312`）。
+
+**原方仍须还预约。** 已取槽、未发布，只按原预约尝试归还一次。[Dirty 拒绝](#dev124-标脏后直接拒绝改名)仍先筛选、实还后末验。再取下层实报重名、post 不改报的同步例。原包已 Resume、层已退（`SetJoinReleased`）。若此时 `First.Executor` 与预约线程失配，仍可按原预约摘槽、Put 成功，留下 `Returned / Unchecked / NotTried`（`3/0/0`）；若绑定相符、摘槽后 Put 未证，则为 `2/3/0`。这两种失配都只把余责交给无包的 `Stopped` 一次，原方仍返 `SetOwnerConsumed / C0000035`，不再完成、退层或释放外块。`SetJoinPublished` 和 `SetJoinPostPending` 则各自立返，原方不回读请求或归槽（Dev125 `DiskLifecycle.c:4565–4595,5114–5154,5211–5233,5256–5258,5271–5292,5665–5676,5705–5720`、`ReadSetCompletion.c:564–574,714–738`、`ReadSetCompletion.h:386`、`SetSnapshot.h:805–806,820–823,1012–1019,1046–1049`）。
+
 ### 三份独立的改名对照
 
-以下均为独立源码，各用本支行号，**没有计入 Dev123**。两份以 Dev122 为起点的改动也未相互叠加。
+以下均为独立源码，各用本支行号，**没有计入累计 Dev125**。两份以 Dev122 为起点的改动也未相互叠加。
 
 #### 含 SET 的混合操作表
 
@@ -533,7 +605,7 @@ Dev121 `CreateOwner.c:1024–1083,1121–1136,1161–1167,2003–2006,2041–204
 
 ### 原线程调用 post 时还在执行哪些函数
 
-**`SetIssuerDispatch` 是另从 Dev120 分出的旁支。** 只改 `DiskLifecycle.c`，未计入 Dev121。取[原线程同步发送](#dev120-真实完成后在原线程查名)，各项检查结果相同，`STATUS_SUCCESS / SetDriveSendReady`，没有受限续发，`Owner` 有效且 `OrdinaryChanged` 清。下列层数从各行入口单独算起，只数调用目标前仍在执行的源码函数，不计目标本身和入口外的调用者。
+**`SetIssuerDispatch` 是另从 Dev120 分出的旁支。** 只改 `DiskLifecycle.c`，未计入 Dev121。后来[累计 Dev125](#dev125-同步改名何时少一层调用) 在 Dev124 上移入原线程交接，保留实还检查。取[原线程同步发送](#dev120-真实完成后在原线程查名)，各项检查结果相同，`STATUS_SUCCESS / SetDriveSendReady`，没有受限续发，`Owner` 有效且 `OrdinaryChanged` 清。下列层数从各行入口单独算起，只数调用目标前仍在执行的源码函数，不计目标本身和入口外的调用者。
 
 | 入口（Dev120 → 旁支） | 调 `FltpSendSynchronousSet` | 调正常 `PostOperation` | 调 `FltpResumeSynchronousSet` |
 |---|---|---|---|
@@ -547,7 +619,7 @@ Dev120 调客户时，`FltpOwnPublishedRename → FltpRunPublishedRename → Flt
 
 旧入口分别传 `NULL`、`FALSE`，保留包装，仍在内层走 post，恢复时还多经过收尾函数。从第一行入口看，本地 COMPLETE、受限续发、`OrdinaryChanged` 后备路径调 post 时仍分别为 4、5、6 层，后两路同步恢复从 4 层增到 5 层（旁支 `4079,4113,4128–4144,4783`）。`0x2000` 余栈检查仍在。这里只比较源码调用关系，未测机器栈字节数、峰值或实际余量。
 
-以下三节回看原 Dev111 或 Dev114 的独立旁支。即使补丁同名，也各用原父本和本支行号，不能直接当作累计 Dev118–123。
+以下三节回看原 Dev111 或 Dev114 的独立旁支。即使补丁同名，也各用原父本和本支行号，不能直接当作累计 Dev118–125。
 
 ### 首挂成功还欠上层 post
 
@@ -582,7 +654,7 @@ Dev120 调客户时，`FltpOwnPublishedRename → FltpRunPublishedRename → Flt
 
 依次加两件后的 `CreateOwner.c:1856–1859,1943–2006`、`DiskLifecycle.c:2340–2396,2494–2559,2574–2632,2944–3026,3174–3188,4143–4175`、`ReadSetCompletion.c:55–76,86–109,115–176`、`InstanceContext.c:1690–1735,1869–1870`。旧旁支 `DirectPre` 与 Dev117 的 `DirtyNo` 占同一位置，`NameCheck / NameDepth` 与 `SendPhase / Intercepted` 也重合。两支记录不能混用，查名凭据不能替代 Dev114 的传输交还检查。
 
-**以下回到早期实现。** 至“停在哪里，谁还持有请求”按 Dev90 私有代码推演；Dev91–94 与 Dev101 的[三种改名](#三种改名谁把原包交回-iop)随后分列。沿用原五参、原线程、IOP 持锁、有效订阅、能接手及稳定寿命的前提。后续版的限制和例外见[六步改动](#dev112-至-dev117-的六步改动)、[累计 Dev118–123](#dev118-首挂成功后哪些层收到-post)及各旁支。
+**以下回到早期实现。** 至“停在哪里，谁还持有请求”按 Dev90 私有代码推演；Dev91–94 与 Dev101 的[三种改名](#三种改名谁把原包交回-iop)随后分列。沿用原五参、原线程、IOP 持锁、有效订阅、能接手及稳定寿命的前提。后续版的限制和例外见[六步改动](#dev112-至-dev117-的六步改动)、[累计 Dev118–125](#dev118-首挂成功后哪些层收到-post)及各旁支。
 
 ### 先看哪一个 pre 决定了线程
 
@@ -747,7 +819,7 @@ Dev87 只接本次 `Unsent / STATUS_NOT_SUPPORTED / Ordinary / Rejected`。至�
 
 直接 COMPLETE 真错且末检通过则零下发：只还先前欠项，原线程本地完成一次、零 Resume，再退组。单层拒绝自身没有 post。首个 pre 挂起另用 `First.Pending`。只有 `SetOwnerReturnInputs` 才把首发权交回；停在 Unsent、Stopped 或 Worker 仍缺实际接手者（`DiskLifecycle.c:3259–3275,3386–3399,4002–4088`、`SetSnapshot.h:757–789`）。
 
-**三种寿命分开算（Dev99 的复核，坐标取 Dev101）。** `IopTryNativeReadSet` 交给 `FromProducer` 的五参中，末项是 `SourceMajor`。只有原生产者的当次首发能交这五参；Busy、栈形和保存的主码不能重建这次调用。派发一返就退 Frame、Lower；选择另保设备，退组时还进程、线程和各层 `SetOwners`，最后还 `DiskCreateOwners`。FO 和发送缓冲是借用，名字副本只供比对。Resume 后管理器不能再访问原包或缓冲；工作者甚至可在派发返回前恢复完成（`iofunc.c:94–145,3507–3515`、`DiskLifecycle.c:1582–1594,1701–1756,1829–1874,1984–2013,3145–3153`）。
+**三种寿命分开算（Dev99 的复核，坐标取 Dev101）。** `IopTryNativeReadSet` 交给 `FromProducer` 的五参中，末项是 `SourceMajor`。只有原生产者的当次首发能交这五参；Busy、栈形和保存的主码不能重建这次调用。查原柄和锁同步 FO 各增一份指针引用，柄数不变。派发一返，IOP 就退 Frame、Lower。私有快照借 `DiskCreateOwners` 保住已有的设备引用，逐层取 `SetOwners`，不另引用 FO。标挂发布后不重新选层。正常恢复后，续办方先还进程、线程，释放层块，再逆序还各层 `SetOwners`，释放快照，最后还 `DiskCreateOwners`。原包、FO 和发送缓冲都只借用，名字副本只供比对。Resume 后管理器不能再访问原包或缓冲；工作者甚至可在派发返回前恢复完成（`iofunc.c:94–145,3267–3299,3507–3515`、`ob/obref.c:639–654`、`include/internal/io_x.h:12–45`、`SetSnapshot.h:7–21`、`DiskLifecycle.c:1582–1594,1701–1756,1829–1874,1984–2013,3145–3153`）。
 
 IOP 负责释放系统缓冲、IRP 和随包的 FO 引用。非挂起由系统服务直接收尾；挂起由原线程内核 APC 完成，服务等 FO 事件取终值。原线程最后才解 Busy 并退锁所持的另一份 FO 引用；工作者不接锁，不另扣打开时的 VPB（`iofunc.c:3267–3299,3347–3401,3536–3629`、`irp.c:328–359,474–575,1571–1637`、`internal/io_x.h:12–45`）。
 
@@ -785,9 +857,12 @@ Dev101 的 `nativefatreadset.h:8–17` 仍只约定原路首发。Dev108 已补[
 
 [CtxPreCleanup 和 CtxPreClose](https://github.com/microsoft/Windows-driver-samples/blob/bc620750290b6bd463a8168ade5e54255ab9cac7/filesys/miniFilter/ctx/operations.c#L405-L645) 只取已有 STREAM，锁内增加 CleanupCount、CloseCount，释放引用并返回 NO_CALLBACK。以下有关结束回调和提前完成的分析以已有相应订阅为前提，Dev102 的 CREATE 准入没有开放这些行。
 
-1. **末柄**：115 由 `IopCloseFile` 发 CLEANUP。开发版（Native ON、内核 SP4）中，对象管理器核实 `ExDestroyHandle` 成功、递减前进程和系统句柄数均为 1、对象类型和关闭过程匹配后，直接把非零的 `HandleEntryDestroyed` 传给 `IopCloseFileWithSource`（`ntoskrnl/ob/obhandle.c:650–661`）。包装函数 `IopCloseFile` 传 `FALSE`。建柄回滚、删除补送或仅见 `FO_HANDLE_CREATED` 均不足。持 FO 锁交接，无需柄槽；仅加锁返回 `STATUS_SUCCESS` 才配对解锁。
-2. **末引用**：`IopDeleteFile` 扣 VPB 引用后发 CLOSE。115 下层完成后清 FO 表，开发版可提前摘槽，容器留到完成后。
-3. **拆流**：FastFAT 可延迟关闭。`FatDeleteFcb` 才调 `FsRtlTeardownPerStreamContexts`（`strucsup.c:2055`），余下 STREAM 和模拟 FILE 脱链，载荷等末引用释放。
+**接回[单开例](#单开返柄后谁还持有文件对象)。** 按 Dev124，就绪 SET 仍透传。设各结束请求都送达 FastFAT，挂载与附加未变，按内联改名成功的一次打开核归还次序。
+
+1. **改名返回。** 派发一返，`IopTryNativeReadSet` 先还 Frame、再还 Lower 的临时引用。`IopCompleteRequest` 还查柄取得的 FO 引用，`IopUnlockFileObject` 清 Busy 并还锁引用。无其他持有时 FO 回到 `1 / 1`；原盘、VPB 和 FastFAT 的打开份额仍在（`iofunc.c:135–145,3508–3515,3595–3629`、`irp.c:432–437,473–477,502–513`、`include/internal/io_x.h:36–45`）。
+2. **末柄。** 115 由 `IopCloseFile` 发 CLEANUP。Dev124 `NtClose → ObpCloseHandleTableEntry` 销毁表项并减柄数。进程与系统减前均为 1、类型和关闭过程匹配，才把非零的 `HandleEntryDestroyed` 传给 `IopCloseFileWithSource`；包装入口传 FALSE。建柄回滚和删除补送均不足。此时柄数为 0，表项所持的 FO 指针还在。同步 CLEANUP 另取 FO 锁和一份指针引用。`FatCommonCleanup` 先减 `FCB.UncleanCount`，调用 `CcUninitializeCacheMap`，再由 `IoRemoveShareAccess` 撤共享，处理 oplock，置 `FO_CLEANUP_COMPLETE`。CCB 和两个打开数留给 CLOSE。IOP 解锁时还锁引用，关闭回调返回后对象管理器才还表项指针；缓存或其他持有者仍可推迟删除（115 `file.c:2240–2244,2345–2400`；Dev124 `ob/obhandle.c:567–684,807–837`、`ob/obref.c:317–366`、`file.c:2794–2813,2883–2992,4348–4380`、`cleanup.c:680–684,974–1029,1046–1085`）。
+3. **末指针。** 指针数归零才进入删除流程，可排队。`IopDeleteFile` 不增 FO 引用，也不调 `IopLockFileObject`。对本例的同步 FO，`file.c:1928–1929` 的 `ASSERT` 若求值，`InterlockedExchange` 会把 `Busy` 置 TRUE，断言检查旧值为 FALSE。原生 CLEANUP 和 CLOSE 各自取还原盘、卷设备和栈顶的临时引用，各自核当前挂载。CLOSE 先准备，再扣本次打开的一份 VPB 引用，随后才试派发；选层时只有 CLEANUP 再比 `FO.Vpb`。原盘设备体的打开计数只减一次：带 `DO_NEVER_LAST_DEVICE` 在发送前减，否则在删除尾部减。115 在 CLOSE 完成后退 FO 表。Dev124 可提前摘柄槽；有独立容器时，CLOSE IRP 完成后 IOP 经 FsRtl 脱开容器，排余槽的工作项，还 FO 所持的初始引用。工作项仍可持表（115 `file.c:1488–1493,1525–1533`、`fsrtl/filtrctx.c:122–176`；Dev124 `file.c:1684–1744,1763–1797,1820–1883,1889–2043,2893–2909`、`volume.c:262–273,305–318`、`DiskLifecycle.c:5737–5811`、`fsrtl/filtrctx.c:49–58,543–600`、`InstanceContext.c:2826–2847`）。
+4. **文件系统真正办理关闭。** `FatFsdClose` 可先排队并完成 CLOSE IRP。实办时，`FatCommonClose` 的非递归外层先临时加一份卷打开数。对这次文件打开，依次扣 `FCB.OpenCount`、`VCB.OpenFileCount` 各一份，仅有 `CCB_FLAG_READ_ONLY` 才另减 `ReadOnlyCount`（本例有 `DELETE`，不减），再调 `FatDeleteCcb` 释放 CCB。文件打开数归零才删 FCB，`FatDeleteFcb → FsRtlTeardownPerStreamContexts` 摘剩余 STREAM 和模拟 FILE，载荷等最后引用。外层退出时另扣临时加的那一份。至此才核清本次打开；[少送一个结束包](#fastfat-收不到结束请求时会漏掉什么)或只看到客户计数 `1/1/1` 都不足以证明这些步骤已做完（Dev124 `file.c:4275–4282,4401–4422`、`fatprocs.h:2867`、`close.c:160–165,220–294,500–509,959–978,1063–1154,1183–1208,1256–1285`、`strucsup.c:2046–2079,2277–2296`、`InstanceContext.c:2314–2372,2807–2847`）。
 
 **Dev106 起，谁等结束包。** 配套内核的末柄线程持同步 FO 锁及引用发 CLEANUP；删除线程发 CLOSE，不重新引用待删 FO。进 `FromProducer` 即用掉本次首发权。帧在 PASSIVE 按当前卷选层；若 pre 返回 PENDING，先退出本层作用域、归还调用保护。原线程仍持快照，等客户用原 CBD 交还一次，早答也要经过等待。失答会卡住原包和退场，答复若等同一 FO 锁也可能互等。CLOSE 在 pre 后尝试摘柄槽，帧退快照，再转发或本地完成。下层另返 PENDING 才由 IOP 等本包事件，最后摘队、释放原包。两种等待分开计（Dev106 `file.c:1872–1884,1965–2001,2915–2991`、`CreateOwner.c:1096–1155,1584–1718`、`Interface.c:299–327`）。
 
@@ -807,11 +882,11 @@ Dev90 依靠无柄 post 首建 FO 上下文容器（FOCX），解析和删除都
 
 `04` 后的输出和末柄可交换，先关会经过 `15 / 16`。**CLEANUP 不要求 FOCX 或输出位；CLOSE 不要求曾调 pre-CLEANUP。** 输出不全可只见前者；若清理走普通路径但 FastFAT 已置 `FO_CLEANUP_COMPLETE`，其余条件齐备仍可见后者。额外 FO 引用只推迟删除。
 
-两次结束都先从原 VPB 取盘、Lower 和栈顶的独立设备引用。CLOSE 在 `file.c:1899` 准备，`1902` 已扣该 FO 的 VPB 引用，`1915` 才试首发。之后从所持盘检查当前挂载，仍需其他引用，不沿旧 VPB 寻卷。两次各自复核深度、直连、路由，等下层挂起完成再还设备（`file.c:1632–1674,1749–1812,1894–1922,1952–1972,2888–2921`）。
+两次结束各自选路。合格时先核原 VPB，分别引用原盘、Lower，再另取栈顶引用。CLOSE 在 `file.c:1899` 准备，`1902` 已扣该 FO 的 VPB 引用，`1915` 才试首发。之后从所持盘检查当前挂载，仍需其他引用，不沿旧 VPB 寻卷。两次各自复核深度、直连、路由，等下层挂起完成再还设备（`file.c:1632–1674,1749–1812,1894–1922,1952–1972,2888–2921`）。
 
 **结束 pre**：Dev55 起有专路。累计 Dev101 `Interface.c:298–343` 至多 APC_LEVEL 接收，仅 PASSIVE 按当时的实例重新选层并逐层准入。先拒未知位，再跳过 `SKIP_NON_DASD_IO`。其余只准 pre，带 post 或同类上下文有多个尺寸则拒整批（`DiskLifecycle.c:4259–4283,4453–4488`）。共享 CBD `Flags=1`，保留原线程、模式、IOSB 和栈标志，参数清零。先弹本层作用域、退执行保护，再处理 PENDING 首答；取消不能代答。
 
-专用 CLOSE 在 pre 和交还结束后、转发或本地完成前尝试摘本 FO 各实例的柄槽，无层也尝试。与实例退役竞争时仅摘得者归还，锁外排 `ReturnWork`。CLEANUP 和普通 CLOSE 透传不做这次早摘；原 CLOSE 完成后 FsRtl 退余槽和 FO 的表引用。只有 COMPLETE、空上下文、`STATUS_SUCCESS / 0` 可截停，跳过 FastFAT 后的责任见下（Dev101 `CreateOwner.c:1552–1702`、`InstanceContext.c:2845–2903`、`filtrctx.c:478–543`）。
+专用 CLOSE 在 pre 和交还结束后、转发或本地完成前尝试摘本 FO 各实例的柄槽，无层也尝试。与实例退役竞争时仅摘得者归还，锁外排 `ReturnWork`。CLEANUP 和普通 CLOSE 透传不做这次早摘；原 CLOSE 完成后 FsRtl 脱开容器，把余槽交给工作项，还 FO 的表引用。工作项稍后才运行也可持有自己的那一份。只有 COMPLETE、空上下文、`STATUS_SUCCESS / 0` 可截停，跳过 FastFAT 后的责任见下（Dev101 `CreateOwner.c:1552–1702`、`file.c:1954–1961`、`InstanceContext.c:2817–2903`、`filtrctx.c:478–543`、`nativefathandle.h:59–79`）。
 
 **Dev61** 起，真实末柄 pre-CLEANUP 或删除 pre-CLOSE 中，原线程最内层未答窗口可对本层实例、原 FO 调 `FltGetStreamContext`。前后验流头、FCB/CCB、挂载和窗口，命中另得引用。删除期不循已扣引用的 VPB 找卷。挂起等待无借用，不授予 Set、Delete 或查名。
 
@@ -823,7 +898,7 @@ Dev90 依靠无柄 post 首建 FO 上下文容器（FOCX），解析和删除都
 
 ### FastFAT 收不到结束请求时会漏掉什么
 
-* 普通文件的 `FatCommonCleanup` 解本 FO 和请求进程的字节锁，按条件更新目录项、截断或执行删除，减 `UncleanCount`，撤缓存映射和共享登记，处理 oplock，置 `FO_CLEANUP_COMPLETE`。CCB 和打开计数留给 CLOSE（`cleanup.c:680–738,747–950,979–1079`）。
+* 普通文件的 `FatCommonCleanup` 解本 FO 和请求进程的字节锁，按条件更新目录项、截断或执行删除，减 `UncleanCount`，调 `CcUninitializeCacheMap`，再撤共享登记，处理 oplock，置 `FO_CLEANUP_COMPLETE`。共享缓存映射仍可存在；CCB 和打开计数留给 CLOSE（`cleanup.c:680–738,747–950,979–1079`、`cc/fs.c:519–532`、`cc/view.c:1424–1471,1494–1519`）。
 * `FatCommonClose` 才减 FCB 的 `OpenCount`、VCB 的 `OpenFileCount` 及适用的只读数，释放 CCB，最后一次关闭可删 FCB。`FatFsdClose` 可把 CCB 内的关闭记录排队，随即完成 IRP。队列中的工作由 `FatFspClose` 执行，IRP 完成时计数可能还未扣回（`close.c:220–294,500–509,1093–1131`）。
 
 [Windows 宿主静态路径](WindowsIo.md#同一文件的两次打开何时撤掉上下文)在 RVA `8520` 按 FO 和实例取已有 STREAMHANDLE，放行或提前完成都摘本帧本 FO 的柄槽；其他 FO 和已有引用另计。项目 Dev90 的结束窗口只证实 STREAM，Dev99 才补上述柄查询。若客户提前 COMPLETE，Dev101 `Interface.c:310–325` 的摘槽及成功完成不代办上述 FastFAT 工作。截住 CLEANUP 还会缺清理位，使专用 CLOSE 不合格；已置 `FO_HANDLE_CREATED` 时删除路径不补发 CLEANUP，仍会走普通 CLOSE。截住 CLOSE 则连 FastFAT 的排队机会也没有（Dev90 `file.c:1559–1563,1703–1707,1736–1759`）。这些责任如何补齐仍未解决。
@@ -850,7 +925,7 @@ Dev90 依靠无柄 post 首建 FO 上下文容器（FOCX），解析和删除都
 
 ### 换了 VPB，旧卷何时才删
 
-以下按 **115**。`FatCheckForDismount` 对好卷且 `Force=FALSE` 直接返回 FALSE。显式 `FSCTL_DISMOUNT_VOLUME` 成功时，先刷新，给卷打开记 `CCB_FLAG_COMPLETE_DISMOUNT`，再标坏卷。该打开的 CLEANUP 传 TRUE，此时打开数仍含自己，只尝试把原盘切到备用 VPB，返回 FALSE。旧 VCB 和已有 FO 仍指旧块。卷 CLOSE 才扣直接打开数和总打开数。符合条件的顶层 CLOSE 撤掉临时加的一笔后传 FALSE 复查（`fsctrl.c:3800–3830`、`cleanup.c:462–468`、`close.c:975,1004–1008,1193–1262`）。
+以下按 **115**。`FatCheckForDismount` 对好卷且 `Force=FALSE` 直接返回 FALSE。显式 `FSCTL_DISMOUNT_VOLUME` 成功时，先刷新，给卷打开记 `CCB_FLAG_COMPLETE_DISMOUNT`，再标坏卷。该打开的 CLEANUP 传 TRUE，此时打开数仍含自己，只尝试把原盘切到备用 VPB，返回 FALSE。旧 VCB 和已有 FO 仍指旧块。卷 CLOSE 到 `FatCommonClose` 实办时才扣直接打开数和总打开数，按只读标志扣只读数，再释放卷 CCB。符合条件的顶层 CLOSE 撤掉临时加的一笔后传 FALSE 复查（`fsctrl.c:3800–3830`、`cleanup.c:462–468`、`close.c:959–978,1000–1010,1193–1262`）。
 
 1. **换块可早于拆卷。** 在 VPB 锁内查 `OpenFileCount=0` 且旧 VPB 引用数等于 `ResidualOpenCount`。条件未齐时，只有强制检查会尝试换块，两路都不拆卷。条件齐备时，两路都调用 `FatSwapVpb`（已换则不再换），清旧块的挂载、锁定和直接写入许可位，保留 `DeviceObject` 供 CLOSE 回送。锁外拆内部流，处理本卷排队的 CLOSE。
 2. **删除另查两项计数。** 再入锁，旧 VPB 引用和 `InternalOpenCount` 都归零才清旧块的 `DeviceObject`，锁外删 VCB、调 `IoDeleteDevice`，返回 TRUE。FALSE 仍留 VCB，已换块或已做的清理不回滚（`strucsup.c:2730–2839,2884–3017`）。
@@ -865,7 +940,18 @@ Dev90 依靠无柄 post 首建 FO 上下文容器（FOCX），解析和删除都
 
 [Windows 宿主静态对照](WindowsIo.md#卷设备脱离时谁拆实例)：原因 8 的卷清理在 RVA `757C5` 争排空权。取得者先逐实例拆并等卷保护；已置位者退引用退出该函数。回到设备清理函数，有下层才解附，再请求删除本层设备。宿主还可提前清理合格完成节点；这里的 CREATE 须等实际回卷。
 
-**还有两项未证。** 强制断开或主动失效能先换块，同介质重挂又能复用旧 VCB/VPB。设备引用只保对象存储，各次比较相等不能证明跨 pre、等待和发送一直是同一次挂载。还缺换挂前协调在途请求的保证。另一路若由 FastFAT 排入 FSP，CREATE 完成后仍可能用原卷设备取溢出队列；须保到最后一次访问，并核 oplock、重排和取消都已退出（`fsctrl.c:1510–1564,3800–3830,4477–4540`、`workque.c:222,260–262`、`fspdisp.c:83–105,153–156,381–443,452–482`）。
+**还有两项未证。** 强制断开或主动失效能先换块；重挂能否复用旧 VCB/VPB 要看卷状态，见下节。设备引用只保对象存储，各次比较相等不能证明跨 pre、等待和发送一直是同一次挂载。还缺换挂前协调在途请求的保证。另一路若由 FastFAT 排入 FSP，CREATE 完成后仍可能用原卷设备取溢出队列；须保到最后一次访问，并核 oplock、重排和取消都已退出（`fsctrl.c:1510–1564,3800–3830,4477–4540`、`workque.c:222,260–262`、`fspdisp.c:83–105,153–156,381–443,452–482`）。
+
+### 显式卸卷后旧文件还能改名吗
+
+从[单开返柄](#单开返柄后谁还持有文件对象)另起一例，文件柄还在。以下取 Dev124，另有共享且具管理权限的卷柄。**卷控制请求成功、旧文件的 SET 到达 FastFAT、原 SET 在帧内停下，是三件不同的事。**
+
+1. **卷控制。** 树上还有未清理的打开，`FSCTL_LOCK_VOLUME` 可因而报 `STATUS_ACCESS_DENIED`。`FSCTL_DISMOUNT_VOLUME` 却无需预锁。`FatDismountVolume` 要求用户卷打开及 `CCB_FLAG_MANAGE_VOLUME_ACCESS`，否则报 `STATUS_INVALID_PARAMETER`；启动或分页卷拒绝访问，已卸载报 `STATUS_VOLUME_DISMOUNTED`。刷新失效时符合条件的文件可标 `FcbBad`，写保护可使刷新提前返回，不能推定全部标坏（`fsctrl.c:3272–3286,3341–3345,3548–3579,3706–3758,3792–3800,7545–7621`、`strucsup.c:3641–3654`、`flush.c:595–646,964–1024,1042–1097`）。
+2. **先卸载，后换块。** 刷新返回后在**卷柄的 CCB** 置 `CCB_FLAG_COMPLETE_DISMOUNT`，置 `VcbBad`、`VCB_STATE_FLAG_VOLUME_DISMOUNTED` 和 `VPB_DIRECT_WRITES_ALLOWED`，正常完成的是卷请求。到这个卷打开的 CLEANUP，卷打开本身和仍持柄的文件打开各占旧 `VCB.OpenFileCount` 一份，`FatCheckForDismount(TRUE)` 只能尝试 `FatSwapVpb`。原盘可改指备用 VPB。即使同盘另挂成功，旧文件删除 FO 时仍扣旧 VPB 引用，实办 CLOSE 时仍扣旧 `FCB.OpenCount` 和旧 `VCB.OpenFileCount`。换块和[最终拆卷](#换了-vpb旧卷何时才删)分开判断（`fsctrl.c:3800–3830`、`create.c:2514–2525,3824–3832,4791–4802`、`cleanup.c:349–353,462–468`、`strucsup.c:2767–2791,2832–2839,2895–2899,2997–3017`、`file.c:1965–1988`、`close.c:1000–1008,1093–1097`）。
+3. **旧文件的请求确实到了 FastFAT。** 取参数合格、未被前项拦下的非分页原 SET，或另一个名称 QUERY。`FatCommonSetInformation`、`FatCommonQueryInformation` 各自在 `fileinfo.c:921,556` 调 `FatVerifyFcb`。首查卷卸载位，命中就报 `STATUS_VOLUME_DISMOUNTED`，优先于已删、卷快检和 `FcbBad`，不必等换块。类 48 还先验缓冲和长度。`FatRaiseStatus → FatProcessException` 走普通完成时按原码交回；仍以该包实际完成的状态和 `Information` 为准，不能从派发值、投递或别包推算（`fileinfo.c:433–564,765–961`、`verfysup.c:395–477,1662–1775`、`fatdata.c:482–632,694–770,849–929`）。 例如另按 Dev125，换块后原柄仍在，同步缓存文件未清理，旧栈稳定且正常下传，合法的同目录单叶改名经普通派发已到旧卷 `FatFsdSetInformation`；正常顶层、分配成功、可等待且资源和未决写均能前进时，先独占旧 VCB 再独占 FCB，核验抛错后先放 FCB 再放 VCB，内联完成并返回 `STATUS_VOLUME_DISMOUNTED`，不转 FSP（`io/iomgr/device.c:1664–1674,1692–1724`、`iofunc.c:95–106,3267–3299,3508–3515`、`fileinfo.c:288–291,327–361,851–959,1057–1079`、`fatdata.c:430–431,482–524,551–558,780–844,901–926`）。
+4. **原 SET 留在帧内。** 若首次选择通过、最后复核才发现 VPB 不符，见[承诺后未发](#dev123-答应同步后仍未发出的改名)。既未到 `FatVerifyFcb`，就没有这次文件请求的卸载错误。反过来，首尾核得同一挂载，也不能证明中间从未换挂。
+
+**介质验证另走一条路。** `FatVerifyVolume` 实际验证时可从根标 `FcbNeedsToBeVerified`。介质不符可置 `VcbNotMounted`、报 `STATUS_WRONG_VOLUME`。`FatMountVolume` 只对仍在的 `VcbNotMounted` 核同一实际设备、序列号、卷标和相应 BPB，匹配才可恢复旧 VPB 与 `VcbGood`，文件还要逐项复核。显式卸载留下的 `VcbBad` 不合这一条件；另挂新卷成功也不会把旧 FO 迁过去（`fsctrl.c:1483–1593,1608–1645,2338–2473,2490–2513`、`verfysup.c:151–205,431–477,1495–1515,1566–1649`）。
 
 ## 已有文件或目录上的六参查询
 
@@ -1028,6 +1114,8 @@ Dev85 的独立修正 D17C 只把 `FLTP_REPLY_SET` 从 `CreateOwner.c:64` 移到
 
 **Dev122、Dev123 只据源码。** 依次加 `SetCancelBeforePrepare`、`SetDirtySync`，LF `Source` 树分别为 `d57f9d038ca6ab588f59c173a4d619f081fcfe82`、`503c4ab267f1eb5f4e016a18c7d6abe92b784ee5`。前者沿用预约回执的配置，后者同条件启用 `FLTP_SET_DIRTY_SYNC`（Dev122 `ReadSetCompletion.h:9–43`，Dev123 `ReadSetCompletion.h:9–45`）。[三份独立对照](#三份独立的改名对照)不在这条累计线上。未验证实际余栈、并发进展或磁盘结果。
 
+**Dev124、Dev125 只据源码。** 顺接 `SetUnsentClean`（5 文件、24 块，+348/−0）和 `SetIssuerPort`（只改 `DiskLifecycle.c`，16 块，+93/−5）。LF `Source` 树分别为 `912d43d84f5b7944650ae8f9bde179ade1bd7ef1`、`9b4d992212fe669e4ae456481bd15e7d5233f198`。Native FAT 默认 OFF。上述私有改动按 ON、帧精确 WS03 SP1、原生 MSVC、有符号 `char`、匹配的 i386 或 AMD64 推演，内核原生入口取 SP4。`/J` 不适用（两版 `CMakeLists.txt:68–74`、`ntoskrnl/ntos.cmake:9–12`、`iofunc.c:67–74,3508–3515`，管理器 `CreateOwner.h:46–54`、`ReadSetCompletion.h:9–47`、`SetSnapshot.h:72–83`）。[客户直接拒绝](#dev124-标脏后直接拒绝改名)与[实际下发后回卷](#dev125-同步改名何时少一层调用)各有自己的完成依据。未核编译产物、实机余栈、并发进展或磁盘结果。
+
 **私有 SET 路径的时序勘误**。静审以源码为准：仅 post 在归还调用保护前入链；首挂层的早答不能早于本层准入。等待首答时只数已入链各层。例如仅 post、WITH、挂起、同步四层，等第三层首答时只欠第 1、0 层（从 0 编号），第四层尚未进入。有限模型不证明实际调度或等待一定结束。
 
 **退役模型勘误（每种位宽）**：卷 `Base.Flags=0x04000001` 已满足 `VolumeLeaving`，Dev93 手动拆卸复核也拒绝，故可调用样例由 17 改为 16，Dev94 仍为 0。父批和手动查询落败后归父批两例中，准入时仅同伴已通知各有 8 种；只要求同伴先于本实例通知则分别有 21、25 种。
@@ -1078,7 +1166,7 @@ Dev85 的独立修正 D17C 只把 `FLTP_REPLY_SET` 从 `CreateOwner.c:64` 移到
 
 四组都编译了 `Filter.c`；ON 另编 `ReadSetCompletion.c` 和 `NativeVolume.c`。本批未编内核、FastFAT 或客户，也未链接。
 
-**Dev107 的 FltMgr C 对象 ABI 按组复核通过。** 两组 ON 的 `NativeParseRoute` 各有五槽（i386 20 B，AMD64 40 B），逐槽核对了地址重定位和目标函数签名。`FromProducer` 仍为五参，`FromParse` 为六参，末参是观察记录输出槽。两组 OFF 均无此表。`fltmgr.spec` 的 139 个 `stdcall` 项中，每组有 138 个对象定义；未编生成单元 `RoutineAddress.c`，缺 `FltGetRoutineAddress`。原版 Ctx 直接调用的 15 个函数每组都有定义，含 SET 的活动表仍在登记时被拒绝。实际导出、整套 ABI、装载、运行和原版 Ctx 回调均未验证；不能据此认定 Dev108–123 已编译。
+**Dev107 的 FltMgr C 对象 ABI 按组复核通过。** 两组 ON 的 `NativeParseRoute` 各有五槽（i386 20 B，AMD64 40 B），逐槽核对了地址重定位和目标函数签名。`FromProducer` 仍为五参，`FromParse` 为六参，末参是观察记录输出槽。两组 OFF 均无此表。`fltmgr.spec` 的 139 个 `stdcall` 项中，每组有 138 个对象定义；未编生成单元 `RoutineAddress.c`，缺 `FltGetRoutineAddress`。原版 Ctx 直接调用的 15 个函数每组都有定义，含 SET 的活动表仍在登记时被拒绝。实际导出、整套 ABI、装载、运行和原版 Ctx 回调均未验证；不能据此认定 Dev108–125 已编译。
 
 ### Dev85+D17C 的实编和余栈
 
@@ -1125,7 +1213,7 @@ Prepare 样本达到 `0x2000` 即覆盖表中后续检查。若只在 Build 前�
 
 * **Dev102 普通 CREATE**：先补齐生成单元，配套构建内核、FastFAT、管理器和单行客户，核对导入、链接与加载。再分开记录注册、Start、卷发布、Setup 和实例高度。用已有叶和缺叶分别核放行、拒绝和仅 post 的次数，另记实发、完成、用户输出和注销等待。对照零卷后挂、手动附加、默认 OFF，以及[高处被动实例开卷](#dev102-下层实例为何挡住开卷)。
 * **查询**：分记五参、六参、自有 CBD 的状态、计数、实际写入和尾部。测短缓冲、奇数、超限、错长、撤卷、复用、重复发送和卷 FO 类别限制。有限模型不能代替实测。
-* **原版 Ctx**：115 缺导入名，可能在 `DriverEntry` 前失败。Dev102 至 Dev123 仍拒其混合操作表；下列 Ctx 用例还要求相应注册、派发和退出路径开放。依次核链接、导入、装载、注册和实例发布。[旧客体记录](ImplementationStrategy.md) 和 COFF 均不能代替验证。
+* **原版 Ctx**：115 缺导入名，可能在 `DriverEntry` 前失败。Dev102 至 Dev125 仍拒其混合操作表；下列 Ctx 用例还要求相应注册、派发和退出路径开放。依次核链接、导入、装载、注册和实例发布。[旧客体记录](ImplementationStrategy.md) 和 COFF 均不能代替验证。
 * **改名**：排除旁路操作，取新流或记下已有槽的实存值。`a.txt → b.txt` 只示意叶名。单开 A，按原线程常规发送路径另核文件系统收包、同一文件的目录项变化和前后名称。改名、查名和更新均成功后，STREAM 和 A 的新柄槽应保存改名后查得的完整规范名。若 FILE 在本次打开时新建且名称复制成功，应保留去掉流名的改名前规范名，以 `a.txt` 结尾。已有 FILE 则应保持改名前的实存值；例如先前由 `x.txt` 改为 `a.txt` 且关联未断，名字仍可能以 `x.txt` 结尾。CLOSE 后 CREATE/CLEANUP/CLOSE 相对打开前的增量为 `1/1/1`。
 * **双开**：同实例同 FCB、不同 FO、共享删除。同样条件下 A 改名后，FILE 和 B 的柄槽各自保留改名前的实存值，STREAM 和 A 的新柄槽都记改名后查得的规范名。等 A 的 CLOSE 完成再关 B，相对两次打开前的计数增量依次为 `2/1/1`、`2/2/2`。未改结果的拒绝路径不应更新名字。
 * **进展**：测复制句柄、挂起早晚交还、分配失败、拆卸和撤卷竞争。分记 pre/post 的线程、发布、发送、回交、恢复或本地完成、用户 IOSB、末引用清理及遗留等待。另证取消、oplock 等待及重排都已结束，分别记录原包末用、[卷设备队列最后解锁](#交还原包时-fsp-退出了吗)和各自代码退出。
