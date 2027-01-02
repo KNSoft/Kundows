@@ -102,6 +102,70 @@ WITH 和 SYNCHRONIZE 均须登记 post。若仅登记 post，下行经过该层�
 
 **何时还项？** `6A1BD` 比较回调地址，等于 `#93` 才在 `6A1DB` 直调，普通回调后不自动还项。据此静态推断，已出队进入回调且确认无人再用时，可在回调内还项。若保留该项，须旧调用不再用它且新投递也符合条件才可复投。每次成功各持一份实例引用；新旧回调可能重叠，不能重复交还同一 I/O。未实测回调、复投并发或排空时序。
 
+### 安全回调何时换线程，谁交还请求
+
+**这里只看允许挂起的普通 IRP post。** 回卷经 `FltpProcessIoCompletion`（`6500`）、`FltpPerformPostCallbacksWorker`（`6800`）到客户的 post。由这个 post 决定是否调 [`FltDoCompletionProcessingWhenSafe`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/fltkernel/nf-fltkernel-fltdocompletionprocessingwhensafe)（`#74/15550`）。
+
+**调用约定。** 依次传本次的 `Data`、`FltObjects`、可空的 `CompletionContext`、`Flags`，再传 `SafePostCallback` 和必填的输出指针 `RetPostOperationStatus`。原 post 须先检查返回的 `BOOLEAN`。`TRUE` 表示已调用或安排安全回调，原 post 返回第六参给出的 `FLT_POSTOP_CALLBACK_STATUS`；`FALSE` 时，原 post 自行收尾并返回 FINISHED。下文只看 FINISHED（`0`）和 MORE（`1`）。
+
+按 [post 约定](https://learn.microsoft.com/en-us/windows-hardware/drivers/ifs/writing-postoperation-callback-routines)，普通非排空的 post-CREATE 已在发起线程、`PASSIVE_LEVEL`，通常无需调 `#74`。第四参 `Flags` 含 `FLTFL_POST_OPERATION_DRAINING` 时只做必要清理，返回 FINISHED，不能调 `#74` 或再挂起。此位与 `Data->Flags` 分开看。
+
+**宿主静态路径。** 本节序号、私名和 RVA 只取 Windows AMD64 `fltMgr.sys 10.0.26100.9974`。`15580` 起按当前 IRQL 分流，未见按 CREATE 或排空位特判。三个出口各写一次输出：
+
+| 入口所见 | `BOOLEAN` | 输出及处理 |
+|---|---|---|
+| 至多 `APC_LEVEL` | `TRUE` | 不先查挂起位。`155AE` 在当前 post 线程以原四参直调安全回调，`155B3` 原样写回其返回值。即使安全回调返 MORE，`#74` 也不代为投递工作。 |
+| `DISPATCH_LEVEL`，有关联的非分页 IRP，以下两项至少满足一项：`Irp->PendingReturned` 非零，当前栈 `Control` 有 `SL_PENDING_RETURNED` | `TRUE` | 管理器接手，`1565B` 写 MORE。 |
+| `DISPATCH_LEVEL`，无关联 IRP、属分页 I/O 或两处挂起标志均无 | `FALSE` | 不调安全回调，不投递。本样本在 `155F3` 也写 FINISHED。 |
+
+**满额仍可接手。** `1564F` 以队列参数 `0` 调 `FltpQueueThrottledWorkItem`（`15700`）。[`ThrottledWorkCtrl` 的三行上限](#实例拆卸时哪些-post-只做清理)为 30、30、10。有名额在 `15816` 调 `ExQueueWorkItem`，满额先入 `PendingList`。不能假定原 post 返回后工作线程才开始。
+
+系统工作线程按约定在 `PASSIVE_LEVEL` 执行。`FltpSafeCompletionWorker`（`67690`）调 `FltpGetBoundTransaction`（`676D4 → 10610`），在本次栈上重建 `FLT_RELATED_OBJECTS`。`6772B` 调安全回调，传原 `Data`、局部 `FltObjects`、原 `CompletionContext` 指针值和 `Flags=0`。客户须维持上下文有效，不能跨线程沿用原 `FltObjects` 地址。输出指针不传给工作线程。
+
+**谁调 `FltCompletePendedPostOperation`（`#48/12740`）？** 安全回调返 FINISHED，直调时原 post 返回 FINISHED，无须 `#48`；换线程时由管理器在 `6773C` 对原 `Data` 调一次 `#48`。**安全回调自己返 MORE，直调和换线程都由客户另行安排一次 `#48`。** 工作线程收到 MORE 就跳过 `6773C`。
+
+工作线程收到上述任一回值，均在 `67743` 调 `FltpDequeueThrottledWorkItem`（`196D0`）。有等待项就移交名额，否则减活动计数。交还请求后客户不再用借来的 `Data`。
+
+**例（静态推演）。** 普通非分页 IRP 的 post 在 `DISPATCH_LEVEL`，`Flags=0`，`Irp->PendingReturned=0`，只有当前栈置了 `SL_PENDING_RETURNED`。`155FA → 15690` 仍放行，原 post 见 `TRUE / MORE` 就返 MORE。若安全回调返 FINISHED，只有工作线程调一次 `#48`，原 post 不另交还。
+
+对照[延迟 I/O 工作项](#延迟-io-工作项入队后谁交还请求)：客户用 `#13` 分配，给 `#206` 指定队列、查 `NTSTATUS`，用 `#93` 归还。其工作例程为三参 `VOID`，挂起的 I/O 由客户交还。`#74` 的安全回调收四个 post 参数，只有需要投递时才用管理器的工作项。未见 `#74` 调用这三个入口或另查 `IoGetTopLevelIrp`。这里的“换线程”指交给系统工作线程，未实测线程标识和先后次序。
+
+### 怎样申请操作状态通知，通知报告哪个值
+
+**分三处看。** pre 调 [`FltRequestOperationStatusCallback`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/fltkernel/nf-fltkernel-fltrequestoperationstatuscallback)（宿主 `#225/1A5D0`），先查返回的 `NTSTATUS`。`STATUS_SUCCESS` 表示登记成功，申请失败就没有这笔通知。若这笔登记保留到实际下发，通知的 `OperationStatus` 报下层的直接返回值。I/O 终值看最后写回的 `IoStatus.Status` 和 `IoStatus.Information`；普通 post 看到的是传到本层时的结果。
+
+**申请条件。** 只在 IRP 操作的 pre 中申请，排除 `IRP_MJ_CLOSE`。依次传必填的 `PFLT_CALLBACK_DATA Data`、`CallbackRoutine` 和可空的 `PVOID RequesterContext`。oplock 是常见用途，WDK 还举了目录变更通知，两者都可能关心 `STATUS_PENDING`；申请不限于这两类。
+
+Learn 申请页的 Requirements 列出 IRQL 上限 `APC_LEVEL`。WDK `10.0.22621.0`、`10.0.26100.0` 的 `km/fltKernel.h`（`2587–2595`、`2593–2601`）对申请例程的 SAL 标注均为至多 `DISPATCH_LEVEL`。实际调用按较严的上限，至多 `APC_LEVEL`。
+
+**通知例程** [`PFLT_GET_OPERATION_STATUS_CALLBACK`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/fltkernel/nc-fltkernel-pflt_get_operation_status_callback) 返回 `VOID`，按 `FLTAPI` 调用，由原线程在不高于 `APC_LEVEL` 时执行。四参依次是 `PCFLT_RELATED_OBJECTS FltObjects`、`PFLT_IO_PARAMETER_BLOCK IopbSnapshot`、`NTSTATUS OperationStatus` 和原 `PVOID RequesterContext`。客户须让上下文有效到通知返回，它与交给 post 的 `CompletionContext` 分开管理。
+
+**申请失败。** 公开错误码见 [Learn 的返回值说明](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/fltkernel/nf-fltkernel-fltrequestoperationstatuscallback#return-value)。下表按宿主 AMD64 `fltMgr.sys 10.0.26100.9974` 的检查顺序列出实际分支，均未登记。
+
+| 宿主检查（起始 RVA） | 申请返回值 |
+|---|---|
+| `1A5DF`：非 IRP、已是 post 或主码为 CLOSE | `STATUS_INVALID_PARAMETER`（`C000000D`） |
+| `1A60A`：没有有效的当前 pre 分派上下文，或未通过 `IoWithinStackLimits` 检查 | `STATUS_FLT_INTERNAL_ERROR`（`C01C000A`） |
+| `1A633`：非分页记录分配失败 | `STATUS_INSUFFICIENT_RESOURCES`（`C000009A`） |
+| `1A689`：未取得目标实例的 rundown 保护，退还记录 | `STATUS_FLT_DELETING_OBJECT`（`C01C000B`） |
+
+**快照取申请时的值。** `1A657` 起按值复制整个 IOPB（本机 72 字节）。例如 SET 申请时 `InfoBuffer` 指向 P，随后[合法换成 Q 并标脏][modify]，快照里仍是 P。没有另存 P 指向的字节。对照[为 post 预留的副本](#每层留下什么)，后者在调用本层 pre 前就已取值。
+
+**同一批逆序通知，每笔成功申请只通知一次。** `1A689` 起持有 `TargetInstance` 的保护，`TargetFileObject` 非空就取引用，保存例程和上下文，把记录插在表头。私有 `FltpProcessOperationStatusCallbacks`（`18EC0`）从表头逐项摘取，组装对象集，在 `18F6A` 调原例程。对象集和快照仅供当次借用。回调返回就放掉该项的文件引用和实例保护，归还记录。顺序只指同一分派的同一批。
+
+| 本轮走向 | 还有登记时，怎样取 `OperationStatus` |
+|---|---|
+| 实际下发 | `FltpLegacyProcessingAfterPreCallbacksCompleted`（`BC70`）在 `BDD1` 调 `IofCallDriver`，`BDE2` 保存直接返回值，`C1DD` 用它通知。下层返 `STATUS_PENDING`（`0x103`）就报挂起，完成时不补报。不能从[本帧向上返回的挂起](#没有-post-的改名为何也会返回-status_pending)反推下层返回值。 |
+| pre 首挂，向外返回挂起 | `BB9C` 返回 `0x103`，`FltpPassThroughInternal`（`AD40`）在 `AEC4` 内联通知 `0x103` 并清空本批。`FltCompletePendedPreOperation`（`#49`）续办时若又挂起，`D2E0` 只向新登记的一批报 `0x103`。 |
+| pre 挂起，原线程同步等答 | `B786` 等 `#49` 在 `D2E7` 起交还决定并唤醒。仅凭客户返回 `FLT_PREOP_PENDING` 不发通知，恢复后按实际走向取值。 |
+| 上层已申请，低层 pre 提前结束 | 低层填拒绝状态，返回 `FLT_PREOP_COMPLETE`，本帧不下发。`BF62` 先存 `Data->IoStatus.Status`，`BF89` 进入完成处理，回来后 `C20A` 用预存的拒绝状态通知，即使 post 已改报。枚举 `4` 和内部值 `0x001C0001` 只控制流程。 |
+
+**普通 CREATE 例（宿主静态推演）。** 在已有目录中用 `FILE_OPEN` 打开缺失的文件，无重解析、排空或 pre 挂起。`FltpCreate`（`6EC00`）在 `6F27E` 起选同步处理，`6F2E5` 进入 `AD40`。高、低两层都已注册 post，先后在 pre（调用点 `B70E`）各申请一次，各得 `STATUS_SUCCESS`，都返回 WITH。
+
+`6F2FB` 进入 `BC70`。设 `BDD1` 直接返 `STATUS_PENDING`，原包稍后以 `STATUS_OBJECT_NAME_NOT_FOUND / 0` 完成，两层都不改报。则 `C1DD` **先通知低层，再通知高层，两次都报挂起**。随后 `BEE0` 判断需等下层完成，走 `C1A0` 的等待路径。`BF25` 处理完成，低层、高层 post 依次看到缺名错误和计数 0。
+
+普通非同步完成可在下层返回前经 `CF20 → CF40 → 6500 → 6800` 调到 post，不能据 post 已结束就释放仍待通知的上下文。[客体缺叶记录](#windows-客体实际记录了什么)只用于选取本例的 post 数值。宿主下层实际返回什么、通知次数、线程和 IRQL、等待是否阻塞及重入时序均待实测。
+
 ### 回调前怎样检查内核余栈
 
 **宿主静态路径。** `fltMgr!DriverEntry` 在 `8419B` 把 `3B980` 处的阈值置为 `0x3000`。`FltpReadDriverParameters` 查询 `CallbackStackSwapThreshold`（`2A970`），成功才用读出的 32 位数值覆盖（`84CAE–84CF4`）。
